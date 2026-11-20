@@ -28,6 +28,8 @@ Interview Coach uses the available role information and the expected interview t
 
 ## Capabilities and Constraints
 
+For each question, Interview Coach shows the points that a strong answer covers. It uses the question and available information about the company’s interview style. As the candidate answers, the guide marks each point they cover.
+
 When the coach has feedback, it gives the candidate a visual or audible cue. The candidate selects the cue to hear the feedback.
 
 Interview Coach uses the GitHub Copilot SDK in bring-your-own-key mode. It uses a Microsoft Foundry API key for model access.
