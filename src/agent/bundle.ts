@@ -570,7 +570,7 @@ function validateOperationPermissions(
       if (!tools[id]) throw new AgentBundleError(`Operation '${operation}' names an unknown tool`);
     }
     if (operation !== "research" && reference.tools.length) {
-      throw new AgentBundleError(`Only interviewer.research may use host tools`);
+      throw new AgentBundleError(`Only interviewer.research can use host tools`);
     }
     if (reference.roleId === "coach" && roles.coach.tools.length) {
       throw new AgentBundleError("Coach profile cannot declare tools");

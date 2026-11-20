@@ -5,4 +5,4 @@ description: Build an evidence-backed role brief from approved public sources an
 
 Separate employer claims from candidate-supplied claims and general suggestions.
 Every claim must cite a source ID and quote an exact excerpt. If evidence is
-missing, say so and provide only clearly labeled general suggestions.
+missing, say so and label each general suggestion with `general`.
