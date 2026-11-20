@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="846" viewBox="0 0 1160 846" role="img" aria-labelledby="title description">
+  <title id="title">Interview Coach interview review</title>
+  <desc id="description">A sample review shows answer coverage, missed points, improvement tips, and a question the candidate did not reach. The candidate can practice any listed question, start another interview for the same role, or start a new role.</desc>
+  <style>
+    text { font-family: "Source Sans 3", "Segoe UI", sans-serif; font-size: 16px; fill: #F3F4ED; }
+    .title { font-size: 48px; font-weight: 700; letter-spacing: -.025em; }
+    .heading { font-size: 24px; font-weight: 600; letter-spacing: -.012em; }
+    .label { font-size: 18px; font-weight: 600; }
+    .body { letter-spacing: .01em; }
+    .meta { font-size: 14px; fill: #B5C5BD; }
+    .action { font-weight: 600; }
+    .quiet { fill: #B5C5BD; }
+    .accent { fill: #A4E5CF; }
+    .ink { fill: #101817; }
+    .count { font-variant-numeric: tabular-nums; }
+    .rule { stroke: #354741; }
+    .button { fill: #15201F; stroke: #526A5F; }
+  </style>
+  <rect width="1160" height="846" fill="#101817"/>
+  <path d="M0 0h1160v65H0z" fill="#15201F"/>
+  <path class="rule" d="M0 65.5h1160"/>
+  <g>
+    <text class="action" x="34" y="39">Interview Coach</text>
+
+    <text class="title" x="155" y="140">Interview review</text>
+    <text class="body quiet" x="156" y="174">Sample session &#183; Product manager &#183; Behavioral interview</text>
+
+    <rect x="156.5" y="208.5" width="847" height="111" rx="14" fill="#15201F" stroke="#354741"/>
+    <path class="rule" d="M526.5 230v68"/>
+    <text class="heading count" x="180" y="250"><tspan class="accent">4 of 6</tspan> answer points covered</text>
+    <text class="meta count" x="180" y="278">2 questions answered &#183; 1 not practiced</text>
+    <text class="label" x="551" y="250">Focus next time: explain the result</text>
+    <text class="body quiet" x="551" y="278">Say what changed because of your work.</text>
+
+    <text class="heading" x="156" y="371">Question review</text>
+    <path class="rule" d="M156 391.5h848m-848 104h848m-848 104h848m-848 104h848"/>
+
+    <text class="label" x="156" y="422">Tell me about a project you led.</text>
+    <text class="meta accent count action" x="156" y="448">2 of 3 covered</text>
+    <text class="body quiet" x="156" y="474"><tspan class="action">Missed: The outcome.</tspan> Say what changed. If you have a number, use it.</text>
+    <rect class="button" x="838" y="421" width="166" height="44" rx="9"/>
+    <text class="action accent" x="921" y="449" text-anchor="middle">Practice question</text>
+
+    <text class="label" x="156" y="526">Tell me about a difficult trade-off.</text>
+    <text class="meta accent count action" x="156" y="552">2 of 3 covered</text>
+    <text class="body quiet" x="156" y="578"><tspan class="action">Missed: Why you chose.</tspan> Name the alternative and explain your decision.</text>
+    <rect class="button" x="838" y="525" width="166" height="44" rx="9"/>
+    <text class="action accent" x="921" y="553" text-anchor="middle">Practice question</text>
+
+    <text class="label" x="156" y="638">How did you handle conflicting feedback?</text>
+    <text class="body quiet" x="156" y="667">Not practiced &#183; The interview ended before this question.</text>
+    <rect class="button" x="838" y="629" width="166" height="44" rx="9"/>
+    <text class="action accent" x="921" y="657" text-anchor="middle">Practice question</text>
+
+    <rect x="156" y="729" width="179" height="46" rx="10" fill="#A4E5CF"/>
+    <text class="action ink" x="245.5" y="758" text-anchor="middle">Start new interview</text>
+    <text class="meta" x="156" y="802">Keep the role and packet.</text>
+
+    <rect class="button" x="363" y="729" width="171" height="46" rx="10"/>
+    <text class="action accent" x="448.5" y="758" text-anchor="middle">Start new role</text>
+    <text class="meta" x="363" y="802">Start with a blank setup.</text>
+  </g>
+</svg>

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="196" viewBox="0 0 760 196" role="img" aria-labelledby="title description">
+  <title id="title">Interview Coach composer with a packet selected</title>
+  <desc id="description">A file chip with a remove button sits above the text input inside the composer.</desc>
+  <rect width="760" height="196" fill="#101817"/>
+  <g font-family="'Source Sans 3', 'Segoe UI', sans-serif">
+    <rect x="57" y="32" width="646" height="132" rx="26" fill="#1C2725" stroke="#667B72"/>
+    <rect x="71" y="46" width="236" height="48" rx="12" fill="#233D34"/>
+    <path d="M88 60h9l5 5v15H88z M97 60v5h5m-10 5h6m-6 4h6" fill="none" stroke="#A4E5CF" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="114" y="76" fill="#F3F4ED" font-size="16" font-weight="600">interview-packet.txt</text>
+    <path d="m279 65 10 10m0-10-10 10" fill="none" stroke="#B5C5BD" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M87 128v14m-7-7h14" fill="none" stroke="#A4E5CF" stroke-width="1.8" stroke-linecap="round"/>
+    <text x="121" y="141" fill="#B5C5BD" font-size="16">Describe the role or paste a link</text>
+    <circle cx="672" cy="135" r="20" fill="#A4E5CF"/>
+    <path d="M665 135h14m-6-6 6 6-6 6" fill="none" stroke="#101817" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

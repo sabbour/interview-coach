@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1478" height="1172" viewBox="0 0 1478 1172" role="img" aria-labelledby="title description">
+  <title id="title">Interview Coach settings</title>
+  <desc id="description">Desktop and mobile views of the Interview Coach settings page. The page starts with Voice and Character, followed by Audio, Coaching, and Saved interviews.</desc>
+  <style>
+    text { font-family: "Source Sans 3", "Segoe UI", sans-serif; fill: #F3F4ED; }
+    .caption { font-size: 14px; font-weight: 600; fill: #B5C5BD; }
+    .nav { font-size: 16px; font-weight: 600; }
+    .hero { font-size: 48px; font-weight: 700; letter-spacing: -.025em; }
+    .hero-mobile { font-size: 36px; font-weight: 700; letter-spacing: -.025em; }
+    .section { font-size: 24px; font-weight: 600; letter-spacing: -.012em; }
+    .item { font-size: 18px; font-weight: 600; }
+    .control { font-size: 16px; font-weight: 600; }
+    .help, .meta { fill: #B5C5BD; }
+    .help { font-size: 16px; letter-spacing: .01em; }
+    .meta { font-size: 14px; font-variant-numeric: tabular-nums; }
+    .accent { fill: #A4E5CF; }
+    .danger { fill: #F1B5AA; }
+    .screen { fill: #101817; stroke: #354741; }
+    .line { stroke: #354741; }
+    .input { fill: #1C2725; stroke: #354741; }
+    .button { fill: #15201F; stroke: #526A5F; }
+    .selected { fill: #233D34; stroke: #A4E5CF; }
+    .icon { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <defs>
+    <path id="back" class="icon" d="M14 8H2m5-5L2 8l5 5"/>
+    <path id="chevron" class="icon" d="m3 6 5 5 5-5"/>
+    <path id="play" class="icon" d="m5 3 8 5-8 5z"/>
+    <g id="switch-on">
+      <rect x=".5" y=".5" width="41" height="23" rx="11.5" fill="#A4E5CF"/>
+      <circle cx="30" cy="12" r="8" fill="#101817"/>
+    </g>
+  </defs>
+  <rect width="1478" height="1172" fill="#202C29"/>
+  <text class="caption" x="36" y="34">Desktop</text>
+  <text class="caption" x="1067" y="34">Mobile</text>
+
+  <g id="desktop" transform="translate(36 50)">
+    <rect class="screen" x=".5" y=".5" width="994" height="993" rx="14"/>
+    <g color="#B5C5BD">
+      <use href="#back" x="48" y="26"/>
+      <text class="nav" x="76" y="40">Interview Coach</text>
+    </g>
+    <path class="line" d="M1 67.5H994"/>
+    <g transform="translate(136 0)">
+      <text class="hero" x="-1" y="155">Settings</text>
+      <text class="help" x="0" y="187">Set up your next interview and manage the ones you save.</text>
+
+      <path class="line" d="M0 235.5H723"/>
+      <text class="section" x="0" y="274">Interviewer</text>
+      <text class="meta accent" x="723" y="272" text-anchor="end">Applies to your next interview</text>
+
+      <text class="item" x="0" y="322">Voice</text>
+      <text class="help" x="0" y="346">Choose how the interviewer sounds.</text>
+      <rect class="input" x="405.5" y="301.5" width="206" height="43" rx="8"/>
+      <text class="control" x="421" y="329">Voice 1</text>
+      <use href="#chevron" x="583" y="315" color="#B5C5BD"/>
+      <rect class="button" x="623.5" y="301.5" width="99" height="43" rx="8"/>
+      <use href="#play" x="633" y="315" color="#A4E5CF"/>
+      <text class="control" x="655" y="329">Preview</text>
+
+      <path class="line" d="M0 368.5H723"/>
+      <text class="item" x="0" y="407">Character</text>
+      <text class="help" x="0" y="431">Choose how the interviewer follows up.</text>
+      <rect class="input" x="369.5" y="386.5" width="353" height="43" rx="8"/>
+      <rect class="selected" x="372.5" y="389.5" width="113" height="37" rx="6"/>
+      <path class="line" d="M596.5 395V421"/>
+      <text class="control accent" x="429" y="414" text-anchor="middle">Supportive</text>
+      <text class="control" x="541" y="414" text-anchor="middle">Neutral</text>
+      <text class="control" x="659" y="414" text-anchor="middle">Challenging</text>
+      <text class="meta" x="723" y="453" text-anchor="end">Gives you more time to think before following up.</text>
+
+      <path class="line" d="M0 479.5H723"/>
+      <text class="section" x="0" y="518">Audio</text>
+      <text class="item" x="0" y="564">Microphone</text>
+      <text class="help" x="0" y="588">You can type your answers if the microphone is unavailable.</text>
+      <text class="meta" x="550" y="572" text-anchor="end">No test yet</text>
+      <rect class="button" x="566.5" y="545.5" width="156" height="43" rx="8"/>
+      <text class="control" x="644.5" y="573" text-anchor="middle">Test microphone</text>
+
+      <path class="line" d="M0 615.5H723"/>
+      <text class="section" x="0" y="654">Coaching</text>
+      <text class="item" x="0" y="700">Play a sound for coaching cues</text>
+      <text class="help" x="0" y="724">Visual cues and on-demand feedback stay available.</text>
+      <text class="control" x="668" y="706" text-anchor="end">On</text>
+      <use href="#switch-on" x="681" y="688"/>
+
+      <path class="line" d="M0 751.5H723"/>
+      <text class="section" x="0" y="790">Saved interviews</text>
+      <text class="help" x="0" y="817">Saved interviews stay in this browser until you delete them.</text>
+      <rect x=".5" y="838.5" width="722" height="82" rx="9" fill="#15201F" stroke="#354741"/>
+      <text class="item" x="17" y="871">Product designer</text>
+      <text class="meta" x="17" y="895">3 of 6 questions answered &#183; Product design packet</text>
+      <rect class="button" x="541.5" y="858.5" width="88" height="42" rx="8"/>
+      <text class="control accent" x="585.5" y="885" text-anchor="middle">Resume</text>
+      <text class="control danger" x="677" y="885" text-anchor="middle">Delete</text>
+    </g>
+  </g>
+
+  <g id="mobile" transform="translate(1067 50)">
+    <rect class="screen" x=".5" y=".5" width="374" height="1085" rx="14"/>
+    <g color="#B5C5BD">
+      <use href="#back" x="24" y="22"/>
+      <text class="nav" x="50" y="36">Interview Coach</text>
+    </g>
+    <path class="line" d="M1 57.5H374"/>
+    <g transform="translate(24 0)">
+      <text class="hero-mobile" x="-1" y="117">Settings</text>
+      <text class="help" x="0" y="146">Set up your next interview and <tspan x="0" dy="23">manage the ones you save.</tspan></text>
+
+      <path class="line" d="M0 195.5H327"/>
+      <text class="section" x="0" y="230">Interviewer</text>
+      <text class="meta accent" x="0" y="253">Applies to your next interview</text>
+
+      <text class="item" x="0" y="288">Voice</text>
+      <text class="help" x="0" y="310">Choose how the interviewer sounds.</text>
+      <rect class="input" x=".5" y="323.5" width="212" height="43" rx="8"/>
+      <text class="control" x="15" y="351">Voice 1</text>
+      <use href="#chevron" x="183" y="337" color="#B5C5BD"/>
+      <rect class="button" x="224.5" y="323.5" width="102" height="43" rx="8"/>
+      <use href="#play" x="235" y="337" color="#A4E5CF"/>
+      <text class="control" x="256" y="351">Preview</text>
+
+      <text class="item" x="0" y="403">Character</text>
+      <text class="help" x="0" y="425">Choose how the interviewer follows up.</text>
+      <rect class="input" x=".5" y="438.5" width="326" height="45" rx="8"/>
+      <rect class="selected" x="3.5" y="441.5" width="106" height="39" rx="6"/>
+      <path class="line" d="M210.5 448V474"/>
+      <text class="control accent" x="56" y="467" text-anchor="middle">Supportive</text>
+      <text class="control" x="160" y="467" text-anchor="middle">Neutral</text>
+      <text class="control" x="268" y="467" text-anchor="middle">Challenging</text>
+      <text class="meta" x="0" y="504">Gives you more time to think before following up.</text>
+
+      <path class="line" d="M0 525.5H327"/>
+      <text class="section" x="0" y="560">Audio</text>
+      <text class="item" x="0" y="592">Microphone</text>
+      <text class="help" x="0" y="615">You can type your answers if the <tspan x="0" dy="23">microphone is unavailable.</tspan></text>
+      <rect class="button" x=".5" y="653.5" width="156" height="43" rx="8"/>
+      <text class="control" x="78.5" y="681" text-anchor="middle">Test microphone</text>
+      <text class="meta" x="171" y="681">No test yet</text>
+
+      <path class="line" d="M0 713.5H327"/>
+      <text class="section" x="0" y="748">Coaching</text>
+      <text class="item" x="0" y="780">Play a sound for <tspan x="0" dy="22">coaching cues</tspan></text>
+      <text class="control" x="275" y="789" text-anchor="end">On</text>
+      <use href="#switch-on" x="285" y="771"/>
+      <text class="help" x="0" y="829">Visual cues and on-demand feedback <tspan x="0" dy="23">stay available.</tspan></text>
+
+      <g transform="translate(0 28)">
+        <path class="line" d="M0 844.5H327"/>
+        <text class="section" x="0" y="879">Saved interviews</text>
+        <text class="help" x="0" y="901">Saved interviews stay in this browser <tspan x="0" dy="23">until you delete them.</tspan></text>
+        <rect x=".5" y="936.5" width="326" height="106" rx="8" fill="#15201F" stroke="#354741"/>
+        <text class="item" x="12" y="959">Product designer</text>
+        <text class="meta" x="12" y="979">3 of 6 answered &#183; Product design packet</text>
+        <rect class="button" x="12.5" y="989.5" width="88" height="43" rx="7"/>
+        <text class="control accent" x="56.5" y="1017" text-anchor="middle">Resume</text>
+        <text class="control danger" x="133" y="1017" text-anchor="middle">Delete</text>
+      </g>
+    </g>
+  </g>
+</svg>
