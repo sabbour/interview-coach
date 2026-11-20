@@ -532,17 +532,17 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     const output = asRecord(model.value.value);
     if (!output) return failure("invalid_output", "Review output is malformed.");
     const reviewValue = output as unknown as CoachingReview;
-    const used = new Set<string>();
     for (const category of [reviewValue.keep, reviewValue.change, reviewValue.exercise]) {
       for (const point of category) {
         if (!Array.isArray(point.observationIds) || point.observationIds.length === 0) {
           return failure("invalid_output", "Every coaching point must cite distinct saved observations.");
         }
+        const cited = new Set<string>();
         for (const id of point.observationIds) {
-          if (!observationIds.has(id) || used.has(id)) {
+          if (!observationIds.has(id) || cited.has(id)) {
             return failure("invalid_output", "Every coaching point must cite distinct saved observations.");
           }
-          used.add(id);
+          cited.add(id);
         }
         if (/\b(?:hire|hiring|reject(?:ed)? this candidate|recommend(?:ation)? to hire)\b/i.test(point.text)) {
           return failure("invalid_output", "Final review must not make hiring judgments.");

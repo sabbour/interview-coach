@@ -577,6 +577,56 @@ test("review cites only saved observations and rejects hiring judgments", async 
   if (!badReview.ok) assert.equal(badReview.error.code, "invalid_output");
 });
 
+test("review allows a saved observation in multiple points and rejects unknown IDs", async () => {
+  const repeatedId = "turn-1:anchor-1";
+  const repeated = await harness({
+    replies: {
+      review: {
+        keep: [{ observationIds: [repeatedId], text: "Keep the concrete example." }],
+        change: [{ observationIds: [repeatedId], text: "Add the reliability trade-off." }],
+        exercise: [],
+      },
+    },
+  });
+  const observed = await repeated.agent.coach.observe(submittedTurn(repeated.bundle.revision));
+  assert.equal(observed.ok, true);
+  if (!observed.ok) return;
+  const provenance = observed.value.observations[0].provenance;
+  const accepted = await repeated.agent.coach.review({
+    interviewId: provenance.interviewId,
+    requestId: "review-repeated",
+    bundleRevision: repeated.bundle.revision,
+    evidenceRevision: provenance.evidenceRevision,
+    rubricVersion: provenance.rubricVersion,
+    observations: observed.value.observations,
+  });
+  assert.equal(accepted.ok, true);
+
+  const unknown = await harness({
+    replies: {
+      review: {
+        keep: [{ observationIds: ["not-saved"], text: "Keep the example." }],
+        change: [],
+        exercise: [],
+      },
+    },
+  });
+  const unknownObserved = await unknown.agent.coach.observe(submittedTurn(unknown.bundle.revision));
+  assert.equal(unknownObserved.ok, true);
+  if (!unknownObserved.ok) return;
+  const unknownProvenance = unknownObserved.value.observations[0].provenance;
+  const rejected = await unknown.agent.coach.review({
+    interviewId: unknownProvenance.interviewId,
+    requestId: "review-unknown",
+    bundleRevision: unknown.bundle.revision,
+    evidenceRevision: unknownProvenance.evidenceRevision,
+    rubricVersion: unknownProvenance.rubricVersion,
+    observations: unknownObserved.value.observations,
+  });
+  assert.equal(rejected.ok, false);
+  if (!rejected.ok) assert.equal(rejected.error.code, "invalid_output");
+});
+
 test("compatibility APIs route through separate role operations", async () => {
   const fixture = await harness();
   const prepared = await fixture.agent.prepare(researchInput());
