@@ -20,7 +20,9 @@ Interview Coach combines a mock interview tailored to the candidate's materials 
 
 ## Operating Context
 
-The candidate supplies the role background, an interview packet, and the type of interview they expect. Interview Coach then plays the interviewer.
+The candidate prepares an interview packet in advance and shares it in the chat. The packet has no fixed format. Examples include plain text, PDF, Markdown, and HTML.
+
+The candidate also supplies the role background and the type of interview they expect. Interview Coach uses these inputs to play the interviewer.
 
 ## Capabilities and Constraints
 
@@ -28,10 +30,7 @@ When the coach has feedback, it gives the candidate a visual or audible cue. The
 
 ### Open Decisions
 
-Two decisions remain open:
-
-- The format and contents of an interview packet.
-- The retention rules for interview materials and session data.
+The retention rules for interview materials and session data remain open.
 
 ## Brand Commitments
 
