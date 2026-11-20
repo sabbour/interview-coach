@@ -44,9 +44,13 @@ export interface PublicLink {
   url: string;
 }
 
-export interface PrepareInput {
+export interface PublicInterviewContext {
   company: string;
   role: string;
+}
+
+export interface PrepareInput {
+  publicContext: PublicInterviewContext;
   approvedDomains: readonly string[];
   evidenceRevision: string;
   level?: string;
@@ -54,6 +58,16 @@ export interface PrepareInput {
   questionCount?: number;
   publicLinks?: readonly PublicLink[];
   privateExcerpts?: readonly PrivateExcerpt[];
+}
+
+export interface PublicDiscoveryInput {
+  publicContext: PublicInterviewContext;
+  approvedDomains: readonly string[];
+  maxResults: number;
+}
+
+export interface PublicDiscoveryAdapter {
+  discover(input: PublicDiscoveryInput): Promise<readonly string[]>;
 }
 
 export type EvidenceKind = "employer_public" | "candidate_material";
@@ -251,6 +265,7 @@ export interface PublicReaderAdapter {
 export interface AgentAdapters {
   responses: ResponsesAdapter;
   reader: PublicReaderAdapter;
+  discovery?: PublicDiscoveryAdapter;
 }
 
 export interface InterviewAgent {

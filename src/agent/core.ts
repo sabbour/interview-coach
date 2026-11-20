@@ -207,10 +207,28 @@ function normalizePublicUrl(
   }
 }
 
+function safeCandidateUrls(
+  value: unknown,
+  domains: readonly string[],
+  maxResults: number,
+): { urls: string[]; rejected: boolean } {
+  if (!Array.isArray(value)) return { urls: [], rejected: true };
+  const urls: string[] = [];
+  let rejected = value.length > maxResults;
+  for (const candidate of value.slice(0, maxResults)) {
+    const url = normalizePublicUrl(candidate, domains);
+    if (!url) {
+      rejected = true;
+      continue;
+    }
+    if (!urls.includes(url)) urls.push(url);
+  }
+  return { urls, rejected };
+}
+
 function validatePrepareInput(value: unknown): PrepareInput | null {
   const keys = [
-    "company",
-    "role",
+    "publicContext",
     "approvedDomains",
     "evidenceRevision",
   ] as const;
@@ -223,8 +241,9 @@ function validatePrepareInput(value: unknown): PrepareInput | null {
   ] as const;
   if (!hasExactKeys(value, keys, optional)) return null;
   if (
-    !validText(value.company, 200) ||
-    !validText(value.role, 200) ||
+    !hasExactKeys(value.publicContext, ["company", "role"]) ||
+    !validText(value.publicContext.company, 200) ||
+    !validText(value.publicContext.role, 200) ||
     !validText(value.evidenceRevision, 160) ||
     !Array.isArray(value.approvedDomains) ||
     value.approvedDomains.length > LIMITS.approvedDomains
@@ -304,8 +323,10 @@ function validatePrepareInput(value: unknown): PrepareInput | null {
   }
 
   return {
-    company: value.company,
-    role: value.role,
+    publicContext: {
+      company: value.publicContext.company,
+      role: value.publicContext.role,
+    },
     approvedDomains,
     evidenceRevision: value.evidenceRevision,
     ...(value.level === undefined ? {} : { level: value.level }),
@@ -829,6 +850,30 @@ async function prepare(
 
   const warnings: AgentIssue[] = [];
   const links = input.publicLinks?.map((link) => link.url) ?? [];
+  if (
+    adapters.discovery &&
+    links.length < LIMITS.pages &&
+    input.approvedDomains.length > 0
+  ) {
+    const maxResults = LIMITS.pages - links.length;
+    try {
+      const candidates = await adapters.discovery.discover({
+        publicContext: Object.freeze({ ...input.publicContext }),
+        approvedDomains: Object.freeze([...input.approvedDomains]),
+        maxResults,
+      });
+      const safe = safeCandidateUrls(
+        candidates,
+        input.approvedDomains,
+        maxResults,
+      );
+      links.push(...safe.urls.filter((url) => !links.includes(url)));
+      if (safe.rejected) warnings.push(issue("source_unavailable"));
+    } catch (error) {
+      warnings.push(mapAdapterError(error, "source_unavailable"));
+    }
+  }
+
   const privateCharacters = (input.privateExcerpts ?? []).reduce(
     (total, excerpt) => total + excerpt.text.length,
     0,
@@ -861,19 +906,25 @@ async function prepare(
   const providerVersions: string[] = [];
 
   if (sources.length === 0) {
-    brief = fallbackBrief(input.role, input.level);
+    brief = fallbackBrief(input.publicContext.role, input.level);
   } else {
     const research = await callModel(
       adapters,
       "research",
       {
-        company: input.company,
-        role: input.role,
+        company: input.publicContext.company,
+        role: input.publicContext.role,
         level: input.level ?? null,
         evidenceRevision: evidence.revision,
         sources: evidenceInput(sources),
       },
-      (result) => validateResearch(result, sources, input.role, input.level ?? ""),
+      (result) =>
+        validateResearch(
+          result,
+          sources,
+          input.publicContext.role,
+          input.level ?? "",
+        ),
     );
     if (!research.ok) return failed(research.error);
     brief = research.value;
@@ -889,7 +940,7 @@ async function prepare(
     adapters,
     "prepare",
     {
-      role: input.role,
+      role: input.publicContext.role,
       interviewType: input.interviewType ?? null,
       level: input.level ?? null,
       questionCount: input.questionCount,

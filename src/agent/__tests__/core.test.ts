@@ -8,6 +8,7 @@ import type {
   Observation,
   PracticeQuestion,
   PrepareInput,
+  PublicDiscoveryInput,
   PublicPage,
   PublicReadInput,
   ResponsesRequest,
@@ -106,11 +107,14 @@ const sourcePage = {
 
 function prepareInput(): PrepareInput {
   return {
-    company: "Acme",
-    role: "Backend engineer",
+    publicContext: {
+      company: "Acme",
+      role: "Backend engineer",
+    },
     approvedDomains: ["acme.example"],
     evidenceRevision: "draft-v1",
     questionCount: 1,
+    interviewType: "private freeform context",
     publicLinks: [{ url: publicUrl }],
     privateExcerpts: [
       {
@@ -127,9 +131,12 @@ function harness(options: {
   replies?: Partial<Record<AgentOperation, unknown>>;
   pages?: readonly PublicPage[];
   failure?: { operation: AgentOperation; error: AgentAdapterError };
+  discoveryUrls?: readonly string[];
+  discoveryEnabled?: boolean;
 } = {}) {
   const requests: ResponsesRequest[] = [];
   const readRequests: PublicReadInput[] = [];
+  const discoveryRequests: PublicDiscoveryInput[] = [];
   const defaults: Record<AgentOperation, unknown> = {
     research: researchOutput,
     prepare: planOutput,
@@ -158,11 +165,22 @@ function harness(options: {
         return options.pages ?? [sourcePage];
       },
     },
+    ...(options.discoveryEnabled === false
+      ? {}
+      : {
+          discovery: {
+            async discover(input: PublicDiscoveryInput) {
+              discoveryRequests.push(input);
+              return options.discoveryUrls ?? [];
+            },
+          },
+        }),
   };
   return {
     agent: createAgent(adapters),
     requests,
     readRequests,
+    discoveryRequests,
   };
 }
 
@@ -210,6 +228,10 @@ test("runs deterministic research, preparation, assessment, and review", async (
     start: 0,
     end: "I built a cache.".length,
   });
+  assert.equal(
+    JSON.stringify(fixture.discoveryRequests).includes("I built a cache."),
+    false,
+  );
 
   const reviewed = await fixture.agent.review({
     evidenceRevision: prepared.metadata.evidenceVersion,
@@ -290,6 +312,24 @@ test("keeps private excerpts out of the public reader boundary", async () => {
     },
   ]);
   assert.equal(JSON.stringify(fixture.readRequests).includes(privateText), false);
+  assert.deepEqual(fixture.discoveryRequests, [
+    {
+      publicContext: {
+        company: "Acme",
+        role: "Backend engineer",
+      },
+      approvedDomains: ["acme.example"],
+      maxResults: 5,
+    },
+  ]);
+  assert.equal(
+    JSON.stringify(fixture.discoveryRequests).includes(privateText),
+    false,
+  );
+  assert.equal(
+    JSON.stringify(fixture.discoveryRequests).includes("private freeform"),
+    false,
+  );
 
   const invalid = harness();
   const invalidResult = await invalid.agent.prepare({
@@ -299,6 +339,47 @@ test("keeps private excerpts out of the public reader boundary", async () => {
   assert.equal(invalidResult.ok, false);
   if (!invalidResult.ok) assert.equal(invalidResult.error.code, "invalid_input");
   assert.equal(invalid.readRequests.length, 0);
+  assert.equal(invalid.discoveryRequests.length, 0);
+});
+
+test("filters and bounds discovery candidates before the trusted reader", async () => {
+  const jobsUrl = "https://jobs.acme.example/role";
+  const docsUrl = "https://docs.acme.example/engineering";
+  const fixture = harness({
+    discoveryUrls: [
+      publicUrl,
+      jobsUrl,
+      "https://outside.example/role",
+      "http://careers.acme.example/insecure",
+      docsUrl,
+      "https://careers.acme.example/extra",
+    ],
+  });
+  const result = await fixture.agent.prepare(prepareInput());
+  assert.equal(result.ok, true);
+  assert.deepEqual(fixture.discoveryRequests[0]?.maxResults, 5);
+  assert.deepEqual(fixture.readRequests[0]?.links, [
+    { url: publicUrl },
+    { url: jobsUrl },
+    { url: docsUrl },
+  ]);
+  assert.equal(
+    JSON.stringify(fixture.readRequests[0]?.links).includes("outside.example"),
+    false,
+  );
+  assert.equal(
+    JSON.stringify(fixture.readRequests[0]?.links).includes("http:"),
+    false,
+  );
+  if (result.ok) assert.equal(result.warnings[0]?.code, "source_unavailable");
+});
+
+test("keeps direct-link research available without a discovery adapter", async () => {
+  const fixture = harness({ discoveryEnabled: false });
+  const result = await fixture.agent.prepare(prepareInput());
+  assert.equal(result.ok, true);
+  assert.equal(fixture.discoveryRequests.length, 0);
+  assert.deepEqual(fixture.readRequests[0]?.links, [{ url: publicUrl }]);
 });
 
 test("rejects reader pages outside approved hosts", async () => {
@@ -503,8 +584,7 @@ test("labels source-free preparation as general practice", async () => {
     },
   });
   const result = await fixture.agent.prepare({
-    company: "Acme",
-    role: "Backend engineer",
+    publicContext: { company: "Acme", role: "Backend engineer" },
     approvedDomains: ["acme.example"],
     evidenceRevision: "draft-v1",
     questionCount: 1,
