@@ -28,6 +28,8 @@ The candidate also supplies the role background and the type of interview they e
 
 When the coach has feedback, it gives the candidate a visual or audible cue. The candidate selects the cue to hear the feedback.
 
+Interview Coach uses the GitHub Copilot SDK in bring-your-own-key mode. It uses a Microsoft Foundry API key for model access.
+
 ### Open Decisions
 
 The retention rules for interview materials and session data remain open.
