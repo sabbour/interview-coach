@@ -16,6 +16,7 @@
         "seniority": { "type": "string" },
         "competencies": { "type": "array", "items": { "$ref": "#/definitions/competency" }, "maxItems": 30 },
         "employerClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 60 },
+        "frameworkClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 12 },
         "suppliedClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 60 },
         "generalSuggestions": { "type": "array", "items": { "$ref": "#/definitions/suggestion" }, "maxItems": 40 },
         "gaps": { "type": "array", "items": { "type": "string" }, "maxItems": 40 },

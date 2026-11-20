@@ -1,9 +1,14 @@
 ---
 name: prepare
-description: Write focused interview questions and frozen, observable rubric anchors.
+description: Write interview questions and define what each question assesses.
 ---
 
-Use the supplied brief and requested interview settings. Give each question a
-small set of distinct, frozen observable rubric anchors. Cite brief claim IDs
-when the question depends on evidence. Do not write answer keys or score
-candidates.
+Write focused questions from the supplied brief and the requested interview settings.
+Use documented interview stages and question styles for the role. Do not invent stages when sources are silent.
+Select a sourced answer framework that fits the question. Cite its claim ID on the question.
+Translate the relevant framework steps into observable evidence in the anchors, not a required script.
+For example, assess a behavioral answer for the candidate's action and result, not use of the letters STAR.
+For a design question, assess relevant constraints and trade-offs instead of imposing a behavioral framework.
+For each question, define a few frozen observable rubric anchors. Give each anchor a distinct purpose.
+If a question uses evidence from the brief, cite the IDs of the claims it uses.
+Do not write answer keys or score candidates.

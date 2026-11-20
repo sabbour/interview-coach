@@ -1,0 +1,8 @@
+node_modules
+build/
+dist
+release/
+*.tsbuildinfo
+.impeccable/live
+.impeccable/hook.cache.json
+*.log

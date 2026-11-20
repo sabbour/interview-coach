@@ -1,0 +1,531 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readFile } from 'node:fs/promises';
+import {
+  AudioSession,
+  FoundryLocalManager,
+  Item,
+  ItemQueue,
+  Request,
+  type IModel,
+  type StreamingResponse,
+} from 'foundry-local-sdk';
+
+export const FOUNDRY_LOCAL_MODEL_ALIAS = 'nemotron-speech-streaming-en-0.6b';
+export const FOUNDRY_LOCAL_SAMPLE_RATE = 16_000;
+export const FOUNDRY_LOCAL_SAMPLE_PHRASE = 'This sample voice recording is used for testing speech recognition systems.';
+export type FoundryLocalModelStatus = {
+  backend: 'foundry-local' | 'fixture' | 'unavailable';
+  state: 'initializing' | 'not-downloaded' | 'downloading' | 'loading' | 'ready' | 'error';
+  model: string;
+  progress: number | null;
+  cached: boolean;
+  ready: boolean;
+  message: string;
+};
+export type LocalRecognitionEvents = {
+  partial: (text: string) => void;
+  final: (text: string) => void;
+  error: () => void;
+};
+export type LocalRecognitionStream = {
+  start: (events: LocalRecognitionEvents) => Promise<void>;
+  write: (pcm: ArrayBuffer) => void;
+  finish: () => Promise<void>;
+  cancel: () => Promise<void>;
+};
+export type FoundryLocalAudioSdk = {
+  audioSession: (model: IModel) => AudioSession;
+  itemQueue: () => ItemQueue;
+  request: () => Request;
+  audioDescriptor: typeof Item.audioDescriptor;
+  bytes: typeof Item.bytes;
+};
+const defaultAudioSdk: FoundryLocalAudioSdk = {
+  audioSession: (model) => new AudioSession(model),
+  itemQueue: () => new ItemQueue(),
+  request: () => new Request(),
+  audioDescriptor: Item.audioDescriptor,
+  bytes: Item.bytes,
+};
+const SAMPLE_RATE = 16_000;
+const FRAME_SAMPLES = 320;
+
+export function resolveFoundryLocalLibraryPath(options: {
+  packaged: boolean;
+  resourcesPath: string;
+  platform?: NodeJS.Platform;
+  arch?: string;
+}) {
+  const packageRoot = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '..',
+    '..',
+    'node_modules',
+    'foundry-local-sdk',
+  );
+  const runtimeRoot = options.packaged
+    ? path.join(options.resourcesPath, 'app.asar.unpacked', 'node_modules', 'foundry-local-sdk')
+    : packageRoot;
+  return path.join(
+    runtimeRoot,
+    'prebuilds',
+    `${options.platform ?? process.platform}-${options.arch ?? process.arch}`,
+  );
+}
+
+export async function readPcm16Wav(filePath: string) {
+  const bytes = await readFile(filePath);
+  if (bytes.byteLength < 44 || bytes.toString('ascii', 0, 4) !== 'RIFF'
+    || bytes.toString('ascii', 8, 12) !== 'WAVE') {
+    throw new Error('The transcription sample is not a WAV file.');
+  }
+  let offset = 12;
+  let format: { channels: number; sampleRate: number; bits: number } | null = null;
+  let data: Buffer | null = null;
+  while (offset + 8 <= bytes.byteLength) {
+    const id = bytes.toString('ascii', offset, offset + 4);
+    const size = bytes.readUInt32LE(offset + 4);
+    const start = offset + 8;
+    if (start + size > bytes.byteLength) throw new Error('The transcription sample is truncated.');
+    if (id === 'fmt ') {
+      if (size < 16) throw new Error('The transcription sample has an invalid format chunk.');
+      const audioFormat = bytes.readUInt16LE(start);
+      if (audioFormat !== 1) throw new Error('The transcription sample must contain PCM audio.');
+      format = {
+        channels: bytes.readUInt16LE(start + 2),
+        sampleRate: bytes.readUInt32LE(start + 4),
+        bits: bytes.readUInt16LE(start + 14),
+      };
+    } else if (id === 'data') {
+      data = bytes.subarray(start, start + size);
+    }
+    offset = start + size + (size % 2);
+  }
+  if (!format || !data
+    || format.channels !== 1
+    || format.sampleRate !== SAMPLE_RATE
+    || format.bits !== 16
+    || data.byteLength === 0
+    || data.byteLength % 2 !== 0) {
+    throw new Error('The transcription sample must be 16 kHz mono 16-bit PCM.');
+  }
+  return new Uint8Array(data);
+}
+
+function expectedTranscriptWords(text: string) {
+  const normalized = text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  return FOUNDRY_LOCAL_SAMPLE_PHRASE.toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean)
+    .every((word) => normalized.split(' ').includes(word));
+}
+
+export function createFoundryLocalRecognitionStream(
+  model: IModel,
+  sdk: FoundryLocalAudioSdk = defaultAudioSdk,
+): LocalRecognitionStream {
+  let audioSession: AudioSession | null = null;
+  let queue: ItemQueue | null = null;
+  let stream: StreamingResponse | null = null;
+  let consumer: Promise<void> | null = null;
+  let controller: AbortController | null = null;
+  let listeners: LocalRecognitionEvents | null = null;
+  let finalCount = 0;
+
+  const emitResponseResults = async () => {
+    if (!stream) return;
+    const response = await stream.response;
+    if (finalCount > 0) return;
+    for (const item of response.output) {
+      if (item.type !== 'speechResult') continue;
+      for (const segment of item.segments) {
+        const text = segment.text.trim();
+        if (segment.kind !== 'final' || !text) continue;
+        finalCount += 1;
+        listeners?.final(text);
+      }
+    }
+    if (response.finishReason === 'error') throw new Error('Foundry Local recognition failed.');
+  };
+
+  const cleanup = () => {
+    queue?.dispose();
+    queue = null;
+    audioSession?.dispose();
+    audioSession = null;
+    stream = null;
+    controller = null;
+  };
+
+  return {
+    async start(events) {
+      if (audioSession) throw new Error('Recognition stream is already active.');
+      listeners = events;
+      audioSession = sdk.audioSession(model);
+      queue = sdk.itemQueue();
+      controller = new AbortController();
+      const request = sdk.request()
+        .addItem(sdk.audioDescriptor('pcm', SAMPLE_RATE, 1))
+        .addItem(queue)
+        .setOptions({ additionalOptions: { language: 'en' } });
+      stream = audioSession.processStreamingRequest(request, { signal: controller.signal });
+      consumer = (async () => {
+        try {
+          for await (const item of stream!) {
+            if (item.type !== 'speechSegment') continue;
+            const text = item.text.trim();
+            if (!text) continue;
+            if (item.kind === 'partial') listeners?.partial(text);
+            if (item.kind === 'final') {
+              finalCount += 1;
+              listeners?.final(text);
+            }
+          }
+          await emitResponseResults();
+        } catch {
+          if (!controller?.signal.aborted) listeners?.error();
+        }
+      })();
+    },
+    write(pcm) {
+      if (!queue || queue.finished) throw new Error('Recognition stream is not accepting audio.');
+      queue.push(sdk.bytes(new Uint8Array(pcm)));
+    },
+    async finish() {
+      if (!queue || !consumer) throw new Error('Recognition stream is not active.');
+      queue.markFinished();
+      await consumer;
+      cleanup();
+    },
+    async cancel() {
+      if (!queue) return;
+      controller?.abort();
+      queue.markFinished();
+      await consumer?.catch(() => {});
+      cleanup();
+    },
+  };
+}
+
+export class FoundryLocalSpeech {
+  private manager: FoundryLocalManager | null = null;
+  private model: IModel | null = null;
+  private initialization: Promise<void> | null = null;
+  private operation: Promise<void> | null = null;
+  private downloadController: AbortController | null = null;
+  private state: FoundryLocalModelStatus['state'];
+  private progress: number | null = null;
+  private message = 'Checking the local model.';
+
+  constructor(
+    private readonly options: {
+      appDataPath: string;
+      packaged: boolean;
+      resourcesPath: string;
+      forceFixture?: boolean;
+      createManager?: (config: Parameters<typeof FoundryLocalManager.create>[0]) => FoundryLocalManager;
+      audioSdk?: FoundryLocalAudioSdk;
+      samplePcmPath?: string;
+    },
+  ) {
+    this.state = options.forceFixture ? 'ready' : 'initializing';
+    if (options.forceFixture) this.message = 'Fixture voice and transcription are active.';
+  }
+
+  status(): FoundryLocalModelStatus {
+    const backend = this.options.forceFixture
+      ? 'fixture'
+      : this.state === 'ready'
+        ? 'foundry-local'
+        : 'unavailable';
+    return {
+      backend,
+      state: this.state,
+      model: FOUNDRY_LOCAL_MODEL_ALIAS,
+      progress: this.progress,
+      cached: this.options.forceFixture ? false : Boolean(this.model?.isCached),
+      ready: this.state === 'ready',
+      message: this.message,
+    };
+  }
+
+  initialize() {
+    if (this.options.forceFixture) return Promise.resolve();
+    if (this.initialization) return this.initialization;
+    this.initialization = this.loadCachedModel();
+    return this.initialization;
+  }
+
+  private async getModel() {
+    if (this.model) return this.model;
+    if (!this.manager) {
+      const createManager = this.options.createManager ?? FoundryLocalManager.create;
+      const dataPath = path.join(this.options.appDataPath, 'foundry-local');
+      this.manager = createManager({
+        appName: 'InterviewCoach',
+        appDataDir: dataPath,
+        modelCacheDir: path.join(dataPath, 'models'),
+        logsDir: path.join(dataPath, 'logs'),
+        libraryPath: resolveFoundryLocalLibraryPath(this.options),
+        disableNonessentialTelemetry: true,
+        logLevel: 'error',
+      });
+    }
+    this.model = await this.manager.catalog.getModel(FOUNDRY_LOCAL_MODEL_ALIAS);
+    return this.model;
+  }
+
+  private async loadCachedModel() {
+    try {
+      const model = await this.getModel();
+      if (!model.isCached) {
+        this.state = 'not-downloaded';
+        this.message = 'Download Nemotron Speech Streaming to enable on-device transcription.';
+        return;
+      }
+      this.state = 'loading';
+      this.message = 'Loading the cached transcription model.';
+      await model.load();
+      this.state = 'ready';
+      this.message = 'Nemotron Speech Streaming is ready on this PC.';
+    } catch {
+      this.state = 'error';
+      this.message = 'Foundry Local could not start. Retry the model load.';
+    }
+  }
+
+  startDownload() {
+    if (this.options.forceFixture || this.state === 'ready' || this.operation) return this.status();
+    this.state = 'downloading';
+    this.progress = 0;
+    this.message = 'Downloading Nemotron Speech Streaming.';
+    this.downloadController = new AbortController();
+    this.operation = this.downloadAndLoad(this.downloadController.signal).finally(() => {
+      this.operation = null;
+      this.downloadController = null;
+    });
+    return this.status();
+  }
+
+  private async downloadAndLoad(signal: AbortSignal) {
+    try {
+      await this.initialize();
+      const model = await this.getModel();
+      if (!model.isCached) {
+        this.state = 'downloading';
+        this.message = 'Downloading Nemotron Speech Streaming.';
+        await model.download((progress) => {
+          if (signal.aborted) return;
+          this.progress = Math.max(0, Math.min(100, progress));
+        }, signal);
+      }
+      if (signal.aborted) {
+        this.state = model.isCached ? 'not-downloaded' : 'not-downloaded';
+        this.progress = null;
+        this.message = 'Download stopped. You can try again.';
+        return;
+      }
+      this.state = 'loading';
+      this.message = 'Loading Nemotron Speech Streaming.';
+      await model.load();
+      this.state = 'ready';
+      this.progress = 100;
+      this.message = 'Nemotron Speech Streaming is ready on this PC.';
+    } catch {
+      this.state = signal.aborted ? 'not-downloaded' : 'error';
+      this.progress = null;
+      this.message = signal.aborted
+        ? 'Download stopped. You can try again.'
+        : 'The model could not be downloaded or loaded. Retry.';
+    }
+  }
+
+  cancelDownload() {
+    this.downloadController?.abort();
+    return this.status();
+  }
+
+  retry() {
+    if (this.options.forceFixture || this.operation) return this.status();
+    const controller = new AbortController();
+    this.downloadController = controller;
+    this.state = 'loading';
+    this.message = 'Retrying the local transcription model.';
+    this.operation = this.downloadAndLoad(controller.signal).finally(() => {
+      this.operation = null;
+      this.downloadController = null;
+    });
+    return this.status();
+  }
+
+  async testTranscription() {
+    await this.initialize();
+    if (this.options.forceFixture) {
+      return { ok: true as const, transcript: 'Fixture transcription completed.', finalSegments: 1 };
+    }
+    if (this.state !== 'ready' || !this.model) throw new Error('The local transcription model is not ready.');
+    if (!this.options.samplePcmPath) throw new Error('The transcription sample is unavailable.');
+    const samplePcm = await readPcm16Wav(this.options.samplePcmPath);
+    const model = this.model;
+    const sdk = this.options.audioSdk ?? defaultAudioSdk;
+    const audioSession = sdk.audioSession(model);
+    const queue = sdk.itemQueue();
+    const request = sdk.request()
+      .addItem(sdk.audioDescriptor('pcm', SAMPLE_RATE, 1))
+      .addItem(queue)
+      .setOptions({ additionalOptions: { language: 'en' } });
+    const controller = new AbortController();
+    const stream = audioSession.processStreamingRequest(request, { signal: controller.signal });
+    let transcript = '';
+    let finalSegments = 0;
+    try {
+      const inference = (async () => {
+        for await (const item of stream) {
+          if (item.type === 'speechSegment' && item.kind === 'final') {
+            transcript = [transcript, item.text].filter(Boolean).join(' ').slice(0, 4_000);
+            finalSegments += 1;
+          }
+        }
+        const response = await stream.response;
+        for (const item of response.output) {
+          if (item.type === 'speechResult') {
+            transcript = item.text.slice(0, 4_000);
+            finalSegments = item.segments.length;
+          }
+        }
+        if (response.finishReason === 'error') throw new Error('Transcription test failed.');
+      })();
+      const frameBytes = FRAME_SAMPLES * 2;
+      for (let offset = 0; offset < samplePcm.byteLength; offset += frameBytes) {
+        queue.push(sdk.bytes(samplePcm.subarray(offset, Math.min(offset + frameBytes, samplePcm.byteLength))));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      queue.markFinished();
+      await inference;
+      if (!expectedTranscriptWords(transcript)) {
+        throw new Error(`The transcription sample returned no expected words: "${transcript.trim()}"`);
+      }
+      return { ok: true as const, transcript, finalSegments };
+    } finally {
+      queue.dispose();
+      audioSession.dispose();
+    }
+  }
+
+  createRecognitionStream(): LocalRecognitionStream {
+    if (this.options.forceFixture) throw new Error('Fixture capture is supplied separately.');
+    if (this.state !== 'ready' || !this.model) throw new Error('The local transcription model is not ready.');
+    return createFoundryLocalRecognitionStream(this.model, this.options.audioSdk);
+  }
+
+  async close() {
+    this.downloadController?.abort();
+    await this.operation?.catch(() => {});
+    await this.model?.unload().catch(() => {});
+    this.manager?.dispose();
+    this.manager = null;
+    this.model = null;
+  }
+}
+
+export async function runFoundryLocalSpike(options: {
+  appDataPath: string;
+  packaged: boolean;
+  resourcesPath: string;
+  samplePcmPath: string;
+  onProgress?: (progress: number) => void;
+}) {
+  const libraryPath = resolveFoundryLocalLibraryPath(options);
+  const dataPath = path.join(options.appDataPath, 'foundry-local');
+  const manager = FoundryLocalManager.create({
+    appName: 'InterviewCoach',
+    appDataDir: dataPath,
+    modelCacheDir: path.join(dataPath, 'models'),
+    logsDir: path.join(dataPath, 'logs'),
+    libraryPath,
+    disableNonessentialTelemetry: true,
+    logLevel: 'error',
+  });
+  let model: IModel | null = null;
+  let session: AudioSession | null = null;
+  let queue: ItemQueue | null = null;
+  try {
+    model = await manager.catalog.getModel(FOUNDRY_LOCAL_MODEL_ALIAS);
+    const cachedBefore = model.isCached;
+    if (!cachedBefore) {
+      await model.download(options.onProgress, AbortSignal.timeout(90 * 60_000));
+    }
+    await model.load();
+    session = new AudioSession(model);
+    queue = new ItemQueue();
+    const request = new Request()
+      .addItem(Item.audioDescriptor('pcm', SAMPLE_RATE, 1))
+      .addItem(queue)
+      .setOptions({ additionalOptions: { language: 'en' } });
+    const stream = session.processStreamingRequest(request);
+    const transcript = { text: '', finalSegments: 0 };
+    const inference = (async () => {
+      for await (const item of stream) {
+        if (item.type === 'speechSegment') {
+          if (item.kind === 'partial') transcript.text = item.text;
+          if (item.kind === 'final') {
+            transcript.text = [transcript.text, item.text].filter(Boolean).join(' ').slice(-4_000);
+            transcript.finalSegments += 1;
+          }
+        } else if (item.type === 'speechResult') {
+          transcript.text = item.text.slice(0, 4_000);
+          transcript.finalSegments = item.segments.length;
+        }
+      }
+      const response = await stream.response;
+      for (const item of response.output) {
+        if (item.type !== 'speechResult') continue;
+        transcript.text = item.text.slice(0, 4_000);
+        transcript.finalSegments = item.segments.filter((segment) => segment.kind === 'final').length;
+      }
+      return { finishReason: response.finishReason, outputCount: response.output.length };
+    })();
+
+    const samplePcm = await readPcm16Wav(options.samplePcmPath);
+    const frameBytes = FRAME_SAMPLES * 2;
+    for (let offset = 0; offset < samplePcm.byteLength; offset += frameBytes) {
+      queue.push(Item.bytes(samplePcm.subarray(offset, Math.min(offset + frameBytes, samplePcm.byteLength))));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    queue.markFinished();
+    const response = await inference;
+    const loaded = await model.isLoaded();
+    if (!loaded || response.finishReason === 'error') {
+      throw new Error('Foundry Local PCM inference did not complete successfully.');
+    }
+    const expectedWordsMatched = expectedTranscriptWords(transcript.text);
+    return {
+      model: model.alias,
+      modelId: model.id,
+      modelPath: model.path,
+      cachePath: path.join(options.appDataPath, 'foundry-local', 'models'),
+      libraryPath,
+      cachedBefore,
+      cachedAfter: model.isCached,
+      loaded,
+      inference: {
+        sampleRate: SAMPLE_RATE,
+        channels: 1,
+        pcmBytes: samplePcm.byteLength,
+        finishReason: response.finishReason,
+        outputCount: response.outputCount,
+        finalSegments: transcript.finalSegments,
+        text: transcript.text,
+        expectedWordsMatched,
+      },
+    };
+  } finally {
+    queue?.dispose();
+    session?.dispose();
+    if (model) await model.unload().catch(() => {});
+    manager.dispose();
+  }
+}

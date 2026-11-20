@@ -18,6 +18,7 @@
       "maxItems": 30
     },
     "employerClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 60 },
+    "frameworkClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 12 },
     "suppliedClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 60 },
     "generalSuggestions": {
       "type": "array",
@@ -49,6 +50,6 @@
       "additionalProperties": false
     }
   },
-  "required": ["roleScope", "seniority", "competencies", "employerClaims", "suppliedClaims", "generalSuggestions", "gaps", "sourceStatus"],
+  "required": ["roleScope", "seniority", "competencies", "employerClaims", "frameworkClaims", "suppliedClaims", "generalSuggestions", "gaps", "sourceStatus"],
   "additionalProperties": false
 }

@@ -1,7 +1,7 @@
 {
   "type": "function",
   "name": "public_reader",
-  "description": "Read approved public URLs and return bounded text excerpts.",
+  "description": "Read pages at approved public URLs. Return excerpts within the page count and total character limits.",
   "parameters": {
     "type": "object",
     "properties": {

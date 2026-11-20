@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Interview Coach Settings - Foundry Local mock</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "Source Sans 3", "Segoe UI", sans-serif;
+      color: #f3f4ed;
+      background: #101817;
+      --workspace: #101817;
+      --surface: #15201f;
+      --field: #1c2725;
+      --divider: #354741;
+      --line: #526a5f;
+      --text: #f3f4ed;
+      --muted: #b5c5bd;
+      --accent: #a4e5cf;
+      --accent-surface: #233d34;
+      --danger: #f1b5aa;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; background: var(--workspace); }
+    button, input { font: inherit; }
+    button { color: inherit; }
+    button:focus-visible, input:focus-visible {
+      outline: 3px solid var(--accent);
+      outline-offset: 3px;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      display: flex;
+      min-height: 68px;
+      align-items: center;
+      gap: 10px;
+      padding: 0 max(24px, calc((100vw - 1120px) / 2));
+      border-bottom: 1px solid var(--divider);
+      background: var(--surface);
+    }
+    .back, .text-button, .icon-button {
+      border: 0;
+      color: var(--muted);
+      background: transparent;
+      cursor: pointer;
+    }
+    .back {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 0;
+      font-weight: 650;
+    }
+    .back svg, .icon { width: 18px; height: 18px; }
+    .page {
+      display: grid;
+      width: min(1120px, calc(100vw - 48px));
+      grid-template-columns: minmax(0, 760px) 300px;
+      gap: 60px;
+      padding: 72px 0 90px;
+      margin: 0 auto;
+    }
+    h1 {
+      margin: 0;
+      font-size: clamp(2.25rem, 5vw, 3rem);
+      line-height: 1.12;
+      letter-spacing: -.025em;
+    }
+    h2 { margin: 0; font-size: 24px; letter-spacing: -.012em; }
+    h3 { margin: 0; font-size: 18px; }
+    p { margin: 10px 0 0; color: var(--muted); line-height: 1.45; }
+    .section {
+      padding-top: 26px;
+      margin-top: 30px;
+      border-top: 1px solid var(--divider);
+    }
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 18px;
+    }
+    .section-head span, .eyebrow {
+      color: var(--accent);
+      font-size: 14px;
+      font-weight: 650;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(300px, auto);
+      align-items: center;
+      gap: 24px;
+      padding: 21px 0;
+      border-top: 1px solid var(--divider);
+    }
+    .section-head + .row { margin-top: 18px; }
+    .controls {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 10px;
+    }
+    .button {
+      display: inline-flex;
+      min-height: 42px;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      color: var(--accent);
+      background: var(--surface);
+      font-weight: 650;
+      cursor: pointer;
+    }
+    .button-primary {
+      color: var(--workspace);
+      border-color: var(--accent);
+      background: var(--accent);
+    }
+    .button-danger { color: var(--danger); border-color: var(--danger); }
+    select, input {
+      min-height: 43px;
+      padding: 8px 12px;
+      border: 1px solid var(--divider);
+      border-radius: 8px;
+      color: var(--text);
+      background: var(--field);
+    }
+    select { min-width: 220px; }
+    input { width: 100%; }
+    .characters {
+      display: flex;
+      padding: 3px;
+      border: 1px solid var(--divider);
+      border-radius: 9px;
+      background: var(--field);
+    }
+    .characters span {
+      min-width: 108px;
+      padding: 10px;
+      border-radius: 6px;
+      text-align: center;
+    }
+    .characters .selected {
+      color: var(--accent);
+      border: 1px solid var(--accent);
+      background: var(--accent-surface);
+    }
+    .model-panel {
+      padding: 18px;
+      margin-top: 18px;
+      border: 1px solid var(--divider);
+      border-radius: 13px;
+      background: var(--surface);
+    }
+    .model-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 20px;
+    }
+    .model-name { font-size: 18px; font-weight: 700; }
+    .status {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      color: var(--accent);
+      font-size: 14px;
+      font-weight: 650;
+    }
+    .status::before {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      content: "";
+    }
+    .status.warn { color: var(--danger); }
+    .progress-shell {
+      width: 100%;
+      height: 7px;
+      margin-top: 18px;
+      overflow: hidden;
+      border-radius: 999px;
+      background: var(--divider);
+    }
+    .progress-fill { height: 100%; width: 42%; background: var(--accent); }
+    .model-meta, .model-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 16px;
+    }
+    .model-meta { color: var(--muted); font-size: 14px; }
+    .test-result {
+      padding: 14px;
+      margin-top: 16px;
+      border-left: 1px solid var(--accent);
+      color: var(--text);
+      background: var(--accent-surface);
+    }
+    .state-picker {
+      position: sticky;
+      top: 98px;
+      align-self: start;
+      padding: 18px;
+      border: 1px solid var(--divider);
+      border-radius: 13px;
+      background: var(--surface);
+    }
+    .state-picker h2 { font-size: 18px; }
+    .state-list {
+      display: grid;
+      gap: 8px;
+      margin-top: 16px;
+    }
+    .state-list button {
+      min-height: 40px;
+      padding: 8px 10px;
+      border: 1px solid var(--divider);
+      border-radius: 8px;
+      color: var(--muted);
+      background: transparent;
+      text-align: left;
+      cursor: pointer;
+    }
+    .state-list button.active {
+      color: var(--accent);
+      border-color: var(--accent);
+      background: var(--accent-surface);
+    }
+    .cloud-grid { display: grid; gap: 14px; margin-top: 18px; }
+    .connection {
+      padding: 16px;
+      border: 1px solid var(--divider);
+      border-radius: 12px;
+      background: var(--surface);
+    }
+    .connection-head {
+      display: flex;
+      align-items: start;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .connection-fields {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(180px, .65fr) auto;
+      align-items: end;
+      gap: 10px;
+      margin-top: 14px;
+    }
+    label {
+      display: grid;
+      gap: 6px;
+      color: var(--muted);
+      font-size: 14px;
+    }
+    .switch-line { display: flex; align-items: center; justify-content: space-between; }
+    .switch {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .track {
+      width: 42px;
+      height: 24px;
+      padding: 3px;
+      border-radius: 999px;
+      background: var(--accent);
+    }
+    .track::after {
+      display: block;
+      width: 18px;
+      height: 18px;
+      margin-left: 18px;
+      border-radius: 50%;
+      background: var(--workspace);
+      content: "";
+    }
+    [hidden] { display: none !important; }
+    @media (max-width: 920px) {
+      .page { grid-template-columns: 1fr; width: min(760px, calc(100vw - 36px)); }
+      .state-picker { position: static; order: -1; }
+      .state-list { grid-template-columns: repeat(2, 1fr); }
+    }
+    @media (max-width: 680px) {
+      .topbar { padding: 0 18px; }
+      .page { width: calc(100vw - 36px); padding-top: 44px; }
+      .row { grid-template-columns: 1fr; gap: 14px; }
+      .controls { justify-content: flex-start; flex-wrap: wrap; }
+      .model-top, .model-actions, .section-head { align-items: flex-start; flex-direction: column; }
+      .connection-fields { grid-template-columns: 1fr; }
+      .connection-fields .button { width: 100%; }
+      .characters { width: 100%; }
+      .characters span { min-width: 0; flex: 1; }
+      select { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <button class="back" type="button" aria-label="Return to Interview Coach">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5m7 7-7-7 7-7"/></svg>
+      Interview Coach
+    </button>
+  </header>
+  <main class="page">
+    <div>
+      <div class="intro">
+        <h1>Settings</h1>
+        <p>Set up your next interview and manage the ones you save.</p>
+      </div>
+
+      <div id="loading" hidden>
+        <div class="progress-shell" aria-label="Model load progress"><div class="progress-fill" style="width:76%"></div></div>
+        <div class="model-meta"><span>Loading model</span><span>Keep this window open.</span></div>
+      </div>
+
+      <section class="section">
+        <div class="section-head">
+          <h2>Interviewer</h2>
+          <span>Applies to your next interview</span>
+        </div>
+        <div class="row">
+          <div><h3>Voice</h3><p>Choose how the interviewer sounds.</p></div>
+          <div class="controls">
+            <select aria-label="Interviewer voice"><option>MAI Voice 2</option><option>Default local voice</option></select>
+            <button class="button" type="button">▶ Preview</button>
+          </div>
+        </div>
+        <div class="row">
+          <div><h3>Character</h3><p>Choose how the interviewer follows up.</p></div>
+          <div class="characters" aria-label="Interviewer character">
+            <span class="selected">Supportive</span><span>Neutral</span><span>Challenging</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2>Local transcription</h2>
+          <span>Runs on this PC</span>
+        </div>
+        <div class="model-panel">
+          <div class="model-top">
+            <div>
+              <div class="model-name">Nemotron Speech Streaming · Foundry Local</div>
+              <p>Microphone audio stays in memory on this PC. Only submitted text goes to the Interviewer and Coach.</p>
+            </div>
+            <span id="model-status" class="status">Ready</span>
+          </div>
+
+          <div id="not-downloaded" hidden>
+            <div class="model-actions">
+              <div class="model-meta">Model files: 2.1 GB</div>
+              <button class="button button-primary" type="button" data-state="downloading">Download model</button>
+            </div>
+          </div>
+
+          <div id="downloading" hidden>
+            <div class="progress-shell" aria-label="Download progress"><div class="progress-fill"></div></div>
+            <div class="model-meta"><span>Downloading · 882 MB of 2.1 GB</span><span>42%</span></div>
+            <div class="model-actions">
+              <button class="text-button" type="button">Cancel download</button>
+              <span class="model-meta">Keep this window open.</span>
+            </div>
+          </div>
+
+          <div id="ready">
+            <div class="model-meta"><span>Loaded from local cache</span><span>2.1 GB</span></div>
+            <div class="model-actions">
+              <span class="model-meta">Ready for Home and interview capture.</span>
+              <button class="button" type="button" data-state="test">Test transcription</button>
+            </div>
+          </div>
+
+          <div id="test" hidden>
+            <div class="test-result">
+              <strong>Sample transcript</strong>
+              <p>This sample voice recording is used for testing speech recognition systems.</p>
+            </div>
+            <div class="model-actions">
+              <span class="status">Transcript ready</span>
+              <button class="button" type="button" data-state="ready">Done</button>
+            </div>
+          </div>
+
+          <div id="error" hidden>
+            <div class="test-result" style="border-color:var(--danger);background:color-mix(in srgb, var(--danger) 15%, var(--workspace))">
+              <strong>Could not load the transcription model.</strong>
+              <p>Close other apps that use the model, then try again.</p>
+            </div>
+            <div class="model-actions">
+              <span class="model-meta">No microphone was opened.</span>
+              <button class="button button-danger" type="button" data-state="downloading">Retry</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <h2>Audio</h2>
+        <div class="row">
+          <div>
+            <h3>Microphone</h3>
+            <p>Uses Foundry Local transcription. You can type at any time.</p>
+          </div>
+          <div class="controls">
+            <span class="eyebrow" style="color:var(--muted)">No test yet</span>
+            <button class="button" type="button">Test microphone</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <h2>Coaching</h2>
+        <div class="row">
+          <div><h3>Play a sound for coaching cues</h3><p>Visual cues and on-demand feedback stay available.</p></div>
+          <div class="switch"><span>On</span><span class="track" aria-label="Coaching cue sound on"></span></div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2>Azure connections</h2>
+          <span>Saved for the next interview</span>
+        </div>
+        <p>Active interviews keep the connection settings they started with. Tests use synthetic requests.</p>
+        <div class="cloud-grid">
+          <article class="connection">
+            <div class="connection-head"><div><h3>Interview agents</h3><p>Shared Responses endpoint for the Interviewer and Coach.</p></div><span class="status">Ready</span></div>
+            <div class="connection-fields">
+              <label>Responses endpoint<input value="https://asabbour-demo-resource.cognitiveservices.azure.com/"></label>
+              <label>Deployment<input value="gpt-6.2-sol"></label>
+              <button class="button" type="button">Test</button>
+            </div>
+          </article>
+          <article class="connection">
+            <div class="connection-head"><div><h3>Decision-1 shadow</h3><p>Optional comparison. It does not affect live interview flow.</p></div><span class="status" style="color:var(--muted)">Off</span></div>
+            <div class="connection-fields">
+              <label>Prediction endpoint<input value="https://asabbour-demo-resource.cognitiveservices.azure.com/providers/microsoft/v1/systemone"></label>
+              <label>Deployment<input value="Decision-1"></label>
+              <button class="button" type="button">Test shadow</button>
+            </div>
+          </article>
+          <article class="connection">
+            <div class="connection-head"><div><h3>MAI Voice 2</h3><p>Interviewer and feedback voice output only.</p></div><span class="status warn">Needs access</span></div>
+            <div class="connection-fields">
+              <label>Speech endpoint<input value="https://eastus.tts.speech.microsoft.com/"></label>
+              <label>Voice<input value="en-US-Harper:MAI-Voice-2-Preview"></label>
+              <button class="button" type="button">Test</button>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div><h2>Saved interviews</h2><p>Saved interviews stay in this browser until you delete them.</p></div>
+          <button class="text-button" type="button">Refresh</button>
+        </div>
+        <div class="connection">
+          <div class="switch-line"><div><h3>Product designer</h3><p>3 of 6 questions answered · Product design packet</p></div><div class="controls"><button class="button" type="button">Resume</button><button class="text-button" type="button" style="color:var(--danger)">Delete</button></div></div>
+        </div>
+      </section>
+    </div>
+
+    <aside class="state-picker" aria-label="Local model mock states">
+      <h2>Preview state</h2>
+      <p>Select a state to inspect the local model controls.</p>
+      <div class="state-list">
+        <button type="button" data-state="not-downloaded">Not downloaded</button>
+        <button type="button" data-state="downloading">Downloading</button>
+        <button type="button" data-state="loading">Loading</button>
+        <button class="active" type="button" data-state="ready">Ready</button>
+        <button type="button" data-state="test">Test result</button>
+        <button type="button" data-state="error">Load error</button>
+      </div>
+    </aside>
+  </main>
+  <script>
+    const states = {
+      "not-downloaded": { node: "not-downloaded", text: "Not downloaded", warn: false },
+      downloading: { node: "downloading", text: "Downloading · 42%", warn: false },
+      loading: { node: "loading", text: "Loading model", warn: false },
+      ready: { node: "ready", text: "Ready", warn: false },
+      test: { node: "test", text: "Test complete", warn: false },
+      error: { node: "error", text: "Model error", warn: true }
+    };
+    const modelStatus = document.querySelector("#model-status");
+    function showState(name) {
+      Object.values(states).forEach(({ node }) => document.getElementById(node).hidden = true);
+      const state = states[name];
+      document.getElementById(state.node).hidden = false;
+      modelStatus.textContent = state.text;
+      modelStatus.classList.toggle("warn", state.warn);
+      document.querySelectorAll("[data-state]").forEach(button => {
+        button.classList.toggle("active", button.dataset.state === name && button.closest(".state-list"));
+      });
+    }
+    document.querySelectorAll("[data-state]").forEach(button => {
+      button.addEventListener("click", () => showState(button.dataset.state));
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,73 @@
+{
+  "name": "interview-coach-local-prototype",
+  "private": true,
+  "version": "0.1.0",
+  "productName": "Interview Coach",
+  "description": "A personal desktop interview practice app.",
+  "type": "module",
+  "main": "build/desktop/main.mjs",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc -b && vite build",
+    "build:web": "vite build",
+    "typecheck": "tsc -b --pretty false",
+    "test": "vitest run --exclude \"src/agent/__tests__/**\" && node --test \"src/agent/__tests__/core.test.ts\"",
+    "desktop:build": "npm run typecheck && npm run build:web && node scripts/copy-agent-assets.mjs && esbuild desktop/main.ts --bundle --platform=node --format=esm --external:electron --external:@azure/identity --external:foundry-local-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/desktop/main.mjs && esbuild desktop/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=build/desktop/preload.cjs",
+    "desktop:dev": "npm run desktop:build && electron build/desktop/main.mjs",
+    "desktop:smoke": "npm run desktop:build && electron build/desktop/main.mjs --smoke",
+    "desktop:smoke-pipes": "node scripts/test-smoke-pipes.mjs",
+    "desktop:secret-store-smoke-source": "npm run desktop:build && electron build/desktop/main.mjs --secret-store-smoke",
+    "desktop:secret-store-smoke": "npm run desktop:package && node scripts/run-packaged-secret-store-smoke.mjs",
+    "desktop:speech-smoke": "npm run desktop:build && electron build/desktop/main.mjs --speech-smoke",
+    "desktop:package": "npm run desktop:build && electron-builder --win --arm64 --dir",
+    "desktop:foundry-smoke": "npm run desktop:build && electron build/desktop/main.mjs --foundry-smoke",
+    "desktop:foundry-local-smoke": "npm run desktop:build && electron build/desktop/main.mjs --foundry-local-smoke",
+    "desktop:decision-shadow": "esbuild desktop/decision-shadow.ts --bundle --platform=node --format=esm --external:@azure/identity --alias:@agent-core=./src/agent/index.ts --outfile=build/desktop/decision-shadow.mjs && node build/desktop/decision-shadow.mjs",
+    "desktop:slow-probe-smoke": "npm run desktop:build && electron build/desktop/main.mjs --smoke --slow-probe"
+  },
+  "dependencies": {
+    "@azure/identity": "^4.10.2",
+    "ajv": "^8.17.1",
+    "foundry-local-sdk": "^2.5.0",
+    "ipaddr.js": "^2.2.0",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.1.10",
+    "@types/react-dom": "^19.1.7",
+    "@vitejs/plugin-react": "^5.0.4",
+    "electron": "^42.11.18",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "typescript": "~5.9.3",
+    "vite": "^7.1.7",
+    "vitest": "^3.2.4"
+  },
+  "build": {
+    "appId": "com.interviewcoach.app",
+    "productName": "Interview Coach",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "build/desktop/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build/desktop/agent-assets",
+        "to": "agent-assets"
+      },
+      {
+        "from": "desktop/windows-secret-store.ps1",
+        "to": "windows-secret-store.ps1"
+      }
+    ],
+    "asarUnpack": [
+      "node_modules/foundry-local-sdk/prebuilds/**/*"
+    ]
+  }
+}

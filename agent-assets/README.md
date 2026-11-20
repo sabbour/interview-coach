@@ -21,6 +21,12 @@ a bounded result count. The core filters returned HTTPS URLs against approved
 hosts before calling the reader. Reader content, selected excerpts, and committed
 answers do not enter discovery. These host adapters are not model-callable tools.
 
+Research records company interview styles in `employerClaims` and sourced answer
+frameworks in `frameworkClaims`. Each claim cites a public excerpt. Preparation
+cites the relevant claims on each question and puts the expected evidence in
+the rubric anchors. The Coach uses those anchors to assess the submitted answer.
+Frameworks guide practice. Their names and the order of their steps do not earn points.
+
 ## Electron main integration
 
 Import the entrypoint from `src/agent/index.ts`:

@@ -1,3 +1,27 @@
 {
-  "buildPath": "comp"
+  "buildPath": "comp",
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "design-system-font-size",
+        "value": "14px",
+        "createdAt": "2026-11-20T08:36:52.019Z",
+        "reason": "Approved in DESIGN.md"
+      },
+      {
+        "rule": "design-system-font-size",
+        "value": "18px",
+        "createdAt": "2026-11-20T08:36:52.143Z",
+        "reason": "Approved in DESIGN.md"
+      },
+      {
+        "rule": "design-system-font-size",
+        "value": "24px",
+        "createdAt": "2026-11-20T08:37:18.199Z",
+        "reason": "Approved in DESIGN.md"
+      }
+    ]
+  }
 }

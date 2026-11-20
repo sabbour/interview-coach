@@ -34,9 +34,9 @@ When the coach has feedback, it gives the candidate a visual or audible cue. The
 
 Interview Coach uses the GitHub Copilot SDK in bring-your-own-key mode. It uses a Microsoft Foundry API key for model access.
 
-### Open Decisions
+### Data Retention
 
-The retention rules for interview materials and session data remain open.
+The local prototype stores explicitly saved interview attempts in this browser until the candidate deletes them. Other retention rules remain open.
 
 ## Brand Commitments
 

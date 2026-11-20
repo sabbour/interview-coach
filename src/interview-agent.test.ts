@@ -1,0 +1,113 @@
+import { describe, expect, it } from 'vitest';
+import type { PracticeQuestion, ReviewReply } from '../desktop/contracts';
+import { createSession, DEFAULT_SETTINGS } from './attempts';
+import { QUESTIONS } from './data';
+import { applyCoachCoverage, practiceQuestionToApp, probeQuestion, submittedTurn } from './interview-agent';
+
+const preparedQuestion: PracticeQuestion = {
+  id: 'prepared-1',
+  text: 'Describe a decision you made.',
+  competency: 'Judgment',
+  difficulty: 'intermediate',
+  claimIds: [],
+  generic: true,
+  followUpIntent: null,
+  anchors: [{
+    id: 'decision',
+    label: 'Explain the decision',
+    coveredWhen: 'trade-off | risk',
+    partialWhen: 'Name the option you rejected.',
+  }],
+};
+
+function activeSession() {
+  const session = createSession('', 'Product manager', 'Behavioral interview', [], DEFAULT_SETTINGS);
+  return {
+    ...session,
+    questions: [practiceQuestionToApp(preparedQuestion, 0)],
+    bundleRevision: 'a'.repeat(64),
+    evidenceRevision: `sha256:${'b'.repeat(64)}`,
+    rubricVersion: 'rubric-v1',
+  };
+}
+
+describe('Electron interview mapping', () => {
+  it('preserves rubric anchors in a typed submitted turn', () => {
+    const session = activeSession();
+    const question = session.questions[0];
+    expect(question.points[0]).toMatchObject({
+      id: 'decision',
+      keywords: ['trade-off', 'risk'],
+      tip: 'Name the option you rejected.',
+    });
+    expect(question.audio).toBe(QUESTIONS[0].audio);
+    expect(submittedTurn(session, question, 'turn-1', 'answer-1', 'I weighed the risk.')).toEqual({
+      interviewId: session.id,
+      turnId: 'turn-1',
+      question: { id: 'prepared-1', text: 'Describe a decision you made.' },
+      rubric: preparedQuestion.anchors,
+      committedAnswer: { version: 'answer-1', text: 'I weighed the risk.' },
+      evidenceRevision: session.evidenceRevision,
+      bundleRevision: session.bundleRevision,
+      rubricVersion: 'rubric-v1',
+    });
+  });
+
+  it('creates only the selected-anchor probe and applies matching Coach coverage', () => {
+    const session = activeSession();
+    const question = session.questions[0];
+    const turn = submittedTurn(session, question, 'turn-1', 'answer-1', 'I weighed the risk.');
+    const followUp = probeQuestion({
+      key: { interviewId: session.id, turnId: 'turn-1', answerVersion: 'answer-1', operation: 'proposeProbe' },
+      bundleRevision: session.bundleRevision!,
+      status: 'completed',
+      followUp: { anchorId: 'decision', text: 'What risk mattered most?' },
+    }, question, 'turn-1');
+    expect(followUp).toMatchObject({
+      id: 'followup-turn-1',
+      text: 'What risk mattered most?',
+      points: [{ id: 'decision' }],
+      rubricAnchors: preparedQuestion.anchors,
+    });
+
+    const review: ReviewReply = {
+      interviewId: session.id,
+      bundleRevision: session.bundleRevision!,
+      evidenceRevision: session.evidenceRevision!,
+      rubricVersion: session.rubricVersion!,
+      review: { keep: [], change: [], exercise: [] },
+      observations: [{
+        id: 'turn-1:decision',
+        answerId: 'turn-1',
+        questionId: 'prepared-1',
+        anchorId: 'decision',
+        rating: 'covered',
+        quote: 'risk',
+        quoteRange: { start: 13, end: 17 },
+        reason: 'The answer named a risk.',
+        provenance: {
+          operation: 'observe',
+          interviewId: session.id,
+          requestId: 'observe-1',
+          turnId: 'turn-1',
+          answerVersion: 'answer-1',
+          evidenceRevision: session.evidenceRevision!,
+          bundleRevision: session.bundleRevision!,
+          rubricVersion: session.rubricVersion!,
+          roleId: 'coach',
+          roleVersion: 'coach-v1',
+          skillId: 'observe',
+          skillVersion: 'observe-v1',
+          promptVersion: 'prompt-v1',
+          schemaVersion: 'schema-v1',
+        },
+      }],
+    };
+    const answered = {
+      ...session,
+      answers: { 'prepared-1': { answer: turn.committedAnswer.text, covered: [], turnId: turn.turnId, answerRevision: 'answer-1' } },
+    };
+    expect(applyCoachCoverage(answered, review).answers['prepared-1'].covered).toEqual(['decision']);
+    expect(applyCoachCoverage(answered, { ...review, bundleRevision: 'wrong' })).toBe(answered);
+  });
+});

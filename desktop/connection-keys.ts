@@ -1,0 +1,165 @@
+import { createHash } from 'node:crypto';
+import type {
+  ConnectionErrorCode,
+  ConnectionKeyRequest,
+  ConnectionKeyResult,
+  ConnectionKeySaveRequest,
+  ConnectionKeyStatusReply,
+  ConnectionService,
+  ProviderSettings,
+  SpeechSettings,
+} from './contracts';
+import { normalizeDecisionEndpoint } from './decision-shadow';
+import { normalizeFoundryEndpoint } from './foundry';
+import { normalizeSpeechEndpoint } from './speech';
+import { SecretStoreError, type SecretStore } from './secret-store';
+
+export class ConnectionKeyError extends Error {
+  constructor(readonly code: ConnectionErrorCode) {
+    super(code);
+    this.name = 'ConnectionKeyError';
+  }
+}
+
+export type ResolvedConnectionKey = {
+  service: ConnectionService;
+  endpoint: string;
+  target: string;
+  key: string | null;
+};
+
+export type ActiveConnectionSecrets = {
+  foundry: (ResolvedConnectionKey & { deployment: string }) | null;
+  decision: (ResolvedConnectionKey & { deployment: string }) | null;
+  speech: (ResolvedConnectionKey & { settings: SpeechSettings }) | null;
+};
+
+export function canonicalConnectionEndpoint(service: ConnectionService, endpoint: string) {
+  try {
+    switch (service) {
+      case 'foundry': return normalizeFoundryEndpoint(endpoint).href;
+      case 'decision': return normalizeDecisionEndpoint(endpoint).href;
+      case 'speech': return normalizeSpeechEndpoint(endpoint);
+    }
+  } catch {
+    throw new ConnectionKeyError('endpoint_invalid');
+  }
+}
+
+export function connectionSecretTarget(service: ConnectionService, canonicalEndpoint: string) {
+  const digest = createHash('sha256').update(canonicalEndpoint, 'utf8').digest('hex');
+  return `InterviewCoach/v1/${service}/${digest}`;
+}
+
+export function validateConnectionKeyDraft(draftKey: string): string {
+  if (!draftKey || Buffer.byteLength(draftKey, 'utf8') > 4_096
+    || !draftKey.trim() || /[\u0000-\u001f\u007f]/.test(draftKey)) {
+    throw new ConnectionKeyError('key_required');
+  }
+  return draftKey;
+}
+
+function storeErrorCode(error: unknown): ConnectionErrorCode {
+  if (error instanceof ConnectionKeyError) return error.code;
+  if (error instanceof SecretStoreError) return error.code;
+  return 'store_unavailable';
+}
+
+export class ConnectionKeyManager {
+  constructor(private readonly store: SecretStore) {}
+
+  async status(request: ConnectionKeyRequest): Promise<ConnectionKeyStatusReply> {
+    try {
+      const { key } = await this.resolveForEndpoint(request.service, request.endpoint);
+      return { configured: key !== null };
+    } catch (error) {
+      return { configured: false, error: storeErrorCode(error) };
+    }
+  }
+
+  async save(request: ConnectionKeySaveRequest): Promise<ConnectionKeyResult> {
+    try {
+      const key = validateConnectionKeyDraft(request.draftKey);
+      const endpoint = canonicalConnectionEndpoint(request.service, request.endpoint);
+      const target = connectionSecretTarget(request.service, endpoint);
+      await this.store.set(target, key);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: storeErrorCode(error) };
+    }
+  }
+
+  async remove(request: ConnectionKeyRequest): Promise<ConnectionKeyResult> {
+    try {
+      const endpoint = canonicalConnectionEndpoint(request.service, request.endpoint);
+      await this.store.delete(connectionSecretTarget(request.service, endpoint));
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: storeErrorCode(error) };
+    }
+  }
+
+  async resolve(
+    service: ConnectionService,
+    endpoint: string,
+    draftKey?: string,
+  ): Promise<ResolvedConnectionKey> {
+    const canonicalEndpoint = canonicalConnectionEndpoint(service, endpoint);
+    const target = connectionSecretTarget(service, canonicalEndpoint);
+    let key: string | null;
+    if (draftKey !== undefined) {
+      key = validateConnectionKeyDraft(draftKey);
+    } else {
+      try {
+        key = await this.store.get(target);
+      } catch (error) {
+        throw new ConnectionKeyError(storeErrorCode(error));
+      }
+    }
+    return { service, endpoint: canonicalEndpoint, target, key };
+  }
+
+  private async resolveForEndpoint(service: ConnectionService, endpoint: string) {
+    return this.resolve(service, endpoint);
+  }
+}
+
+export function requireConnectionKey(connection: ResolvedConnectionKey) {
+  if (!connection.key) throw new ConnectionKeyError('key_required');
+  return connection.key;
+}
+
+export async function captureInterviewSecrets(
+  settings: ProviderSettings,
+  keys: ConnectionKeyManager,
+): Promise<ActiveConnectionSecrets> {
+  let foundry: ActiveConnectionSecrets['foundry'] = null;
+  const foundryEndpoint = settings.responsesEndpoint.trim();
+  const foundryDeployment = settings.responsesDeployment.trim();
+  if (foundryEndpoint || foundryDeployment) {
+    if (!foundryEndpoint || !foundryDeployment) throw new ConnectionKeyError('endpoint_invalid');
+    const resolved = await keys.resolve('foundry', foundryEndpoint);
+    foundry = { ...resolved, key: requireConnectionKey(resolved), deployment: foundryDeployment };
+  }
+
+  let decision: ActiveConnectionSecrets['decision'] = null;
+  if (settings.decisionEndpoint.trim()) {
+    const resolved = await keys.resolve('decision', settings.decisionEndpoint);
+    decision = { ...resolved, deployment: settings.decisionDeployment };
+  }
+
+  let speech: ActiveConnectionSecrets['speech'] = null;
+  if (settings.speechEndpoint.trim()) {
+    const resolved = await keys.resolve('speech', settings.speechEndpoint);
+    speech = {
+      ...resolved,
+      settings: {
+        speechEndpoint: resolved.endpoint,
+        speechRegion: settings.speechRegion,
+        speechLocale: settings.speechLocale,
+        speechVoice: settings.speechVoice,
+      },
+    };
+  }
+  return { foundry, decision, speech };
+}

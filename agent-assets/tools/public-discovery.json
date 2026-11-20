@@ -1,7 +1,7 @@
 {
   "type": "function",
   "name": "public_discovery",
-  "description": "Find public source URLs for the supplied company and role on approved domains.",
+  "description": "Find public interview guides for the supplied company and role, including question styles and answer frameworks. Return URLs from approved domains.",
   "parameters": {
     "type": "object",
     "properties": {

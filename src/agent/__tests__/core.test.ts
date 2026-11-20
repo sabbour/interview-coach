@@ -24,6 +24,7 @@ const privateText = "I reduced request latency by 20 percent.";
 const researchOutput = {
   roleScope: "Build and operate backend platform services.",
   seniority: "Senior",
+  frameworkClaims: [],
   competencies: [{ id: "systems", name: "Platform systems", claimIds: ["claim-public"] }],
   employerClaims: [
     {
@@ -235,6 +236,80 @@ test("research and preparation use editable interviewer role and skill instructi
   assert.equal(fixture.requests.every((request) => request.correlation.bundleRevision === fixture.bundle.revision), true);
   assert.equal(JSON.stringify(fixture.requests[0].text.format.schema).includes("$ref"), false);
   assert.equal(Object.hasOwn(fixture.requests[0].text.format.schema, "definitions"), false);
+});
+
+test("preparation accepts a legacy saved brief without framework claims", async () => {
+  const fixture = await harness();
+  const research = await fixture.agent.interviewer.research(researchInput());
+  assert.ok(research.ok);
+  const legacyBrief = { ...research.value.brief };
+  delete legacyBrief.frameworkClaims;
+  assert.equal(Object.hasOwn(legacyBrief, "frameworkClaims"), false);
+
+  const prepared = await fixture.agent.interviewer.prepare({
+    interviewId: "interview-1",
+    requestId: "legacy-prepare",
+    evidenceRevision: research.value.evidence.revision,
+    role: "Backend engineer",
+    interviewType: "behavioral",
+    level: null,
+    questionCount: 1,
+    brief: legacyBrief,
+  });
+  assert.ok(prepared.ok);
+  assert.equal(Object.hasOwn(JSON.parse(fixture.requests[1].input).brief, "frameworkClaims"), false);
+});
+
+test("preparation accepts a question based on a public framework, separate from employer claims", async () => {
+  const quote = "Describe the action you took and what changed.";
+  const claim = { id: "action-result", text: "Explain the action and its result.", sourceId: "public-1", quote };
+  const anchor = { id: "action-result", label: "Action and result",
+    coveredWhen: "Describes a personal action and its result.", partialWhen: "Describes an action without a result." };
+  const question = { ...planOutput.questions[0], text: "Tell me about a service change you led.", anchors: [anchor], claimIds: [claim.id] };
+  const fixture = await harness({
+    pages: [{ ...sourcePage, text: quote }],
+    replies: {
+      research: { ...researchOutput, competencies: [], suppliedClaims: [], employerClaims: [], frameworkClaims: [claim] },
+      prepare: { questions: [question] },
+      observe: { observations: [{ anchorId: anchor.id, rating: "partial", quote: "I added a cache.", reason: "Action is clear. Result is missing." }],
+        feedback: { strength: "You named your change.", improvement: "Describe the effect of the cache." } },
+      review: { keep: [], change: [], exercise: [{ observationIds: ["turn-1:action-result"], text: "Practice explaining the effect of the cache." }] },
+    },
+  });
+  const research = await fixture.agent.interviewer.research(researchInput());
+  assert.ok(research.ok);
+  assert.deepEqual(research.value.brief.frameworkClaims, [claim]);
+  assert.deepEqual(research.value.brief.employerClaims, []);
+  const prepared = await fixture.agent.interviewer.prepare({
+    interviewId: "interview-1", requestId: "prepare-1", role: "Backend engineer", level: null,
+    interviewType: "behavioral", questionCount: 1, evidenceRevision: research.value.evidence.revision,
+    brief: research.value.brief,
+  });
+  assert.ok(prepared.ok);
+  assert.deepEqual(prepared.value.questions[0].claimIds, [claim.id]);
+  assert.deepEqual(JSON.parse(fixture.requests[1].input).brief.frameworkClaims, [claim]);
+  const turn = submittedTurn(fixture.bundle.revision, { question: { id: question.id, text: question.text },
+    committedAnswer: { version: "answer-v1", text: "I added a cache." }, rubric: prepared.value.questions[0].anchors,
+    rubricVersion: prepared.value.rubricVersion, evidenceRevision: research.value.evidence.revision });
+  const observation = await fixture.agent.coach.observe(turn);
+  assert.ok(observation.ok);
+  assert.equal(observation.value.observations[0].rating, "partial");
+  assert.deepEqual(JSON.parse(fixture.requests[2].input).turn.rubric, [anchor]);
+  const review = await fixture.agent.coach.review({ interviewId: turn.interviewId, requestId: "review", bundleRevision: turn.bundleRevision,
+    evidenceRevision: turn.evidenceRevision, rubricVersion: turn.rubricVersion, observations: observation.value.observations });
+  assert.ok(review.ok);
+  assert.deepEqual(review.value.exercise[0].observationIds, [observation.value.observations[0].id]);
+});
+
+test("research rejects answer frameworks attributed to a candidate or an unsupported public quote", async () => {
+  for (const [sourceId, quote] of [["candidate-notes", privateText], ["public-1", "Use the STAR method."]]) {
+    const fixture = await harness({ replies: {
+      research: { ...researchOutput, frameworkClaims: [{ id: "framework", text: "Use STAR.", sourceId, quote }] },
+    } });
+    const result = await fixture.agent.interviewer.research(researchInput());
+    assert.ok(!result.ok);
+    assert.equal(result.error.code, "invalid_output");
+  }
 });
 
 test("role and skill edits change the emitted model instructions", async () => {

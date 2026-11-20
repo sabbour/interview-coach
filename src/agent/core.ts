@@ -308,6 +308,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     }
     const claimIds = new Set([
       ...input.brief.employerClaims.map((claim) => claim.id),
+      ...(input.brief.frameworkClaims ?? []).map((claim) => claim.id),
       ...input.brief.suppliedClaims.map((claim) => claim.id),
     ]);
     const competencies = new Set(input.brief.competencies.map((item) => item.name));
@@ -913,12 +914,14 @@ function validateResearchBrief(
   if (!output) return invalidOutput("Research brief is malformed.");
   const sourceMap = new Map(sources.map((source) => [source.id, source]));
   const employerClaims = validateClaims(output.employerClaims, sourceMap, "employer_public");
+  const frameworkClaims = validateClaims(output.frameworkClaims ?? [], sourceMap, "employer_public");
   const suppliedClaims = validateClaims(output.suppliedClaims, sourceMap, "candidate_material");
-  if (!employerClaims || !suppliedClaims) {
+  if (!employerClaims || !frameworkClaims || !suppliedClaims) {
     return invalidOutput("A research claim cites a missing source or non-matching excerpt.");
   }
-  const allClaimIds = new Set([...employerClaims, ...suppliedClaims].map((claim) => claim.id));
-  if (allClaimIds.size !== employerClaims.length + suppliedClaims.length) {
+  const claims = [...employerClaims, ...frameworkClaims, ...suppliedClaims];
+  const allClaimIds = new Set(claims.map((claim) => claim.id));
+  if (allClaimIds.size !== claims.length) {
     return invalidOutput("Research claim IDs must be unique.");
   }
   const competencies = output.competencies as RoleBrief["competencies"];
@@ -931,7 +934,7 @@ function validateResearchBrief(
     return invalidOutput("A competency cites an unknown claim.");
   }
   const status =
-    employerClaims.length + suppliedClaims.length > 0
+    claims.length > 0
       ? "grounded"
       : output.generalSuggestions.length > 0
         ? "general_only"
@@ -946,6 +949,7 @@ function validateResearchBrief(
       seniority: output.seniority as string,
       competencies,
       employerClaims,
+      ...(output.frameworkClaims !== undefined ? { frameworkClaims } : {}),
       suppliedClaims,
       generalSuggestions: output.generalSuggestions as RoleBrief["generalSuggestions"],
       gaps: output.gaps as string[],
@@ -985,18 +989,20 @@ function validateClaims(
 
 function validateBriefShape(brief: RoleBrief): string | undefined {
   if (!brief || !Array.isArray(brief.employerClaims) || !Array.isArray(brief.suppliedClaims) ||
+      (brief.frameworkClaims !== undefined && !Array.isArray(brief.frameworkClaims)) ||
       !Array.isArray(brief.competencies) || !Array.isArray(brief.generalSuggestions)) {
     return "Research brief is malformed.";
   }
   const ids = new Set([
     ...brief.employerClaims.map((claim) => claim.id),
+    ...(brief.frameworkClaims ?? []).map((claim) => claim.id),
     ...brief.suppliedClaims.map((claim) => claim.id),
   ]);
-  if (ids.size !== brief.employerClaims.length + brief.suppliedClaims.length) {
+  if (ids.size !== brief.employerClaims.length + (brief.frameworkClaims?.length ?? 0) + brief.suppliedClaims.length) {
     return "Research claim IDs must be unique.";
   }
   for (const competency of brief.competencies) {
-    if (competency.claimIds.some((id) => !ids.has(id))) {
+    if (competency.claimIds.some((id: string) => !ids.has(id))) {
       return "Research brief contains an unknown claim reference.";
     }
   }

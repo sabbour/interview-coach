@@ -219,6 +219,7 @@ export interface RoleBrief {
   seniority: string;
   competencies: readonly Competency[];
   employerClaims: readonly SourcedClaim[];
+  frameworkClaims?: readonly SourcedClaim[];
   suppliedClaims: readonly SourcedClaim[];
   generalSuggestions: readonly GeneralSuggestion[];
   gaps: readonly string[];

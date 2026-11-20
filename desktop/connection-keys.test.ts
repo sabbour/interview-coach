@@ -1,0 +1,125 @@
+import { createHash } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import type { ConnectionKeyRequest, ProviderSettings } from './contracts';
+import {
+  canonicalConnectionEndpoint,
+  captureInterviewSecrets,
+  ConnectionKeyManager,
+  connectionSecretTarget,
+} from './connection-keys';
+import type { SecretStore } from './secret-store';
+
+class FakeSecretStore implements SecretStore {
+  readonly values = new Map<string, string>();
+  reads: string[] = [];
+
+  async get(target: string) {
+    this.reads.push(target);
+    return this.values.get(target) ?? null;
+  }
+
+  async set(target: string, secret: string) {
+    this.values.set(target, secret);
+  }
+
+  async delete(target: string) {
+    this.values.delete(target);
+  }
+}
+
+const settings: ProviderSettings = {
+  responsesEndpoint: '',
+  responsesDeployment: '',
+  decisionEndpoint: '',
+  decisionDeployment: 'Decision-1',
+  speechEndpoint: '',
+  speechRegion: '',
+  speechLocale: 'en-US',
+  speechVoice: 'en-US-Harper:MAI-Voice-2-Preview',
+};
+
+describe('connection key storage', () => {
+  it('scopes keys to a canonical endpoint and keeps replaced endpoints separate', async () => {
+    const store = new FakeSecretStore();
+    const keys = new ConnectionKeyManager(store);
+    const firstEndpoint = 'https://resource.cognitiveservices.azure.com/';
+    const firstCanonical = canonicalConnectionEndpoint('foundry', firstEndpoint);
+    const firstTarget = connectionSecretTarget('foundry', firstCanonical);
+
+    expect(await keys.save({ service: 'foundry', endpoint: firstEndpoint, draftKey: 'first-key' }))
+      .toEqual({ ok: true });
+    expect(await keys.save({
+      service: 'foundry',
+      endpoint: 'https://other.cognitiveservices.azure.com',
+      draftKey: 'replacement-key',
+    })).toEqual({ ok: true });
+    expect(await keys.resolve('foundry', firstEndpoint)).toMatchObject({
+      target: firstTarget,
+      key: 'first-key',
+    });
+    expect(await keys.resolve('foundry', 'https://other.cognitiveservices.azure.com'))
+      .toMatchObject({ key: 'replacement-key' });
+    expect(await keys.status({ service: 'foundry', endpoint: firstEndpoint })).toEqual({ configured: true });
+    expect(await keys.remove({ service: 'foundry', endpoint: firstEndpoint })).toEqual({ ok: true });
+    expect(await keys.resolve('foundry', firstEndpoint)).toMatchObject({ key: null });
+    expect(await keys.resolve('foundry', 'https://other.cognitiveservices.azure.com'))
+      .toMatchObject({ key: 'replacement-key' });
+  });
+
+  it('rejects invalid endpoints before it reads a key', async () => {
+    const store = new FakeSecretStore();
+    const keys = new ConnectionKeyManager(store);
+    const request: ConnectionKeyRequest = { service: 'foundry', endpoint: 'https://example.net' };
+
+    expect(await keys.status(request)).toEqual({ configured: false, error: 'endpoint_invalid' });
+    expect(store.reads).toEqual([]);
+    await expect(keys.resolve('speech', 'https://example.net')).rejects.toMatchObject({ code: 'endpoint_invalid' });
+    expect(store.reads).toEqual([]);
+  });
+
+  it('keeps test drafts in memory and captures interview keys for the exact endpoint', async () => {
+    const store = new FakeSecretStore();
+    const keys = new ConnectionKeyManager(store);
+    const endpoint = 'https://resource.cognitiveservices.azure.com';
+    const canonicalEndpoint = canonicalConnectionEndpoint('foundry', endpoint);
+    const target = connectionSecretTarget('foundry', canonicalEndpoint);
+    store.values.set(target, 'saved-key');
+
+    const draft = await keys.resolve('foundry', endpoint, 'draft-key');
+    expect(draft.key).toBe('draft-key');
+    expect(store.reads).toEqual([]);
+
+    const captured = await captureInterviewSecrets({
+      ...settings,
+      responsesEndpoint: endpoint,
+      responsesDeployment: 'gpt-test',
+      decisionEndpoint: endpoint,
+      speechEndpoint: 'https://eastus.tts.speech.microsoft.com',
+    }, keys);
+    expect(captured.foundry).toMatchObject({ endpoint: canonicalEndpoint, target, key: 'saved-key' });
+    expect(captured.decision).toMatchObject({ key: null });
+    expect(captured.speech).toMatchObject({
+      key: null,
+      settings: {
+        speechEndpoint: 'https://eastus.tts.speech.microsoft.com/cognitiveservices/v1',
+        speechRegion: '',
+      },
+    });
+  });
+
+  it('uses the required target format and rejects missing or oversized drafts', async () => {
+    const canonicalEndpoint = canonicalConnectionEndpoint('speech', 'https://eastus.tts.speech.microsoft.com');
+    const digest = createHash('sha256').update(canonicalEndpoint, 'utf8').digest('hex');
+    expect(connectionSecretTarget('speech', canonicalEndpoint))
+      .toBe(`InterviewCoach/v1/speech/${digest}`);
+
+    const keys = new ConnectionKeyManager(new FakeSecretStore());
+    await expect(keys.resolve('speech', 'https://eastus.tts.speech.microsoft.com', ''))
+      .rejects.toMatchObject({ code: 'key_required' });
+    await expect(keys.save({
+      service: 'speech',
+      endpoint: 'https://eastus.tts.speech.microsoft.com',
+      draftKey: 'x'.repeat(4_097),
+    })).resolves.toEqual({ ok: false, error: 'key_required' });
+  });
+});

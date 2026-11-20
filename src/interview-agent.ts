@@ -1,0 +1,81 @@
+import type { ProbeReply, PracticeQuestion, ReviewReply, SubmittedTurn } from '../desktop/contracts';
+import type { InterviewSession } from './attempts';
+import { QUESTIONS, type Question } from './data';
+
+const FEEDBACK_PROMPT = 'Use the answer guide to structure your next response.';
+
+export function practiceQuestionToApp(question: PracticeQuestion, index: number): Question {
+  const sample = QUESTIONS[index];
+  return {
+    id: question.id,
+    text: question.text,
+    points: question.anchors.map((anchor) => ({
+      id: anchor.id,
+      label: anchor.label,
+      keywords: anchor.coveredWhen.split(/\s*(?:\||;|,)\s*/).map((item) => item.trim()).filter(Boolean),
+      tip: anchor.partialWhen,
+    })),
+    feedback: FEEDBACK_PROMPT,
+    audio: sample?.audio,
+    feedbackAudio: sample?.feedbackAudio,
+    rubricAnchors: question.anchors,
+  };
+}
+
+export function submittedTurn(
+  session: InterviewSession,
+  question: Question,
+  turnId: string,
+  answerVersion: string,
+  answer: string,
+): SubmittedTurn {
+  if (!session.bundleRevision || !session.evidenceRevision || !session.rubricVersion || !question.rubricAnchors) {
+    throw new Error('The active interview is missing its prepared revisions.');
+  }
+  return {
+    interviewId: session.id,
+    turnId,
+    question: { id: question.id, text: question.text },
+    rubric: question.rubricAnchors,
+    committedAnswer: { version: answerVersion, text: answer },
+    evidenceRevision: session.evidenceRevision,
+    bundleRevision: session.bundleRevision,
+    rubricVersion: session.rubricVersion,
+  };
+}
+
+export function probeQuestion(reply: ProbeReply, question: Question, turnId: string): Question | null {
+  if (reply.status !== 'completed' || !reply.followUp) return null;
+  const anchor = question.rubricAnchors?.find(({ id }) => id === reply.followUp?.anchorId);
+  const point = question.points.find(({ id }) => id === reply.followUp?.anchorId);
+  if (!anchor || !point) return null;
+  return {
+    id: `followup-${turnId}`,
+    text: reply.followUp.text,
+    points: [{ ...point, keywords: [...point.keywords] }],
+    feedback: FEEDBACK_PROMPT,
+    rubricAnchors: [anchor],
+  };
+}
+
+export function applyCoachCoverage(session: InterviewSession, reply: ReviewReply): InterviewSession {
+  if (reply.interviewId !== session.id
+    || reply.bundleRevision !== session.bundleRevision
+    || reply.evidenceRevision !== session.evidenceRevision
+    || reply.rubricVersion !== session.rubricVersion) return session;
+
+  const answers = { ...session.answers };
+  for (const observation of reply.observations) {
+    const answer = answers[observation.questionId];
+    if (!answer
+      || answer.turnId !== observation.answerId
+      || answer.answerRevision !== observation.provenance.answerVersion) continue;
+    if (observation.rating === 'covered') {
+      answers[observation.questionId] = {
+        ...answer,
+        covered: [...new Set([...answer.covered, observation.anchorId])],
+      };
+    }
+  }
+  return { ...session, answers };
+}

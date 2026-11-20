@@ -1,0 +1,251 @@
+import { describe, expect, it, vi } from 'vitest';
+import path from 'node:path';
+import type { AudioSession, IModel, Item, ItemQueue, Request } from 'foundry-local-sdk';
+import {
+  createFoundryLocalRecognitionStream,
+  FOUNDRY_LOCAL_MODEL_ALIAS,
+  FOUNDRY_LOCAL_SAMPLE_PHRASE,
+  FoundryLocalSpeech,
+  readPcm16Wav,
+  type FoundryLocalAudioSdk,
+} from './foundry-local';
+
+function fakeModel(cached: boolean, load: () => Promise<void> = async () => {}) {
+  let isCached = cached;
+  return {
+    alias: FOUNDRY_LOCAL_MODEL_ALIAS,
+    id: `${FOUNDRY_LOCAL_MODEL_ALIAS}-test`,
+    path: 'fixture-cache',
+    get isCached() { return isCached; },
+    isLoaded: async () => cached,
+    download: async (progress: (value: number) => void, signal: AbortSignal) => {
+      progress(0);
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 0);
+        signal.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new DOMException('Aborted', 'AbortError'));
+        }, { once: true });
+      });
+      isCached = true;
+      progress(100);
+    },
+    load,
+    unload: async () => {},
+  } as unknown as IModel;
+}
+
+function fakeService(model: IModel) {
+  const manager = {
+    catalog: { getModel: async () => model },
+    dispose: vi.fn(),
+  };
+  return new FoundryLocalSpeech({
+    appDataPath: 'C:\\fixture',
+    packaged: false,
+    resourcesPath: 'C:\\resources',
+    createManager: () => manager as never,
+  });
+}
+
+async function waitForState(service: FoundryLocalSpeech, state: string) {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    if (service.status().state === state) return;
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  throw new Error(`Timed out waiting for model state ${state}.`);
+}
+
+describe('Foundry Local model lifecycle', () => {
+  it('bundles the spoken test as 16 kHz mono 16-bit PCM', async () => {
+    const pcm = await readPcm16Wav(path.resolve('public', 'audio', 'transcription-test.wav'));
+    expect(pcm.byteLength).toBeGreaterThan(10_000);
+    expect(pcm.byteLength % 2).toBe(0);
+  });
+
+  it('loads a cached model before reporting ready', async () => {
+    const load = vi.fn(async () => {});
+    const service = fakeService(fakeModel(true, load));
+    await service.initialize();
+    expect(load).toHaveBeenCalledOnce();
+    expect(service.status()).toMatchObject({
+      backend: 'foundry-local',
+      state: 'ready',
+      cached: true,
+      ready: true,
+    });
+  });
+
+  it('downloads with progress, loads, and supports cancellation', async () => {
+    const service = fakeService(fakeModel(false));
+    await service.initialize();
+    expect(service.status().state).toBe('not-downloaded');
+    service.startDownload();
+    await waitForState(service, 'ready');
+    expect(service.status()).toMatchObject({ cached: true, ready: true, progress: 100 });
+
+    const pending = fakeService(fakeModel(false));
+    await pending.initialize();
+    pending.startDownload();
+    pending.cancelDownload();
+    await waitForState(pending, 'not-downloaded');
+    expect(pending.status().ready).toBe(false);
+  });
+
+  it('keeps a failed model unavailable until retry succeeds', async () => {
+    let attempts = 0;
+    const service = fakeService(fakeModel(true, async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('native failure');
+    }));
+    await service.initialize();
+    expect(service.status()).toMatchObject({ state: 'error', ready: false });
+    service.retry();
+    await waitForState(service, 'ready');
+    expect(attempts).toBe(2);
+  });
+
+  it('fails the transcription test when no expected words are returned', async () => {
+    const queue = {
+      finished: false,
+      push: vi.fn(),
+      markFinished() { queue.finished = true; },
+      dispose: vi.fn(),
+    };
+    const stream = {
+      response: Promise.resolve({ finishReason: 'stop', output: [{ type: 'speechResult', text: '', segments: [] }] }),
+      async *[Symbol.asyncIterator]() {},
+    };
+    const session = { processStreamingRequest: () => stream, dispose: vi.fn() };
+    const request = {
+      addItem: vi.fn(function addItem(this: object) { return this; }),
+      setOptions: vi.fn(function setOptions(this: object) { return this; }),
+    };
+    const service = new FoundryLocalSpeech({
+      appDataPath: 'C:\\fixture',
+      packaged: false,
+      resourcesPath: 'C:\\resources',
+      samplePcmPath: path.resolve('public', 'audio', 'transcription-test.wav'),
+      createManager: () => ({
+        catalog: { getModel: async () => fakeModel(true) },
+        dispose: vi.fn(),
+      }) as never,
+      audioSdk: {
+        audioSession: () => session,
+        itemQueue: () => queue,
+        request: () => request,
+        audioDescriptor: () => ({ type: 'audio' }),
+        bytes: (data: Uint8Array) => ({ type: 'bytes', data }),
+      } as unknown as FoundryLocalAudioSdk,
+    });
+
+    await service.initialize();
+    await expect(service.testTranscription()).rejects.toThrow('no expected words');
+  }, 10_000);
+
+  it('accepts the expected spoken sample transcript', async () => {
+    const queue = {
+      finished: false,
+      push: vi.fn(),
+      markFinished() { queue.finished = true; },
+      dispose: vi.fn(),
+    };
+    const stream = {
+      response: Promise.resolve({
+        finishReason: 'stop',
+        output: [{ type: 'speechResult', text: FOUNDRY_LOCAL_SAMPLE_PHRASE, segments: [{ kind: 'final' }] }],
+      }),
+      async *[Symbol.asyncIterator]() {},
+    };
+    const service = new FoundryLocalSpeech({
+      appDataPath: 'C:\\fixture',
+      packaged: false,
+      resourcesPath: 'C:\\resources',
+      samplePcmPath: path.resolve('public', 'audio', 'transcription-test.wav'),
+      createManager: () => ({
+        catalog: { getModel: async () => fakeModel(true) },
+        dispose: vi.fn(),
+      }) as never,
+      audioSdk: {
+        audioSession: () => ({ processStreamingRequest: () => stream, dispose: vi.fn() }),
+        itemQueue: () => queue,
+        request: () => ({
+          addItem: vi.fn(function addItem(this: object) { return this; }),
+          setOptions: vi.fn(function setOptions(this: object) { return this; }),
+        }),
+        audioDescriptor: () => ({ type: 'audio' }),
+        bytes: (data: Uint8Array) => ({ type: 'bytes', data }),
+      } as unknown as FoundryLocalAudioSdk,
+    });
+
+    await service.initialize();
+    await expect(service.testTranscription()).resolves.toMatchObject({
+      ok: true,
+      transcript: FOUNDRY_LOCAL_SAMPLE_PHRASE,
+      finalSegments: 1,
+    });
+  }, 10_000);
+});
+
+describe('Foundry Local PCM session', () => {
+  it('sends PCM to the streaming queue and returns final segments in order', async () => {
+    let finishQueue!: () => void;
+    const frameBytes: Uint8Array[] = [];
+    const queue = {
+      finished: false,
+      push: (item: { data?: Uint8Array }) => {
+        if (item.data) frameBytes.push(item.data);
+      },
+      markFinished: () => {
+        queue.finished = true;
+        finishQueue();
+      },
+      dispose: vi.fn(),
+    };
+    const fakeStream = {
+      response: Promise.resolve({ finishReason: 'stop', output: [] }),
+      async *[Symbol.asyncIterator]() {
+        await new Promise<void>((resolve) => { finishQueue = resolve; });
+        yield { type: 'speechSegment', kind: 'partial', text: 'I shipped', utteranceStart: true, words: [] };
+        yield { type: 'speechSegment', kind: 'final', text: 'I shipped the change.', utteranceStart: true, words: [] };
+        yield { type: 'speechSegment', kind: 'final', text: 'It improved adoption.', utteranceStart: false, words: [] };
+      },
+    };
+    const session = {
+      processStreamingRequest: () => fakeStream,
+      dispose: vi.fn(),
+    };
+    const request = {
+      addItem: vi.fn(function addItem(this: object) { return this; }),
+      setOptions: vi.fn(function setOptions(this: object) { return this; }),
+    };
+    const sdk = {
+      audioSession: () => session,
+      itemQueue: () => queue,
+      request: () => request,
+      audioDescriptor: () => ({ type: 'audio' }),
+      bytes: (data: Uint8Array) => ({ type: 'bytes', data }),
+    } as unknown as FoundryLocalAudioSdk;
+    const stream = createFoundryLocalRecognitionStream({} as IModel, sdk);
+    const events: string[] = [];
+
+    await stream.start({
+      partial: (text) => events.push(`partial:${text}`),
+      final: (text) => events.push(`final:${text}`),
+      error: () => events.push('error'),
+    });
+    stream.write(new Uint8Array([0, 0, 1, 0]).buffer);
+    stream.write(new Uint8Array([2, 0, 3, 0]).buffer);
+    await stream.finish();
+
+    expect(frameBytes.map((frame) => [...frame])).toEqual([[0, 0, 1, 0], [2, 0, 3, 0]]);
+    expect(events).toEqual([
+      'partial:I shipped',
+      'final:I shipped the change.',
+      'final:It improved adoption.',
+    ]);
+    expect(queue.dispose).toHaveBeenCalledOnce();
+    expect(session.dispose).toHaveBeenCalledOnce();
+  });
+});
