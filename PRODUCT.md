@@ -20,9 +20,11 @@ Interview Coach combines a mock interview tailored to the candidate's materials 
 
 ## Operating Context
 
-The candidate prepares an interview packet in advance and shares it in the chat. The packet has no fixed format. Examples include plain text, PDF, Markdown, and HTML.
+The candidate starts in chat with whatever describes the role. They can share a job posting link, paste a job description, describe the role in their own words, or add an interview packet.
 
-The candidate also supplies the role background and the type of interview they expect. Interview Coach uses these inputs to play the interviewer.
+An interview packet is optional. The candidate can prepare it in advance and add it during the chat. The packet has no fixed format. Examples include plain text, PDF, Markdown, and HTML.
+
+Interview Coach uses the available role information and the expected interview type to play the interviewer.
 
 ## Capabilities and Constraints
 
