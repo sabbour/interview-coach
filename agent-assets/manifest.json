@@ -1,0 +1,68 @@
+{
+  "formatVersion": 1,
+  "bundleVersion": "1.0.0",
+  "roles": {
+    "interviewer": "agents/interviewer.agent.md",
+    "coach": "agents/coach.agent.md"
+  },
+  "skills": {
+    "research": "skills/research/SKILL.md",
+    "prepare": "skills/prepare/SKILL.md",
+    "probe": "skills/probe/SKILL.md",
+    "observe": "skills/observe/SKILL.md",
+    "review": "skills/review/SKILL.md"
+  },
+  "schemas": {
+    "research.input": "schemas/research.input.schema.json",
+    "research.output": "schemas/research.output.schema.json",
+    "prepare.input": "schemas/prepare.input.schema.json",
+    "prepare.output": "schemas/prepare.output.schema.json",
+    "probe.input": "schemas/probe.input.schema.json",
+    "probe.output": "schemas/probe.output.schema.json",
+    "observe.input": "schemas/observe.input.schema.json",
+    "observe.output": "schemas/observe.output.schema.json",
+    "review.input": "schemas/review.input.schema.json",
+    "review.output": "schemas/review.output.schema.json"
+  },
+  "tools": {
+    "public-discovery": "tools/public-discovery.json",
+    "public-reader": "tools/public-reader.json"
+  },
+  "operations": {
+    "research": {
+      "roleId": "interviewer",
+      "skillId": "research",
+      "inputSchema": "research.input",
+      "outputSchema": "research.output",
+      "tools": ["public-discovery", "public-reader"]
+    },
+    "prepare": {
+      "roleId": "interviewer",
+      "skillId": "prepare",
+      "inputSchema": "prepare.input",
+      "outputSchema": "prepare.output",
+      "tools": []
+    },
+    "proposeProbe": {
+      "roleId": "interviewer",
+      "skillId": "probe",
+      "inputSchema": "probe.input",
+      "outputSchema": "probe.output",
+      "tools": []
+    },
+    "observe": {
+      "roleId": "coach",
+      "skillId": "observe",
+      "inputSchema": "observe.input",
+      "outputSchema": "observe.output",
+      "tools": []
+    },
+    "review": {
+      "roleId": "coach",
+      "skillId": "review",
+      "inputSchema": "review.input",
+      "outputSchema": "review.output",
+      "tools": []
+    }
+  }
+}

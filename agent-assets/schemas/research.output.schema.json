@@ -1,0 +1,54 @@
+{
+  "type": "object",
+  "properties": {
+    "roleScope": { "type": "string", "minLength": 1, "maxLength": 2000 },
+    "seniority": { "type": "string", "minLength": 1, "maxLength": 500 },
+    "competencies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "name": { "type": "string", "minLength": 1, "maxLength": 300 },
+          "claimIds": { "type": "array", "items": { "type": "string" }, "maxItems": 40 }
+        },
+        "required": ["id", "name", "claimIds"],
+        "additionalProperties": false
+      },
+      "maxItems": 30
+    },
+    "employerClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 60 },
+    "suppliedClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 60 },
+    "generalSuggestions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "text": { "type": "string", "minLength": 1, "maxLength": 1200 },
+          "label": { "const": "general" }
+        },
+        "required": ["id", "text", "label"],
+        "additionalProperties": false
+      },
+      "maxItems": 40
+    },
+    "gaps": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 500 }, "maxItems": 40 },
+    "sourceStatus": { "enum": ["grounded", "general_only", "missing_sources"] }
+  },
+  "definitions": {
+    "claim": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "sourceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "quote": { "type": "string", "minLength": 1, "maxLength": 2000 }
+      },
+      "required": ["id", "text", "sourceId", "quote"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["roleScope", "seniority", "competencies", "employerClaims", "suppliedClaims", "generalSuggestions", "gaps", "sourceStatus"],
+  "additionalProperties": false
+}

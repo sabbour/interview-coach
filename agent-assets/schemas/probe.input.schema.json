@@ -1,0 +1,37 @@
+{
+  "type": "object",
+  "properties": {
+    "turn": { "$ref": "#/definitions/submittedTurn" },
+    "allowedAnchorIds": { "type": "array", "items": { "type": "string" }, "maxItems": 10 }
+  },
+  "definitions": {
+    "submittedTurn": {
+      "type": "object",
+      "properties": {
+        "interviewId": { "type": "string" },
+        "turnId": { "type": "string" },
+        "question": { "type": "object", "properties": { "id": { "type": "string" }, "text": { "type": "string" } }, "required": ["id", "text"], "additionalProperties": false },
+        "rubric": { "type": "array", "items": { "$ref": "#/definitions/anchor" }, "minItems": 1, "maxItems": 10 },
+        "committedAnswer": { "type": "object", "properties": { "version": { "type": "string" }, "text": { "type": "string" } }, "required": ["version", "text"], "additionalProperties": false },
+        "evidenceRevision": { "type": "string" },
+        "bundleRevision": { "type": "string" },
+        "rubricVersion": { "type": "string" }
+      },
+      "required": ["interviewId", "turnId", "question", "rubric", "committedAnswer", "evidenceRevision", "bundleRevision", "rubricVersion"],
+      "additionalProperties": false
+    },
+    "anchor": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "label": { "type": "string" },
+        "coveredWhen": { "type": "string" },
+        "partialWhen": { "type": "string" }
+      },
+      "required": ["id", "label", "coveredWhen", "partialWhen"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["turn", "allowedAnchorIds"],
+  "additionalProperties": false
+}

@@ -1,0 +1,60 @@
+{
+  "type": "object",
+  "properties": {
+    "interviewId": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "evidenceRevision": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "bundleRevision": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "rubricVersion": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "observations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "answerId": { "type": "string" },
+          "questionId": { "type": "string" },
+          "anchorId": { "type": "string" },
+          "rating": { "enum": ["covered", "partial", "missing", "not_assessed"] },
+          "quote": { "type": ["string", "null"] },
+          "quoteRange": {
+            "anyOf": [
+              { "type": "null" },
+              { "type": "object", "properties": { "start": { "type": "integer", "minimum": 0 }, "end": { "type": "integer", "minimum": 0 } }, "required": ["start", "end"], "additionalProperties": false }
+            ]
+          },
+          "reason": { "type": "string" },
+          "provenance": { "$ref": "#/definitions/provenance" }
+        },
+        "required": ["id", "answerId", "questionId", "anchorId", "rating", "quote", "quoteRange", "reason", "provenance"],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 200
+    }
+  },
+  "definitions": {
+    "provenance": {
+      "type": "object",
+      "properties": {
+        "operation": { "const": "observe" },
+        "interviewId": { "type": "string" },
+        "requestId": { "type": "string" },
+        "turnId": { "type": "string" },
+        "answerVersion": { "type": "string" },
+        "evidenceRevision": { "type": "string" },
+        "bundleRevision": { "type": "string" },
+        "rubricVersion": { "type": "string" },
+        "roleId": { "const": "coach" },
+        "roleVersion": { "type": "string" },
+        "skillId": { "const": "observe" },
+        "skillVersion": { "type": "string" },
+        "promptVersion": { "type": "string" },
+        "schemaVersion": { "type": "string" }
+      },
+      "required": ["operation", "interviewId", "requestId", "turnId", "answerVersion", "evidenceRevision", "bundleRevision", "rubricVersion", "roleId", "roleVersion", "skillId", "skillVersion", "promptVersion", "schemaVersion"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["interviewId", "evidenceRevision", "bundleRevision", "rubricVersion", "observations"],
+  "additionalProperties": false
+}

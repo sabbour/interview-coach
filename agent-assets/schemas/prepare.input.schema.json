@@ -1,0 +1,61 @@
+{
+  "type": "object",
+  "properties": {
+    "role": { "type": "string", "minLength": 1, "maxLength": 300 },
+    "interviewType": { "type": ["string", "null"], "maxLength": 200 },
+    "level": { "type": ["string", "null"], "maxLength": 200 },
+    "questionCount": { "type": "integer", "minimum": 1, "maximum": 20 },
+    "evidenceRevision": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "brief": { "$ref": "#/definitions/roleBrief" }
+  },
+  "definitions": {
+    "roleBrief": {
+      "type": "object",
+      "properties": {
+        "roleScope": { "type": "string" },
+        "seniority": { "type": "string" },
+        "competencies": { "type": "array", "items": { "$ref": "#/definitions/competency" }, "maxItems": 30 },
+        "employerClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 60 },
+        "suppliedClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 60 },
+        "generalSuggestions": { "type": "array", "items": { "$ref": "#/definitions/suggestion" }, "maxItems": 40 },
+        "gaps": { "type": "array", "items": { "type": "string" }, "maxItems": 40 },
+        "sourceStatus": { "enum": ["grounded", "general_only", "missing_sources"] }
+      },
+      "required": ["roleScope", "seniority", "competencies", "employerClaims", "suppliedClaims", "generalSuggestions", "gaps", "sourceStatus"],
+      "additionalProperties": false
+    },
+    "competency": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "claimIds": { "type": "array", "items": { "type": "string" }, "maxItems": 40 }
+      },
+      "required": ["id", "name", "claimIds"],
+      "additionalProperties": false
+    },
+    "claim": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "text": { "type": "string" },
+        "sourceId": { "type": "string" },
+        "quote": { "type": "string" }
+      },
+      "required": ["id", "text", "sourceId", "quote"],
+      "additionalProperties": false
+    },
+    "suggestion": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "text": { "type": "string" },
+        "label": { "const": "general" }
+      },
+      "required": ["id", "text", "label"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["role", "interviewType", "level", "questionCount", "evidenceRevision", "brief"],
+  "additionalProperties": false
+}

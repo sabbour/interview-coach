@@ -1,30 +1,33 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AgentAdapterError, createAgent } from "../index.ts";
+import { fileURLToPath } from "node:url";
+import { AgentAdapterError, createAgent, loadAgentBundle } from "../index.ts";
 import type {
   AgentAdapters,
+  AgentBundle,
   AgentOperation,
   CoachingReview,
-  Observation,
+  ObserveResult,
   PracticeQuestion,
-  PrepareInput,
   PublicDiscoveryInput,
   PublicPage,
   PublicReadInput,
   ResponsesRequest,
+  SubmittedTurn,
 } from "../index.ts";
 
+const assets = fileURLToPath(new URL("../../../agent-assets", import.meta.url));
 const publicUrl = "https://careers.acme.example/backend";
 const publicText = "Acme builds event-driven platform services.";
 const privateText = "I reduced request latency by 20 percent.";
 
 const researchOutput = {
-  competencies: [
-    { id: "competency-1", name: "Platform systems", claimIds: ["claim-1"] },
-  ],
+  roleScope: "Build and operate backend platform services.",
+  seniority: "Senior",
+  competencies: [{ id: "systems", name: "Platform systems", claimIds: ["claim-public"] }],
   employerClaims: [
     {
-      id: "claim-1",
+      id: "claim-public",
       text: "Acme builds event-driven platform services.",
       sourceId: "public-1",
       quote: "event-driven platform services",
@@ -32,20 +35,17 @@ const researchOutput = {
   ],
   suppliedClaims: [
     {
-      id: "claim-2",
-      text: "The supplied notes report a latency reduction.",
+      id: "claim-private",
+      text: "Candidate notes report a latency reduction.",
       sourceId: "candidate-notes",
-      quote: "I reduced request latency by 20 percent.",
+      quote: privateText,
     },
   ],
   generalSuggestions: [
-    {
-      id: "general-1",
-      text: "Practice explaining system trade-offs.",
-      label: "general",
-    },
+    { id: "general-1", text: "Practice explaining trade-offs.", label: "general" },
   ],
   gaps: [],
+  sourceStatus: "grounded",
 };
 
 const planOutput: { questions: PracticeQuestion[] } = {
@@ -55,9 +55,9 @@ const planOutput: { questions: PracticeQuestion[] } = {
       text: "How would you design an event-driven service?",
       competency: "Platform systems",
       difficulty: "intermediate",
-      claimIds: ["claim-1"],
+      claimIds: ["claim-public"],
       generic: false,
-      followUpIntent: "Ask about a reliability trade-off.",
+      followUpIntent: "Ask about reliability ownership.",
       anchors: [
         {
           id: "anchor-1",
@@ -70,34 +70,35 @@ const planOutput: { questions: PracticeQuestion[] } = {
   ],
 };
 
-const assessmentOutput = {
+const probeOutput = {
+  followUp: {
+    anchorId: "anchor-1",
+    text: "Who owns the message after publication?",
+  },
+};
+
+const observeOutput: ObserveResult = {
   observations: [
     {
       anchorId: "anchor-1",
       rating: "covered",
       quote: "I built a cache.",
       reason: "The answer names a concrete implementation.",
-    },
+    } as ObserveResult["observations"][number],
   ],
   feedback: {
     strength: "The example names a clear action.",
     improvement: "Explain the reliability trade-off.",
   },
-  followUp: null,
 };
 
 const reviewOutput: CoachingReview = {
-  keep: [
-    {
-      observationIds: ["answer-1:anchor-1"],
-      text: "Keep the clear implementation detail.",
-    },
-  ],
+  keep: [{ observationIds: ["turn-1:anchor-1"], text: "Keep the concrete implementation detail." }],
   change: [],
   exercise: [],
 };
 
-const sourcePage = {
+const sourcePage: PublicPage = {
   requestedUrl: publicUrl,
   url: publicUrl,
   title: "Acme careers",
@@ -105,58 +106,73 @@ const sourcePage = {
   text: publicText,
 };
 
-function prepareInput(): PrepareInput {
+function researchInput() {
   return {
-    publicContext: {
-      company: "Acme",
-      role: "Backend engineer",
-    },
+    publicContext: { company: "Acme", role: "Backend engineer" },
     approvedDomains: ["acme.example"],
     evidenceRevision: "draft-v1",
+    interviewId: "interview-1",
+    requestId: "research-1",
     questionCount: 1,
     interviewType: "private freeform context",
     publicLinks: [{ url: publicUrl }],
     privateExcerpts: [
-      {
-        id: "candidate-notes",
-        label: "Candidate notes",
-        locator: "Page 1",
-        text: privateText,
-      },
+      { id: "candidate-notes", label: "Candidate notes", locator: "Page 1", text: privateText },
     ],
   };
 }
 
-function harness(options: {
+function submittedTurn(bundleRevision: string, overrides: Partial<SubmittedTurn> = {}): SubmittedTurn {
+  return {
+    interviewId: "interview-1",
+    turnId: "turn-1",
+    question: { id: "question-1", text: "How would you design an event-driven service?" },
+    rubric: planOutput.questions[0].anchors,
+    committedAnswer: { version: "answer-v1", text: "I built a cache. It reduced repeated work." },
+    evidenceRevision: "sha256:evidence-v1",
+    bundleRevision,
+    rubricVersion: "sha256:rubric-v1",
+    ...overrides,
+  };
+}
+
+async function harness(options: {
   replies?: Partial<Record<AgentOperation, unknown>>;
-  pages?: readonly PublicPage[];
-  failure?: { operation: AgentOperation; error: AgentAdapterError };
   discoveryUrls?: readonly string[];
-  discoveryEnabled?: boolean;
+  pages?: readonly PublicPage[];
+  failDiscovery?: boolean;
+  failure?: AgentOperation;
 } = {}) {
+  const bundle = await loadAgentBundle(assets);
   const requests: ResponsesRequest[] = [];
   const readRequests: PublicReadInput[] = [];
   const discoveryRequests: PublicDiscoveryInput[] = [];
   const defaults: Record<AgentOperation, unknown> = {
     research: researchOutput,
     prepare: planOutput,
-    assess: assessmentOutput,
+    proposeProbe: probeOutput,
+    observe: observeOutput,
     review: reviewOutput,
   };
   const adapters: AgentAdapters = {
     responses: {
       async create(request) {
         requests.push(request);
-        if (options.failure?.operation === request.operation) {
-          throw options.failure.error;
+        if (options.failure === request.operation) {
+          throw new AgentAdapterError("credential_required", false);
         }
-        const output =
-          options.replies?.[request.operation] ?? defaults[request.operation];
+        const output = options.replies?.[request.operation] ?? defaults[request.operation];
         return {
-          outputText:
-            typeof output === "string" ? output : JSON.stringify(output),
-          providerVersion: "fixture-provider-v1",
+          outputText: typeof output === "string" ? output : JSON.stringify(output),
+          providerVersion: "fixture-responses-v1",
         };
+      },
+    },
+    discovery: {
+      async discover(input) {
+        discoveryRequests.push(input);
+        if (options.failDiscovery) throw new Error("offline");
+        return options.discoveryUrls ?? [];
       },
     },
     reader: {
@@ -165,437 +181,434 @@ function harness(options: {
         return options.pages ?? [sourcePage];
       },
     },
-    ...(options.discoveryEnabled === false
-      ? {}
-      : {
-          discovery: {
-            async discover(input: PublicDiscoveryInput) {
-              discoveryRequests.push(input);
-              return options.discoveryUrls ?? [];
-            },
-          },
-        }),
   };
-  return {
-    agent: createAgent(adapters),
-    requests,
-    readRequests,
-    discoveryRequests,
-  };
+  return { agent: createAgent(adapters, bundle), bundle, requests, readRequests, discoveryRequests };
 }
 
-test("runs deterministic research, preparation, assessment, and review", async () => {
-  const fixture = harness();
-  const prepared = await fixture.agent.prepare(prepareInput());
+test("loads a frozen, versioned asset bundle with two separate roles", async () => {
+  const bundle = await loadAgentBundle(assets);
+  assert.equal(Object.keys(bundle.roles).length, 2);
+  assert.deepEqual(Object.keys(bundle.roles), ["interviewer", "coach"]);
+  assert.equal(Object.isFrozen(bundle), true);
+  assert.equal(Object.isFrozen(bundle.roles.interviewer), true);
+  assert.equal(Object.isFrozen(bundle.schemas["observe.output"]), true);
+  assert.match(bundle.revision, /^[a-f0-9]{64}$/);
+  assert.equal(bundle.manifest.operations.observe.roleId, "coach");
+  assert.deepEqual(bundle.manifest.operations.research.tools, ["public-discovery", "public-reader"]);
+  assert.deepEqual(bundle.manifest.operations.prepare.tools, []);
+});
+
+test("research and preparation use editable interviewer role and skill instructions", async () => {
+  const fixture = await harness();
+  const research = await fixture.agent.interviewer.research(researchInput());
+  assert.equal(research.ok, true);
+  if (!research.ok) return;
+  assert.equal(research.value.brief.sourceStatus, "grounded");
+  assert.equal(research.value.evidence.sources.length, 2);
+  assert.match(research.metadata.evidenceVersion, /^sha256:/);
+
+  const prepared = await fixture.agent.interviewer.prepare({
+    interviewId: "interview-1",
+    requestId: "prepare-1",
+    evidenceRevision: research.value.evidence.revision,
+    role: "Backend engineer",
+    interviewType: "technical",
+    level: "senior",
+    questionCount: 1,
+    brief: research.value.brief,
+  });
   assert.equal(prepared.ok, true);
   if (!prepared.ok) return;
-
-  assert.equal(prepared.value.brief.sourceStatus, "grounded");
-  assert.equal(prepared.value.plan.rubricVersion, "rubric-v1");
-  assert.equal(Object.isFrozen(prepared.value.plan.questions[0].anchors), true);
-  assert.match(prepared.metadata.evidenceVersion, /^sha256:/);
-  assert.equal(prepared.metadata.promptVersion, "1.0.0");
-  assert.equal(prepared.metadata.schemaVersion, "1.0.0");
+  assert.equal(Object.isFrozen(prepared.value.questions[0].anchors), true);
+  assert.equal(Object.isFrozen(prepared.value.questions[0].anchors[0]), true);
+  assert.match(fixture.requests[1].instructions, /You are the Interviewer/);
+  assert.match(fixture.requests[1].instructions, /frozen observable rubric anchors/);
   assert.deepEqual(
-    fixture.requests.map((request) => request.operation),
-    ["research", "prepare"],
+    fixture.requests.map((request) => [request.operation, request.roleId, request.skillId]),
+    [
+      ["research", "interviewer", "research"],
+      ["prepare", "interviewer", "prepare"],
+    ],
   );
+  assert.equal(fixture.requests.every((request) => !Object.hasOwn(request, "tools")), true);
   assert.equal(fixture.requests.every((request) => request.store === false), true);
-  assert.equal(
-    fixture.requests.every((request) => !Object.hasOwn(request, "tools")),
-    true,
-  );
-
-  const assessed = await fixture.agent.assess({
-    evidenceRevision: prepared.metadata.evidenceVersion,
-    question: prepared.value.plan.questions[0],
-    answer: {
-      id: "answer-1",
-      questionId: "question-1",
-      version: "draft-1",
-      text: "I built a cache. It reduced repeated work.",
-    },
-    followUp: {
-      allowed: true,
-      baseFollowUps: 0,
-      totalFollowUps: 0,
-      allowedAnchorIds: ["anchor-1"],
-    },
-  });
-  assert.equal(assessed.ok, true);
-  if (!assessed.ok) return;
-  assert.deepEqual(assessed.value.observations[0].quoteRange, {
-    start: 0,
-    end: "I built a cache.".length,
-  });
-  assert.equal(
-    JSON.stringify(fixture.discoveryRequests).includes("I built a cache."),
-    false,
-  );
-
-  const reviewed = await fixture.agent.review({
-    evidenceRevision: prepared.metadata.evidenceVersion,
-    observations: assessed.value.observations,
-  });
-  assert.equal(reviewed.ok, true);
-  if (!reviewed.ok) return;
-  assert.equal(reviewed.value.keep[0].observationIds[0], "answer-1:anchor-1");
-  assert.deepEqual(
-    fixture.requests.map((request) => request.operation),
-    ["research", "prepare", "assess", "review"],
-  );
+  assert.equal(fixture.requests.every((request) => request.correlation.bundleRevision === fixture.bundle.revision), true);
+  assert.equal(JSON.stringify(fixture.requests[0].text.format.schema).includes("$ref"), false);
+  assert.equal(Object.hasOwn(fixture.requests[0].text.format.schema, "definitions"), false);
 });
 
-test("returns invalid_output for malformed research output", async () => {
-  const fixture = harness({ replies: { research: "{not-json" } });
-  const result = await fixture.agent.prepare(prepareInput());
+test("role and skill edits change the emitted model instructions", async () => {
+  const fixture = await harness();
+  const editedRole = {
+    ...fixture.bundle.roles.interviewer,
+    instructions: "Edited interviewer role.",
+    roleVersion: "role-edit-v2",
+  };
+  const editedSkill = {
+    ...fixture.bundle.skills.prepare,
+    instructions: "Edited preparation skill.",
+    skillVersion: "skill-edit-v2",
+  };
+  const editedBundle = {
+    ...fixture.bundle,
+    roles: { ...fixture.bundle.roles, interviewer: editedRole },
+    skills: { ...fixture.bundle.skills, prepare: editedSkill },
+    promptVersions: { ...fixture.bundle.promptVersions, prepare: "prompt-edit-v2" },
+  } as AgentBundle;
+  const editedAgent = createAgent(
+    {
+      responses: {
+        async create(request) {
+          fixture.requests.push(request);
+          return { outputText: JSON.stringify(planOutput), providerVersion: "fixture-v1" };
+        },
+      },
+      reader: { async read() { return []; } },
+    },
+    editedBundle,
+  );
+  const result = await editedAgent.interviewer.prepare({
+    interviewId: "interview-1",
+    requestId: "prepare-edit",
+    evidenceRevision: "evidence-1",
+    role: "Backend engineer",
+    interviewType: null,
+    level: null,
+    questionCount: 1,
+    brief: {
+      roleScope: "Build services.",
+      seniority: "Senior",
+      competencies: [{ id: "systems", name: "Platform systems", claimIds: ["claim-public"] }],
+      employerClaims: [{ id: "claim-public", text: "Build services.", sourceId: "public-1", quote: "services" }],
+      suppliedClaims: [],
+      generalSuggestions: [],
+      gaps: [],
+      sourceStatus: "grounded",
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.match(fixture.requests.at(-1)!.instructions, /Edited interviewer role/);
+  assert.match(fixture.requests.at(-1)!.instructions, /Edited preparation skill/);
+});
+
+test("discovery and reader boundaries receive no pasted text or private freeform", async () => {
+  const fixture = await harness({
+    discoveryUrls: [
+      publicUrl,
+      "https://jobs.acme.example/backend",
+      "https://outside.example/backend",
+      "http://careers.acme.example/insecure",
+    ],
+  });
+  const result = await fixture.agent.interviewer.research(researchInput());
+  assert.equal(result.ok, true);
+  assert.deepEqual(fixture.discoveryRequests, [
+    {
+      publicContext: { company: "Acme", role: "Backend engineer" },
+      approvedDomains: ["acme.example"],
+      maxResults: 5,
+    },
+  ]);
+  assert.deepEqual(fixture.readRequests[0], {
+    links: [{ url: publicUrl }, { url: "https://jobs.acme.example/backend" }],
+    maxPages: 6,
+    maxTotalCharacters: 24_000,
+  });
+  for (const boundary of [fixture.discoveryRequests, fixture.readRequests]) {
+    assert.equal(JSON.stringify(boundary).includes(privateText), false);
+    assert.equal(JSON.stringify(boundary).includes("private freeform context"), false);
+  }
+  assert.equal(JSON.stringify(fixture.discoveryRequests).includes("approvedDomains"), true);
+});
+
+test("direct-link research works without discovery and discovery failures remain explicit warnings", async () => {
+  const direct = await harness();
+  const directResult = await direct.agent.interviewer.research({
+    ...researchInput(),
+    publicLinks: [{ url: publicUrl }],
+  });
+  assert.equal(directResult.ok, true);
+  assert.deepEqual(direct.readRequests[0].links, [{ url: publicUrl }]);
+
+  const unavailable = await harness({ failDiscovery: true });
+  const unavailableResult = await unavailable.agent.interviewer.research(researchInput());
+  assert.equal(unavailableResult.ok, true);
+  if (unavailableResult.ok) assert.equal(unavailableResult.warnings[0]?.code, "source_unavailable");
+});
+
+test("rejects unapproved direct links before either trusted adapter runs", async () => {
+  const fixture = await harness();
+  const result = await fixture.agent.interviewer.research({
+    ...researchInput(),
+    publicLinks: [{ url: "https://outside.example/private" }],
+  });
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.error.code, "invalid_input");
+  assert.equal(fixture.readRequests.length, 0);
+  assert.equal(fixture.discoveryRequests.length, 0);
+});
+
+test("filters disallowed and duplicate discovery candidates before trusted reading", async () => {
+  const fixture = await harness({
+    discoveryUrls: [
+      publicUrl,
+      "https://careers.acme.example/backend#section",
+      "https://evil.example/role",
+      "http://careers.acme.example/unsafe",
+      "https://user@careers.acme.example/private",
+    ],
+  });
+  const result = await fixture.agent.interviewer.research({
+    ...researchInput(),
+    publicLinks: [],
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(fixture.readRequests[0].links, [{ url: publicUrl }]);
+  assert.equal(JSON.stringify(fixture.readRequests[0]).includes("evil.example"), false);
+});
+
+test("rejects reader pages whose final URL escapes the approved hosts", async () => {
+  const fixture = await harness({
+    pages: [{ ...sourcePage, url: "https://outside.example/redirected" }],
+  });
+  const result = await fixture.agent.interviewer.research(researchInput());
   assert.equal(result.ok, false);
   if (!result.ok) assert.equal(result.error.code, "invalid_output");
-  assert.equal(
-    fixture.requests.filter((request) => request.operation === "research").length,
-    1,
-  );
 });
 
-test("returns provider errors instead of a prepared result", async () => {
-  const fixture = harness({
-    failure: {
-      operation: "research",
-      error: new AgentAdapterError("credential_required", false),
+test("Coach observes a committed turn independently of any Interviewer result", async () => {
+  const fixture = await harness();
+  const turn = submittedTurn(fixture.bundle.revision);
+  const result = await fixture.agent.coach.observe(turn);
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.value.observations[0].quote, "I built a cache.");
+  assert.deepEqual(result.value.observations[0].quoteRange, { start: 0, end: 16 });
+  assert.equal(result.value.observations[0].provenance.operation, "observe");
+  assert.equal(result.value.observations[0].provenance.roleId, "coach");
+  assert.deepEqual(fixture.requests.map((request) => request.operation), ["observe"]);
+  assert.equal(fixture.requests[0].roleId, "coach");
+  assert.equal(fixture.requests[0].skillId, "observe");
+});
+
+test("Interviewer probe and Coach observation accept the same independent submitted turn", async () => {
+  const fixture = await harness();
+  const turn = submittedTurn(fixture.bundle.revision);
+  const [probe, observed] = await Promise.all([
+    fixture.agent.interviewer.proposeProbe(turn, ["anchor-1"]),
+    fixture.agent.coach.observe(turn),
+  ]);
+  assert.equal(probe.ok, true);
+  assert.equal(observed.ok, true);
+  assert.deepEqual(
+    fixture.requests.map((request) => [request.operation, request.roleId, request.skillId]).sort(),
+    [
+      ["observe", "coach", "observe"],
+      ["proposeProbe", "interviewer", "probe"],
+    ],
+  );
+  const requestInputs = new Map(
+    fixture.requests.map((request) => [request.operation, JSON.parse(request.input)]),
+  );
+  assert.deepEqual(requestInputs.get("proposeProbe").turn, requestInputs.get("observe").turn);
+});
+
+test("rejects invented quotes, missing anchors, and malformed model output", async () => {
+  const badQuote = await harness({
+    replies: {
+      observe: {
+        observations: [
+          { anchorId: "anchor-1", rating: "covered", quote: "I launched a spacecraft.", reason: "Evidence." },
+        ],
+        feedback: { strength: null, improvement: null },
+      },
     },
   });
-  const result = await fixture.agent.prepare(prepareInput());
+  const quoteResult = await badQuote.agent.coach.observe(submittedTurn(badQuote.bundle.revision));
+  assert.equal(quoteResult.ok, false);
+  if (!quoteResult.ok) assert.equal(quoteResult.error.code, "invalid_output");
+
+  const missingAnchor = await harness({
+    replies: {
+      observe: {
+        observations: [],
+        feedback: { strength: null, improvement: null },
+      },
+    },
+  });
+  const missingResult = await missingAnchor.agent.coach.observe(submittedTurn(missingAnchor.bundle.revision));
+  assert.equal(missingResult.ok, false);
+  if (!missingResult.ok) assert.equal(missingResult.error.code, "invalid_output");
+
+  const malformed = await harness({ replies: { prepare: "{not-json" } });
+  const malformedResult = await malformed.agent.interviewer.prepare({
+    interviewId: "interview-1",
+    requestId: "bad-json",
+    evidenceRevision: "evidence-1",
+    role: "Backend engineer",
+    interviewType: null,
+    level: null,
+    questionCount: 1,
+    brief: {
+      roleScope: "Build services.",
+      seniority: "Senior",
+      competencies: [{ id: "systems", name: "Platform systems", claimIds: ["claim-public"] }],
+      employerClaims: [{ id: "claim-public", text: "Build services.", sourceId: "public-1", quote: "services" }],
+      suppliedClaims: [],
+      generalSuggestions: [],
+      gaps: [],
+      sourceStatus: "grounded",
+    },
+  });
+  assert.equal(malformedResult.ok, false);
+  if (!malformedResult.ok) assert.equal(malformedResult.error.code, "invalid_output");
+});
+
+test("rejects unknown evidence references and quotes during research", async () => {
+  const invalidSource = await harness({
+    replies: {
+      research: {
+        ...researchOutput,
+        employerClaims: [{ ...researchOutput.employerClaims[0], sourceId: "not-a-source" }],
+      },
+    },
+  });
+  const missingSource = await invalidSource.agent.interviewer.research(researchInput());
+  assert.equal(missingSource.ok, false);
+  if (!missingSource.ok) assert.equal(missingSource.error.code, "invalid_output");
+
+  const invalidQuote = await harness({
+    replies: {
+      research: {
+        ...researchOutput,
+        employerClaims: [{ ...researchOutput.employerClaims[0], quote: "Acme has ten offices." }],
+      },
+    },
+  });
+  const inventedQuote = await invalidQuote.agent.interviewer.research(researchInput());
+  assert.equal(inventedQuote.ok, false);
+  if (!inventedQuote.ok) assert.equal(inventedQuote.error.code, "invalid_output");
+});
+
+test("maps provider failures to explicit errors instead of fabricated success", async () => {
+  const fixture = await harness({ failure: "research" });
+  const result = await fixture.agent.interviewer.research(researchInput());
   assert.equal(result.ok, false);
   if (!result.ok) {
     assert.equal(result.error.code, "credential_required");
     assert.equal(result.error.retryable, false);
   }
-  assert.equal(
-    fixture.requests.some((request) => request.operation === "prepare"),
-    false,
-  );
 });
 
-test("rejects invented source IDs and quotes", async () => {
-  const invalidClaim = {
-    ...researchOutput,
-    employerClaims: [
-      { ...researchOutput.employerClaims[0], sourceId: "made-up-source" },
-    ],
-  };
-  const fixture = harness({ replies: { research: invalidClaim } });
-  const result = await fixture.agent.prepare(prepareInput());
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.error.code, "invalid_output");
-
-  const invalidQuote = {
-    ...researchOutput,
-    employerClaims: [
-      { ...researchOutput.employerClaims[0], quote: "Acme has ten offices." },
-    ],
-  };
-  const second = harness({ replies: { research: invalidQuote } });
-  const secondResult = await second.agent.prepare(prepareInput());
-  assert.equal(secondResult.ok, false);
-  if (!secondResult.ok) assert.equal(secondResult.error.code, "invalid_output");
-});
-
-test("keeps private excerpts out of the public reader boundary", async () => {
-  const fixture = harness();
-  const result = await fixture.agent.prepare(prepareInput());
-  assert.equal(result.ok, true);
-  assert.deepEqual(fixture.readRequests, [
-    {
-      links: [{ url: publicUrl }],
-      maxPages: 6,
-      maxTotalCharacters: 24_000 - privateText.length,
-    },
-  ]);
-  assert.equal(JSON.stringify(fixture.readRequests).includes(privateText), false);
-  assert.deepEqual(fixture.discoveryRequests, [
-    {
-      publicContext: {
-        company: "Acme",
-        role: "Backend engineer",
-      },
-      approvedDomains: ["acme.example"],
-      maxResults: 5,
-    },
-  ]);
-  assert.equal(
-    JSON.stringify(fixture.discoveryRequests).includes(privateText),
-    false,
-  );
-  assert.equal(
-    JSON.stringify(fixture.discoveryRequests).includes("private freeform"),
-    false,
-  );
-
-  const invalid = harness();
-  const invalidResult = await invalid.agent.prepare({
-    ...prepareInput(),
-    publicLinks: [{ url: "https://unapproved.example/private" }],
-  });
-  assert.equal(invalidResult.ok, false);
-  if (!invalidResult.ok) assert.equal(invalidResult.error.code, "invalid_input");
-  assert.equal(invalid.readRequests.length, 0);
-  assert.equal(invalid.discoveryRequests.length, 0);
-});
-
-test("filters and bounds discovery candidates before the trusted reader", async () => {
-  const jobsUrl = "https://jobs.acme.example/role";
-  const docsUrl = "https://docs.acme.example/engineering";
-  const fixture = harness({
-    discoveryUrls: [
-      publicUrl,
-      jobsUrl,
-      "https://outside.example/role",
-      "http://careers.acme.example/insecure",
-      docsUrl,
-      "https://careers.acme.example/extra",
-    ],
-  });
-  const result = await fixture.agent.prepare(prepareInput());
-  assert.equal(result.ok, true);
-  assert.deepEqual(fixture.discoveryRequests[0]?.maxResults, 5);
-  assert.deepEqual(fixture.readRequests[0]?.links, [
-    { url: publicUrl },
-    { url: jobsUrl },
-    { url: docsUrl },
-  ]);
-  assert.equal(
-    JSON.stringify(fixture.readRequests[0]?.links).includes("outside.example"),
-    false,
-  );
-  assert.equal(
-    JSON.stringify(fixture.readRequests[0]?.links).includes("http:"),
-    false,
-  );
-  if (result.ok) assert.equal(result.warnings[0]?.code, "source_unavailable");
-});
-
-test("keeps direct-link research available without a discovery adapter", async () => {
-  const fixture = harness({ discoveryEnabled: false });
-  const result = await fixture.agent.prepare(prepareInput());
-  assert.equal(result.ok, true);
-  assert.equal(fixture.discoveryRequests.length, 0);
-  assert.deepEqual(fixture.readRequests[0]?.links, [{ url: publicUrl }]);
-});
-
-test("rejects reader pages outside approved hosts", async () => {
-  const privateOnlyResearch = {
-    ...researchOutput,
-    competencies: [
-      { id: "competency-1", name: "Platform systems", claimIds: ["claim-2"] },
-    ],
-    employerClaims: [],
-  };
-  const fixture = harness({
+test("rejects follow-up proposals outside the caller's allowed rubric anchors", async () => {
+  const fixture = await harness({
     replies: {
-      research: privateOnlyResearch,
-      prepare: {
-        questions: [
-          {
-            ...planOutput.questions[0],
-            claimIds: [],
-            generic: true,
-          },
-        ],
-      },
-    },
-    pages: [
-      {
-        ...sourcePage,
-        url: "https://outside.example/backend",
-      },
-    ],
-  });
-  const result = await fixture.agent.prepare(prepareInput());
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  assert.equal(result.value.evidence.sources.some((source) => source.url), false);
-  assert.equal(result.value.sourceStatus, "grounded");
-  assert.equal(result.warnings[0]?.code, "source_unavailable");
-});
-
-test("rejects invented answer quotes", async () => {
-  const fixture = harness({
-    replies: {
-      assess: {
-        ...assessmentOutput,
-        observations: [
-          {
-            ...assessmentOutput.observations[0],
-            quote: "I launched a spacecraft.",
-          },
-        ],
-      },
+      proposeProbe: { followUp: { anchorId: "invented-anchor", text: "Tell me more?" } },
     },
   });
-  const result = await fixture.agent.assess({
-    evidenceRevision: "evidence-v1",
-    question: planOutput.questions[0],
-    answer: {
-      id: "answer-1",
-      questionId: "question-1",
-      version: "draft-1",
-      text: "I built a cache.",
-    },
-    followUp: {
-      allowed: true,
-      baseFollowUps: 0,
-      totalFollowUps: 0,
-      allowedAnchorIds: ["anchor-1"],
-    },
-  });
+  const result = await fixture.agent.interviewer.proposeProbe(
+    submittedTurn(fixture.bundle.revision),
+    ["anchor-1"],
+  );
   assert.equal(result.ok, false);
   if (!result.ok) assert.equal(result.error.code, "invalid_output");
 });
 
-test("rejects follow-ups that the caller did not allow", async () => {
-  const fixture = harness({
-    replies: {
-      assess: {
-        observations: [
-          {
-            anchorId: "anchor-1",
-            rating: "missing",
-            quote: null,
-            reason: "The answer does not describe the event boundary.",
-          },
-        ],
-        feedback: { strength: null, improvement: "Name the message owner." },
-        followUp: {
-          anchorId: "anchor-1",
-          text: "Who owns the message after publication?",
-        },
-      },
-    },
-  });
-  const result = await fixture.agent.assess({
-    evidenceRevision: "evidence-v1",
-    question: planOutput.questions[0],
-    answer: {
-      id: "answer-1",
-      questionId: "question-1",
-      version: "draft-1",
-      text: "The service publishes an event.",
-    },
-    followUp: {
-      allowed: false,
-      baseFollowUps: 0,
-      totalFollowUps: 0,
-      allowedAnchorIds: [],
-    },
+test("review rejects stale or mixed observations before making a model request", async () => {
+  const fixture = await harness();
+  const observed = await fixture.agent.coach.observe(submittedTurn(fixture.bundle.revision));
+  assert.equal(observed.ok, true);
+  if (!observed.ok) return;
+  const before = fixture.requests.length;
+  const result = await fixture.agent.coach.review({
+    interviewId: "interview-1",
+    requestId: "review-stale",
+    bundleRevision: fixture.bundle.revision,
+    evidenceRevision: "different-evidence",
+    rubricVersion: "sha256:rubric-v1",
+    observations: observed.value.observations,
   });
   assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.error.code, "invalid_output");
+  if (!result.ok) assert.equal(result.error.code, "invalid_input");
+  assert.equal(fixture.requests.length, before);
 });
 
-test("accepts a bounded follow-up linked to an allowed missing anchor", async () => {
-  const fixture = harness({
-    replies: {
-      assess: {
-        observations: [
-          {
-            anchorId: "anchor-1",
-            rating: "missing",
-            quote: null,
-            reason: "The answer does not name message ownership.",
-          },
-        ],
-        feedback: { strength: null, improvement: "Name the message owner." },
-        followUp: {
-          anchorId: "anchor-1",
-          text: "Who owns the message after publication?",
-        },
-      },
-    },
+test("review cites only saved observations and rejects hiring judgments", async () => {
+  const fixture = await harness();
+  const observed = await fixture.agent.coach.observe(submittedTurn(fixture.bundle.revision));
+  assert.equal(observed.ok, true);
+  if (!observed.ok) return;
+  const provenance = observed.value.observations[0].provenance;
+  const good = await fixture.agent.coach.review({
+    interviewId: provenance.interviewId,
+    requestId: "review-1",
+    bundleRevision: fixture.bundle.revision,
+    evidenceRevision: provenance.evidenceRevision,
+    rubricVersion: provenance.rubricVersion,
+    observations: observed.value.observations,
   });
-  const result = await fixture.agent.assess({
-    evidenceRevision: "evidence-v1",
-    question: planOutput.questions[0],
-    answer: {
-      id: "answer-1",
-      questionId: "question-1",
-      version: "draft-1",
-      text: "The service publishes an event.",
-    },
-    followUp: {
-      allowed: true,
-      baseFollowUps: 0,
-      totalFollowUps: 0,
-      allowedAnchorIds: ["anchor-1"],
-    },
-  });
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  assert.deepEqual(result.value.followUp, {
-    anchorId: "anchor-1",
-    text: "Who owns the message after publication?",
-  });
-});
+  assert.equal(good.ok, true);
+  assert.deepEqual(fixture.requests.slice(-1).map((request) => [request.roleId, request.skillId]), [
+    ["coach", "review"],
+  ]);
 
-test("rejects hiring judgments from final review", async () => {
-  const observation: Observation = {
-    id: "answer-1:anchor-1",
-    answerId: "answer-1",
-    questionId: "question-1",
-    anchorId: "anchor-1",
-    rating: "covered",
-    quote: "I built a cache.",
-    quoteRange: { start: 0, end: 16 },
-    reason: "The answer names a concrete implementation.",
-  };
-  const fixture = harness({
+  const bad = await harness({
     replies: {
       review: {
-        keep: [
-          {
-            observationIds: [observation.id],
-            text: "I would hire this candidate.",
-          },
-        ],
+        keep: [{ observationIds: ["turn-1:anchor-1"], text: "I would hire this candidate." }],
         change: [],
         exercise: [],
       },
     },
   });
-  const result = await fixture.agent.review({
-    evidenceRevision: "evidence-v1",
-    observations: [observation],
+  const badObserved = await bad.agent.coach.observe(submittedTurn(bad.bundle.revision));
+  assert.equal(badObserved.ok, true);
+  if (!badObserved.ok) return;
+  const badProvenance = badObserved.value.observations[0].provenance;
+  const badReview = await bad.agent.coach.review({
+    interviewId: badProvenance.interviewId,
+    requestId: "review-bad",
+    bundleRevision: bad.bundle.revision,
+    evidenceRevision: badProvenance.evidenceRevision,
+    rubricVersion: badProvenance.rubricVersion,
+    observations: badObserved.value.observations,
   });
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.error.code, "invalid_output");
+  assert.equal(badReview.ok, false);
+  if (!badReview.ok) assert.equal(badReview.error.code, "invalid_output");
 });
 
-test("labels source-free preparation as general practice", async () => {
-  const fixture = harness({
-    replies: {
-      prepare: {
-        questions: [
-          {
-            ...planOutput.questions[0],
-            claimIds: [],
-            generic: true,
-          },
-        ],
-      },
+test("compatibility APIs route through separate role operations", async () => {
+  const fixture = await harness();
+  const prepared = await fixture.agent.prepare(researchInput());
+  assert.equal(prepared.ok, true);
+  if (!prepared.ok) return;
+  assert.equal(prepared.value.operationMetadata.research.operation, "research");
+  assert.equal(prepared.value.operationMetadata.prepare.operation, "prepare");
+  const question = prepared.value.plan.questions[0];
+  const assessment = await fixture.agent.assess({
+    evidenceRevision: prepared.value.evidence.revision,
+    question,
+    answer: { id: "turn-1", questionId: question.id, version: "answer-v1", text: "I built a cache." },
+    followUp: {
+      allowed: true,
+      baseFollowUps: 0,
+      totalFollowUps: 0,
+      allowedAnchorIds: ["anchor-1"],
     },
+    interviewId: "interview-1",
+    rubricVersion: prepared.value.plan.rubricVersion,
   });
-  const result = await fixture.agent.prepare({
-    publicContext: { company: "Acme", role: "Backend engineer" },
-    approvedDomains: ["acme.example"],
-    evidenceRevision: "draft-v1",
-    questionCount: 1,
+  assert.equal(assessment.ok, true);
+  if (!assessment.ok) return;
+  assert.equal(assessment.value.operationMetadata.proposeProbe.operation, "proposeProbe");
+  assert.equal(assessment.value.operationMetadata.observe.operation, "observe");
+  const reviewed = await fixture.agent.review({
+    evidenceRevision: prepared.value.evidence.revision,
+    observations: assessment.value.observations,
   });
-  assert.equal(result.ok, true);
-  if (!result.ok) return;
-  assert.equal(result.value.sourceStatus, "missing_sources");
-  assert.equal(result.value.brief.sourceStatus, "missing_sources");
-  assert.equal(result.value.plan.questions[0].generic, true);
+  assert.equal(reviewed.ok, true);
   assert.deepEqual(
     fixture.requests.map((request) => request.operation),
-    ["prepare"],
+    ["research", "prepare", "proposeProbe", "observe", "review"],
   );
 });

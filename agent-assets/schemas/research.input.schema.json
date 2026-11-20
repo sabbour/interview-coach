@@ -1,0 +1,60 @@
+{
+  "type": "object",
+  "properties": {
+    "publicContext": {
+      "type": "object",
+      "properties": {
+        "company": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "role": { "type": "string", "minLength": 1, "maxLength": 200 }
+      },
+      "required": ["company", "role"],
+      "additionalProperties": false
+    },
+    "approvedDomains": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 253 },
+      "minItems": 1,
+      "maxItems": 20
+    },
+    "publicSources": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/source" },
+      "maxItems": 30
+    },
+    "candidateSources": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/candidateSource" },
+      "maxItems": 30
+    },
+    "evidenceRevision": { "type": "string", "minLength": 1, "maxLength": 128 }
+  },
+  "definitions": {
+    "source": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "url": { "type": "string", "minLength": 1, "maxLength": 2048 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "locator": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 12000 },
+        "contentHash": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "url", "title", "locator", "text", "contentHash"],
+      "additionalProperties": false
+    },
+    "candidateSource": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "locator": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 12000 },
+        "contentHash": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "label", "locator", "text", "contentHash"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["publicContext", "approvedDomains", "publicSources", "candidateSources", "evidenceRevision"],
+  "additionalProperties": false
+}

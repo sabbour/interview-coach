@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "properties": {
+    "observations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "anchorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "rating": { "enum": ["covered", "partial", "missing", "not_assessed"] },
+          "quote": { "type": ["string", "null"], "maxLength": 1000 },
+          "reason": { "type": "string", "minLength": 1, "maxLength": 1000 }
+        },
+        "required": ["anchorId", "rating", "quote", "reason"],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 10
+    },
+    "feedback": {
+      "type": "object",
+      "properties": {
+        "strength": { "type": ["string", "null"], "maxLength": 1000 },
+        "improvement": { "type": ["string", "null"], "maxLength": 1000 }
+      },
+      "required": ["strength", "improvement"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["observations", "feedback"],
+  "additionalProperties": false
+}

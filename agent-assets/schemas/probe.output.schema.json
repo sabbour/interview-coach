@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "properties": {
+    "followUp": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "properties": {
+            "anchorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "text": { "type": "string", "minLength": 1, "maxLength": 500 }
+          },
+          "required": ["anchorId", "text"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "required": ["followUp"],
+  "additionalProperties": false
+}
