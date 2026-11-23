@@ -486,13 +486,13 @@ describe('Foundry Responses adapter', () => {
       store: false,
       instructions: expect.stringContaining(JSON.stringify(request.text.format.schema)),
       input: request.input,
-      max_output_tokens: 4096,
+      max_output_tokens: 8192,
     });
     expect(sent?.body.text).toBeUndefined();
     expect(JSON.stringify(sent?.body)).not.toContain('test-key');
 
-    await adapters.responses.create({ ...request, maxOutputTokens: 8192 });
-    expect(sent?.body.max_output_tokens).toBe(8192);
+    await adapters.responses.create({ ...request, maxOutputTokens: 12_000 });
+    expect(sent?.body.max_output_tokens).toBe(12_000);
   });
 
   it('requires a completed web search and returns only approved HTTPS source URLs', async () => {
@@ -572,5 +572,90 @@ describe('Foundry Responses adapter', () => {
       code: 'provider_unavailable',
       message: 'Redirect rejected.',
     });
+  });
+
+  it('includes sanitized reference data in setup input and logs structured prepare failures without raw content', async () => {
+    let setupBody: Record<string, unknown> | undefined;
+    const entries: FoundrySetupFailure[] = [];
+    const adapters = createFoundryAdapters({
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'gpt-6.2-sol',
+      apiKey: 'secret-key',
+      setupFailureLog: (entry) => entries.push(entry),
+      fetch: vi.fn(async (_input, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        if (String(parsed.instructions).includes('Help the user plan interview practice.')) {
+          setupBody = parsed;
+          return new Response(JSON.stringify({
+            status: 'completed',
+            output_text: JSON.stringify({
+              kind: 'plan',
+              message: 'Practice a systems design interview for Principal Engineer.',
+              choices: [],
+              optional: false,
+              role: 'Principal Engineer at Contoso',
+              interviewType: 'System design',
+            }),
+          }), { headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({
+          status: 'incomplete',
+          incomplete_details: { reason: 'max_output_tokens' },
+          output_text: 'private-partial-plan',
+        }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'x-request-id': '08949aa7-64eb-47d9-b285-9540b08526ef' },
+        });
+      }) as unknown as typeof globalThis.fetch,
+    });
+
+    const reply = await adapters.setup(
+      [{ role: 'user', text: 'Use https://careers.contoso.com/jobs/7?token=private' }],
+      {
+        publicPages: [{
+          url: 'https://user:pw@careers.contoso.com/jobs/7?token=private#apply',
+          title: 'Principal Engineer',
+          text: 'Design globally distributed storage.',
+        }],
+        packetExcerpts: [{
+          id: 'packet-1',
+          name: 'resume.pdf',
+          text: 'Led consensus engine migration.',
+        }],
+      },
+    );
+    expect(reply.kind).toBe('plan');
+    const serialized = JSON.parse(String(setupBody?.input)) as Record<string, unknown>;
+    expect(serialized).toEqual({
+      messages: [{ role: 'user', text: 'Use https://careers.contoso.com/jobs/7' }],
+      publicPages: [{
+        url: 'https://careers.contoso.com/jobs/7',
+        title: 'Principal Engineer',
+        text: 'Design globally distributed storage.',
+      }],
+      packetExcerpts: [{
+        id: 'packet-1',
+        name: 'resume.pdf',
+        text: 'Led consensus engine migration.',
+      }],
+    });
+    expect(JSON.stringify(setupBody)).not.toContain('private');
+
+    await expect(adapters.responses.create({
+      ...request,
+      operation: 'research',
+      input: '{"secretCandidateNote":"private-candidate-text"}',
+    })).rejects.toMatchObject({
+      code: 'provider_unavailable',
+      reason: 'max_output_tokens',
+    });
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      operation: 'research',
+      stage: 'output',
+      reason: 'token_limit',
+      http: { status: 200, requestId: '08949aa7-64eb-47d9-b285-9540b08526ef' },
+    });
+    expect(JSON.stringify(entries)).not.toContain('private');
   });
 });

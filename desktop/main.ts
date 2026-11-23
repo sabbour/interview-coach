@@ -34,6 +34,8 @@ import {
   assertCoachAskRequest,
   assertFoundryLocalModelStatusReply,
   assertFoundryLocalTestReply,
+  assertPacketExtractReply,
+  assertPacketExtractRequest,
   assertProviderSettings,
   assertWindowRequest,
   assertWindowStateReply,
@@ -71,9 +73,19 @@ import {
   type CoachOperationDiagnostic,
 } from './agent-runtime';
 import { createFixtureAgentAdapters } from './fixture-responses';
-import { createFoundryAdapters } from './foundry';
-import { createSetupFailureLog } from './foundry-setup-log';
-import { assertSetupReply, assertSetupRequest, setupSchema } from './setup-chat';
+import { CopilotSdkRuntime } from './copilot-sdk';
+import {
+  createSetupFailureLog,
+  setupHttpSummary,
+  setupResponseSummary,
+} from './foundry-setup-log';
+import { extractPacketText } from './packet-extractor';
+import {
+  assertSetupReply,
+  assertSetupRequest,
+  assertSetupResult,
+  extractSetupUrls,
+} from './setup-chat';
 import { createActivityRecorder, type ActivityTarget } from './activity';
 import { createPublicReader } from './public-reader';
 import { createSpeechAdapter, speechErrorMessage } from './speech';
@@ -82,6 +94,7 @@ import { FoundryLocalSpeech, readPcm16Wav, runFoundryLocalSpike } from './foundr
 import {
   connectionErrorMessage,
   connectionFailureReply,
+  prepareFailureMessage,
   setupFailureMessage,
   readProviderSettings,
   testDecisionConnection,
@@ -89,7 +102,7 @@ import {
   testSpeechConnection,
 } from './provider-connections';
 import { WindowsCredentialSecretStore, type SecretStore } from './secret-store';
-import type { AgentAdapters } from '@agent-core';
+import { AgentAdapterError, type AgentAdapters, type PublicReaderAdapter } from '@agent-core';
 
 const APP_URL = 'app://interview/';
 const APP_HOST = 'interview';
@@ -179,6 +192,9 @@ if (hasSingleInstanceLock && !desktopSmokeRun) {
 }
 let assetStore: AgentAssetStore;
 let agentRuntime: AgentRuntime;
+let copilotSdkRuntime: CopilotSdkRuntime | undefined;
+let copilotQuitDone = false;
+let publicReader: PublicReaderAdapter;
 let speechCaptureManager: SpeechCaptureManager;
 let foundryLocalSpeech: FoundryLocalSpeech;
 let secretStore: SecretStore;
@@ -272,6 +288,10 @@ function finishSmoke(error?: unknown) {
     && !secretStoreSmokeMode && !speechSmokeMode) || smokeFinished) return;
   smokeFinished = true;
   if (smokeTimeout) clearTimeout(smokeTimeout);
+  const cleanup = Promise.allSettled([
+    copilotSdkRuntime?.close(),
+    Promise.resolve(foundryLocalSpeech?.close()),
+  ]);
   if (error) {
     const message = error instanceof Error ? error.message : 'Unknown failure.';
     const output = secretStoreSmokeMode
@@ -284,7 +304,7 @@ function finishSmoke(error?: unknown) {
         ? `Foundry Local native smoke failed: ${message}`
         : `Electron smoke failed: ${message}`];
     if (smokeMode) output.push(`Speech requests: ${JSON.stringify(smokeSpeechRequests)}`);
-    writeSmokeResult(process.stderr, output.join('\n'), 1);
+    void cleanup.finally(() => writeSmokeResult(process.stderr, output.join('\n'), 1));
     return;
   }
   const message = foundrySmokeMode
@@ -296,7 +316,7 @@ function finishSmoke(error?: unknown) {
         : foundryLocalSmokeMode || foundryCaptureSmokeMode
           ? 'Foundry Local native smoke passed.'
           : 'Electron smoke passed.';
-  writeSmokeResult(process.stdout, message, 0);
+  void cleanup.finally(() => writeSmokeResult(process.stdout, message, 0));
 }
 
 async function runSecretStoreSmoke() {
@@ -504,6 +524,14 @@ function registerIpcHandlers() {
     }
   });
 
+  ipcMain.handle('interview.extractPacket', async (event, request: unknown) => {
+    requireTrustedFrame(event);
+    assertPacketExtractRequest(request);
+    const reply = await extractPacketText(request);
+    assertPacketExtractReply(reply);
+    return reply;
+  });
+
   ipcMain.handle('interview.setup', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSetupRequest(request);
@@ -517,34 +545,101 @@ function registerIpcHandlers() {
         requestId: request.requestId,
         turnIndex: userTurnCount - 1,
       });
-      const reply = await activities.run('skill', 'setup-planner', () => createFoundryAdapters({
-        setupFailureLog,
-        endpoint: smokeMode ? 'https://fixture.services.ai.azure.com' : request.endpoint,
-        deployment: smokeMode ? 'fixture' : request.deployment,
-        apiKey,
-        fetch: smokeMode ? async (_input, init) => {
-          const body = JSON.parse(String(init?.body));
-          assert.equal(body.store, false);
-          assert.equal(body.max_output_tokens, 8192);
-          assert.equal(body.text, undefined);
-          assert.ok(body.instructions.includes(JSON.stringify(setupSchema)));
-          assert.equal(body.tools, undefined);
-          assert.equal(init?.redirect, 'error');
-          const fixtureReply = request.messages.filter((message) => message.role === 'user').length === 1
+      const smokeTurnNumber = setupChatSmokeMode ? ++setupChatSmokeRequests : 0;
+      const latestTurnUrls = extractSetupUrls(request.messages.slice(-1), 3);
+      let calledSmokeReader = false;
+      const smokeReader: PublicReaderAdapter | undefined = smokeMode ? {
+        read: async ({ links }) => links
+          .map(({ url }) => url)
+          .filter((url) => !new URL(url).hostname.includes('unreadable.example'))
+          .map((url) => ({
+            requestedUrl: url,
+            url,
+            title: 'Fixture job posting',
+            locator: url,
+            text: 'Senior Product Manager role owning cloud platform strategy, roadmap execution, and customer outcomes.',
+          })),
+      } : undefined;
+      const smokeFetch: typeof globalThis.fetch | undefined = smokeMode ? async (_input, init) => {
+        const body = JSON.parse(String(init?.body));
+        assert.equal(body.store, false);
+        assert.equal(body.max_output_tokens, 8192);
+        assert.equal(init?.redirect, 'error');
+        assert.ok(
+          Array.isArray(body.tools)
+          && body.tools.some((tool: { name?: string }) => tool.name === 'submit_setup_reply'),
+        );
+        if (smokeTurnNumber === 1) {
+          return new Response(
+            JSON.stringify({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (latestTurnUrls.length > 0 && !calledSmokeReader) {
+          calledSmokeReader = true;
+          const sanitizedUrls = latestTurnUrls.map((raw) => {
+            const parsed = new URL(raw);
+            parsed.search = '';
+            parsed.hash = '';
+            return parsed.href;
+          });
+          return new Response(JSON.stringify({
+            id: `resp_${randomUUID()}`,
+            status: 'completed',
+            model: 'fixture',
+            output: [{
+              id: `fc_${randomUUID()}`,
+              type: 'function_call',
+              status: 'completed',
+              call_id: `call_reader_${randomUUID()}`,
+              name: 'public_reader',
+              arguments: JSON.stringify({ urls: sanitizedUrls }),
+            }],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        const fixtureReply = userTurnCount === 1
           ? { kind: 'question' as const, message: 'What kind of interview would you like to practice?', choices: ['Behavioral', 'Technical'], optional: true, role: '', interviewType: '' }
           : setupChatSmokeMode && request.messages.some((message) => message.text.includes('Change the role to engineer'))
             ? { kind: 'plan' as const, message: 'Practice a technical interview for an engineer role.', choices: [], optional: false, role: 'Engineer', interviewType: 'Technical interview' }
           : setupChatSmokeMode && request.messages.some((message) => message.text === 'Technical')
             ? { kind: 'plan' as const, message: 'Practice a technical interview for a product manager role.', choices: [], optional: false, role: 'Product manager', interviewType: 'Technical interview' }
           : { kind: 'plan' as const, message: 'Practice a behavioral interview for a product manager role.', choices: [], optional: false, role: 'Product manager', interviewType: 'Behavioral interview' };
-          const payload = setupChatSmokeMode && ++setupChatSmokeRequests === 1
-            ? { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] }
-            : { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(fixtureReply) }] }] };
-          return new Response(JSON.stringify(payload), { headers: { 'content-type': 'application/json' } });
-        } : undefined,
-      }).setup(request.messages), { errorCode: () => 'provider_unavailable' });
+        return new Response(JSON.stringify({
+          id: `resp_${randomUUID()}`,
+          status: 'completed',
+          model: 'fixture',
+          output: [{
+            id: `fc_${randomUUID()}`,
+            type: 'function_call',
+            status: 'completed',
+            call_id: `call_submit_${randomUUID()}`,
+            name: 'submit_setup_reply',
+            arguments: JSON.stringify(fixtureReply),
+          }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      } : undefined;
+      if (!copilotSdkRuntime) {
+        throw new Error('Copilot runtime is not initialized.');
+      }
+      const { reply, sources } = await copilotSdkRuntime.runSetupTurn({
+        conversationId: request.conversationId,
+        messages: request.messages,
+        excerpts: request.excerpts,
+        endpoint: smokeMode ? 'https://fixture.services.ai.azure.com' : request.endpoint,
+        deployment: smokeMode ? 'fixture' : request.deployment,
+        apiKey,
+        activities,
+        reader: smokeReader ?? (publicReader ?? createPublicReader()),
+        fetch: smokeFetch,
+      });
       assertSetupReply(reply);
-      return { ...reply, activities: activities.snapshot() };
+      const result = {
+        ...reply,
+        activities: activities.snapshot(),
+        ...(sources ? { sources } : {}),
+      };
+      assertSetupResult(result);
+      return result;
     } catch (error) {
       return {
         kind: 'error',
@@ -571,16 +666,29 @@ function registerIpcHandlers() {
       activeConnectionSecrets.set(request.interviewId, captured);
       const reply = await agentRuntime.prepare(request, activities);
       assertPrepareReply(reply, request);
+      if (!request.restore) {
+        await copilotSdkRuntime?.clearSetupConversations();
+      }
       return reply;
     } catch (error) {
       activeConnectionSecrets.delete(request.interviewId);
       if (error instanceof ConnectionKeyError) {
         throw new Error(connectionErrorMessage(error.code));
       }
+      if (error instanceof AgentAdapterError && error.code === 'invalid_output') {
+        setupFailureLog?.({
+          timestamp: new Date().toISOString(),
+          operation: 'prepare',
+          stage: 'schema',
+          reason: 'contract_rejected',
+          http: setupHttpSummary(),
+          response: setupResponseSummary(undefined),
+        });
+      }
       if (smokeMode && error instanceof Error) {
         throw new Error(`Interview preparation failed: ${error.message}`);
       }
-      throw new Error('Interview preparation failed. Check the profile settings and try again.');
+      throw new Error(prepareFailureMessage(error));
     }
   });
 
@@ -1300,6 +1408,12 @@ async function runSetupChatSmoke(window: BrowserWindow) {
     };
     await waitFor(() => document.getElementById('setup-draft'), 'setup screen');
     await new Promise((resolve) => setTimeout(resolve, 300));
+    if (!document.querySelector('[aria-label="Send setup message"]').disabled) {
+      throw new Error('Empty setup draft did not disable Send.');
+    }
+    if (document.querySelector('.setup-meta > span')) {
+      throw new Error('Footer fine-print disclaimer was not removed.');
+    }
     const welcome = await window.__setupComposerLayoutCheck();
     fill('Product manager\\nTechnical interview\\nPractice leadership questions');
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -1368,17 +1482,32 @@ async function runSetupChatSmoke(window: BrowserWindow) {
       throw new Error('Retry duplicated the user message.');
     }
     button('.setup-choice', 'Technical').click();
-    await waitFor(() => !button('.setup-picker button', 'Continue').disabled, 'selected answer');
-    button('.setup-picker button', 'Continue').click();
+    await waitFor(() => document.getElementById('setup-draft').value === 'Technical', 'choice filled setup draft');
+    if (document.activeElement !== document.getElementById('setup-draft')) {
+      throw new Error('Clicking a suggested answer did not focus the setup composer.');
+    }
+    if (button('.setup-picker button', 'Continue')) {
+      throw new Error('Duplicate Continue button was not removed from setup picker.');
+    }
+    if (!pressEnter()) throw new Error('Enter did not submit the selected setup choice.');
     await waitFor(() => document.querySelector('.setup-plan .setup-action'), 'setup plan');
     if (document.querySelector('.call-screen')) throw new Error('The plan started practice automatically.');
-    fill('Change the role to engineer');
+    fill('Change the role to engineer https://careers.example.com/jobs/engineer?gh_jid=99');
     if (!document.querySelector('.setup-plan button').disabled) throw new Error('A draft did not block the old plan.');
     if (!pressEnter()) throw new Error('Enter did not send the setup revision.');
     await waitFor(() => document.querySelector('.setup-transcript')?.textContent?.includes('Role: Engineer'), 'revised plan');
+    const sourcesText = document.querySelector('.setup-sources')?.textContent ?? '';
+    if (!sourcesText.includes('Read careers.example.com/jobs/engineer')
+      || sourcesText.includes('gh_jid=99')) {
+      throw new Error('Setup transcript did not display sanitized job link source.');
+    }
+    const summaries = Array.from(document.querySelectorAll('.activity-trace__summary'));
+    if (!summaries.at(-1)?.textContent?.includes('Used 1 skill, 1 tool')) {
+      throw new Error('Setup URL turn did not record the Copilot SDK tool trace.');
+    }
     if (document.querySelector('.call-screen')) throw new Error('The revised plan started practice automatically.');
     const chat = await window.__setupComposerLayoutCheck();
-    fill('Practice architecture, leadership, and troubleshooting questions.\\n'.repeat(40));
+    fill('');
     return { welcome, chat };
   })()`, true);
   const screenshotArg = process.argv.find((argument) => argument.startsWith('--setup-chat-screenshot='));
@@ -1391,13 +1520,12 @@ async function runSetupChatSmoke(window: BrowserWindow) {
   }
   window.setSize(960, 640);
   const smallChat = await window.webContents.executeJavaScript(`window.__setupComposerLayoutCheck()`, true);
+  await window.webContents.executeJavaScript(`(() => {
+    const draft = document.getElementById('setup-draft');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(draft, '');
+    draft.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`, true);
   if (screenshotArg) {
-    await window.webContents.executeJavaScript(`(() => {
-      const draft = document.getElementById('setup-draft');
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(draft,
-        'Practice architecture, leadership, and troubleshooting questions.\\n'.repeat(40));
-      draft.dispatchEvent(new Event('input', { bubbles: true }));
-    })()`, true);
     const screenshotPath = path.resolve(screenshotArg.slice('--setup-chat-screenshot='.length));
     const extension = path.extname(screenshotPath);
     window.showInactive();
@@ -1464,6 +1592,37 @@ async function runSmoke(window: BrowserWindow) {
     const cancelCapture = await bridge.speech.openCapture();
     cancelCapture.pushFrame(0, new Uint8Array(new Int16Array([0, 256]).buffer));
     const captureCancelled = await cancelCapture.cancel();
+    const buildMinimalPdf = (label) => {
+      const streamBody = 'BT\\n/F1 18 Tf\\n24 72 Td\\n(' + label + ') Tj\\nET';
+      const objects = [
+        '1 0 obj\\n<< /Type /Catalog /Pages 2 0 R >>\\nendobj\\n',
+        '2 0 obj\\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\\nendobj\\n',
+        '3 0 obj\\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\\nendobj\\n',
+        '4 0 obj\\n<< /Length ' + streamBody.length + ' >>\\nstream\\n' + streamBody + '\\nendstream\\nendobj\\n',
+        '5 0 obj\\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\\nendobj\\n',
+      ];
+      let pdf = '%PDF-1.4\\n';
+      const offsets = [0];
+      for (const obj of objects) {
+        offsets.push(pdf.length);
+        pdf += obj;
+      }
+      const xrefOffset = pdf.length;
+      pdf += 'xref\\n0 ' + offsets.length + '\\n0000000000 65535 f \\n';
+      for (let i = 1; i < offsets.length; i += 1) {
+        pdf += String(offsets[i]).padStart(10, '0') + ' 00000 n \\n';
+      }
+      pdf += 'trailer\\n<< /Size ' + offsets.length + ' /Root 1 0 R >>\\nstartxref\\n' + xrefOffset + '\\n%%EOF\\n';
+      return new TextEncoder().encode(pdf);
+    };
+    const htmlPacket = await bridge.interview.extractPacket({
+      name: 'role.html',
+      bytes: new TextEncoder().encode('<script>evil()</script><h1>Senior PM</h1><p>Platform strategy</p>'),
+    });
+    const pdfPacket = await bridge.interview.extractPacket({
+      name: 'packet.pdf',
+      bytes: buildMinimalPdf('Staff PM packet'),
+    });
     const status = await bridge.agent.status();
     const interviewId = 'desktop-smoke-interview';
     const request = {
@@ -1501,9 +1660,12 @@ async function runSmoke(window: BrowserWindow) {
     return {
       status, prepared, submitted, review, closed, speechStatus, speech,
       captureStatus, captureEvents, captureFinished, captureCancelled,
-      localStatus, localTest, providerSettings,
+      localStatus, localTest, providerSettings, htmlPacket, pdfPacket,
     };
   })()`, true);
+  assert.ok(result.htmlPacket.text.includes('Platform strategy') && !result.htmlPacket.text.includes('evil'));
+  assert.ok(result.pdfPacket.text.includes('Staff PM packet'));
+  assert.equal(result.pdfPacket.pageCount, 1);
   assert.equal(result.speechStatus.backend, 'fixture');
   assert.equal(result.speechStatus.ready, true);
   assert.equal(result.speech.mimeType, 'audio/wav');
@@ -1543,8 +1705,8 @@ async function runSmoke(window: BrowserWindow) {
   assert.equal(result.status.ready, true);
   assert.match(result.status.revision, /^[a-f0-9]{64}$/);
   assert.deepStrictEqual(result.status.operations, {
-    research: { agent: 'interviewer', deadlineMs: 30_000 },
-    prepare: { agent: 'interviewer', deadlineMs: 30_000 },
+    research: { agent: 'interviewer', deadlineMs: 60_000 },
+    prepare: { agent: 'interviewer', deadlineMs: 60_000 },
     proposeProbe: { agent: 'interviewer', deadlineMs: 6_000 },
     observe: { agent: 'coach', deadlineMs: 10_000 },
     review: { agent: 'coach', deadlineMs: 15_000 },
@@ -1733,11 +1895,11 @@ async function runSmoke(window: BrowserWindow) {
     document.querySelector('.setup-form').requestSubmit();
     await waitFor(() => document.querySelector('.setup-chat-message--user'), 'setup transcript');
     await waitFor(() => document.querySelector('.setup-choice'), 'setup choices');
-    document.querySelector('.setup-choice').click();
-    const continueSetupButton = () => Array.from(document.querySelectorAll('.setup-picker button'))
-      .find((button) => button.textContent?.trim() === 'Continue');
-    await waitFor(() => continueSetupButton() && !continueSetupButton().disabled, 'selected setup choice');
-    continueSetupButton().click();
+    const selectedChoice = document.querySelector('.setup-choice');
+    const selectedChoiceText = selectedChoice.textContent?.trim();
+    selectedChoice.click();
+    await waitFor(() => document.getElementById('setup-draft').value === selectedChoiceText, 'choice filled setup draft');
+    document.querySelector('.setup-form').requestSubmit();
     await waitFor(() => document.querySelector('.setup-plan .setup-action'), 'setup plan');
     document.querySelector('.setup-plan .setup-action').click();
     await waitFor(() => document.querySelector('.call-screen'), 'prepared interview');
@@ -1972,24 +2134,34 @@ async function initializeAgentRuntime() {
   const useFoundry = foundrySmokeMode || (!smokeMode && Boolean(endpoint && deployment));
   backend = useFoundry ? 'foundry' : 'fixture';
   const reader = createPublicReader();
+  publicReader = reader;
+  copilotSdkRuntime = new CopilotSdkRuntime({
+    userDataPath: app.getPath('userData'),
+    packaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    reader,
+    setupFailureLog,
+  });
+  if (smokeMode || foundrySmokeMode) {
+    await copilotSdkRuntime.warmup();
+  }
   const fixtureAdapters: AgentAdapters = createFixtureAgentAdapters(reader, {
     probeDelayMs: slowProbeSmokeMode ? 5_000 : 0,
     prefetchDelayMs: 300,
     coachReplyDelayMs: 300,
   });
-  agentRuntime = new AgentRuntime(assetStore, (request) => {
+  agentRuntime = new AgentRuntime(assetStore, (request, activities) => {
     const settings = request.providerSettings;
-    if (!smokeMode && settings.responsesEndpoint && settings.responsesDeployment) {
+    if (!smokeMode && !request.sample && settings.responsesEndpoint && settings.responsesDeployment && copilotSdkRuntime) {
       const captured = activeConnectionSecrets.get(request.interviewId)?.foundry;
       return {
-        adapters: {
-          ...createFoundryAdapters({
-            endpoint: captured?.endpoint ?? settings.responsesEndpoint,
-            deployment: captured?.deployment ?? settings.responsesDeployment,
-            apiKey: captured?.key ?? (foundrySmokeMode ? process.env.INTERVIEW_COACH_FOUNDRY_API_KEY ?? '' : ''),
-          }),
+        adapters: copilotSdkRuntime.createAgentAdapters({
+          endpoint: captured?.endpoint ?? settings.responsesEndpoint,
+          deployment: captured?.deployment ?? settings.responsesDeployment,
+          apiKey: captured?.key ?? (foundrySmokeMode ? process.env.INTERVIEW_COACH_FOUNDRY_API_KEY ?? '' : ''),
           reader,
-        },
+          activities,
+        }),
         backend: 'foundry',
       };
     }
@@ -2125,7 +2297,7 @@ async function createWindow() {
   });
 
   if (smokeMode) {
-    smokeTimeout = setTimeout(() => finishSmoke(new Error('Timed out waiting for the Electron smoke check.')), 20_000);
+    smokeTimeout = setTimeout(() => finishSmoke(new Error('Timed out waiting for the Electron smoke check.')), 45_000);
   }
   try {
     await mainWindow.loadURL(APP_URL);
@@ -2250,6 +2422,14 @@ app.whenReady().then(async () => {
 app.on('window-all-closed', () => {
   if (speechCaptureManager) void speechCaptureManager.cancelActive().finally(() => app.quit());
   else app.quit();
+});
+
+app.on('before-quit', (event) => {
+  if (copilotSdkRuntime && !copilotQuitDone) {
+    event.preventDefault();
+    copilotQuitDone = true;
+    void copilotSdkRuntime.close().finally(() => app.quit());
+  }
 });
 
 app.on('will-quit', () => {

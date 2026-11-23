@@ -204,6 +204,46 @@ export function setupFailureMessage(error: unknown): string {
   return result.message;
 }
 
+export function prepareFailureMessage(error: unknown): string {
+  if (error instanceof Error && /endpoint, deployment, and key are required/i.test(error.message)) {
+    return 'Add a Foundry endpoint, deployment, and saved API key in Settings to start a tailored interview.';
+  }
+  if (error instanceof AgentAdapterError) {
+    if (error.code === 'credential_required') {
+      return 'Foundry rejected the API key, or no key is saved. Save a key in Settings, then try again.';
+    }
+    if (error.code === 'rate_limited') {
+      return 'Foundry rate-limited the request. Wait a moment, then select Start practice again.';
+    }
+    if (error.code === 'deadline') {
+      return 'Interview preparation timed out. Select Start practice to try again.';
+    }
+    if (error.code === 'invalid_bundle') {
+      return 'The agent profiles are invalid. Restore the default profiles in Settings, then try again.';
+    }
+    if (error.code === 'invalid_input') {
+      return 'The setup text or interview packet exceeds the size limit. Shorten the text or remove a file, then try again.';
+    }
+    if (error.code === 'invalid_output'
+      || error.message === 'Foundry returned no completed model output.') {
+      return 'Foundry returned an incomplete interview plan. Select Start practice to try again.';
+    }
+    if (error.message === 'Foundry output token budget was exhausted.') {
+      return 'Foundry reached the response token limit during preparation. Select Start practice to try again.';
+    }
+    if (error.message === 'Foundry route or deployment was not found.') {
+      return 'Foundry did not find the endpoint or deployment. Update the endpoint URL and deployment name in Settings.';
+    }
+    if (error.message === 'Foundry rejected the request.') {
+      return 'Foundry rejected the preparation request. Update the endpoint URL and deployment name in Settings.';
+    }
+    if (error.message === 'Redirect rejected.') {
+      return 'Foundry returned a redirect that was rejected. Update the endpoint URL in Settings.';
+    }
+  }
+  return 'Interview preparation failed. Your setup plan is unchanged. Select Start practice to try again.';
+}
+
 export async function testResponsesConnection(
   input: { endpoint: string; deployment: string },
   apiKey: string,

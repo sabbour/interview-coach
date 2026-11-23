@@ -167,6 +167,7 @@ export interface PublicReadInput {
   links: readonly { url: string }[];
   maxPages: number;
   maxTotalCharacters: number;
+  signal?: AbortSignal;
 }
 
 export interface PublicPage {
@@ -179,6 +180,41 @@ export interface PublicPage {
 
 export interface PublicReaderAdapter {
   read(input: PublicReadInput): Promise<readonly PublicPage[]>;
+}
+
+export interface ToolPublicPage extends PublicPage {
+  id: string;
+}
+
+export interface ToolResearchRequest {
+  operation: "research";
+  roleId: RoleId;
+  roleVersion: string;
+  skillId: SkillId;
+  skillVersion: string;
+  promptVersion: string;
+  schemaVersion: string;
+  bundleVersion: string;
+  bundleRevision: string;
+  correlation: OperationCorrelation;
+  instructions: string;
+  publicContext: PublicInterviewContext;
+  approvedDomains: readonly string[];
+  publicLinks: readonly string[];
+  privateExcerpts: readonly PrivateExcerpt[];
+  evidenceRevision: string;
+  outputSchema: JsonSchema;
+}
+
+export interface ToolResearchReply {
+  outputText: string;
+  providerVersion: string;
+  publicPages: readonly ToolPublicPage[];
+  warnings?: readonly AgentIssue[];
+}
+
+export interface ToolResearchAdapter {
+  research(request: ToolResearchRequest): Promise<ToolResearchReply>;
 }
 
 export type EvidenceKind = "employer_public" | "candidate_material";
@@ -444,6 +480,7 @@ export interface AgentAdapters {
   responses: ResponsesAdapter;
   reader: PublicReaderAdapter;
   discovery?: PublicDiscoveryAdapter;
+  researchWithTools?: ToolResearchAdapter;
 }
 
 export interface Interviewer {

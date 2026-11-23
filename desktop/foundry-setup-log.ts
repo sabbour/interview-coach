@@ -131,9 +131,12 @@ export type SetupFailureReason =
   | 'non_object' | 'response_incomplete' | 'token_limit' | 'response_status_missing'
   | 'response_status_null' | 'response_not_completed' | 'empty_output_text'
   | 'output_missing' | 'output_empty' | 'refusal' | 'output_text_missing'
-  | 'invalid_json' | 'invalid_schema';
+  | 'invalid_json' | 'invalid_schema' | 'contract_rejected';
+export type FoundryFailureOperation =
+  | 'setup' | 'research' | 'prepare' | 'proposeProbe' | 'observe' | 'review' | 'discovery';
 export type FoundrySetupFailure = {
   timestamp: string;
+  operation?: FoundryFailureOperation;
   stage: 'request' | 'output' | 'json' | 'schema';
   reason: SetupFailureReason;
   http: ReturnType<typeof setupHttpSummary>;

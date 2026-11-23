@@ -14,7 +14,7 @@
         "required": ["company", "role"],
         "additionalProperties": false
       },
-      "approvedDomains": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 253 }, "minItems": 1, "maxItems": 20 },
+      "approvedDomains": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 253 }, "minItems": 0, "maxItems": 20 },
       "maxResults": { "type": "integer", "minimum": 1, "maximum": 10 }
     },
     "required": ["publicContext", "approvedDomains", "maxResults"],

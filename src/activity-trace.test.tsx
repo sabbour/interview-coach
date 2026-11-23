@@ -111,13 +111,14 @@ describe('activity trace', () => {
       <ActivityTrace
         steps={[
           activity('completed', { id: 'scope-1:0', category: 'skill', name: 'interviewer/research', durationMs: 1_400 }),
-          activity('completed', { id: 'scope-1:1', seq: 1, category: 'tool', name: 'public-discovery', bundledSkills: [], durationMs: 900 }),
-          activity('completed', { id: 'scope-1:2', seq: 2, category: 'skill', name: 'interviewer/prepare', durationMs: 1_100 }),
+          activity('completed', { id: 'scope-1:1', seq: 1, category: 'tool', name: 'read-packet', bundledSkills: [], durationMs: 400 }),
+          activity('completed', { id: 'scope-1:2', seq: 2, category: 'tool', name: 'web-search', bundledSkills: [], durationMs: 500 }),
+          activity('completed', { id: 'scope-1:3', seq: 3, category: 'skill', name: 'interviewer/prepare', durationMs: 1_100 }),
         ]}
       />,
     );
     expect(mixedSkillsAndTool).toContain('aria-expanded="false"');
-    expect(mixedSkillsAndTool).toContain('Used 2 skills, 1 tool · 3.4 s');
+    expect(mixedSkillsAndTool).toContain('Used 2 skills, 2 tools · 3.4 s');
 
     const localOnly = renderToStaticMarkup(
       <ActivityTrace

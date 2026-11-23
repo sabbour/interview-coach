@@ -18,6 +18,8 @@ const activityLabels: Record<ActivityName, string> = {
   'coach/ask-coach': 'Answer Coach question',
   'public-discovery': 'Find public sources',
   'public-reader': 'Read public sources',
+  'read-packet': 'Read interview packet',
+  'web-search': 'Search public guides',
   'decision-1': 'Assess answer coverage',
   'sample-question': 'Select sample question',
   'local-answer-score': 'Score answer locally',
@@ -174,7 +176,10 @@ export function ActivityTrace({
       : summarizeCompletedSteps(steps);
 
   return (
-    <section className="activity-trace" aria-label={label}>
+    <section
+      className={isOpen ? 'activity-trace activity-trace--open' : 'activity-trace'}
+      aria-label={label}
+    >
       <button
         type="button"
         className="activity-trace__summary"

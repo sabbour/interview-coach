@@ -737,3 +737,62 @@ test("compatibility APIs route through separate role operations", async () => {
     ["research", "prepare", "proposeProbe", "observe", "review"],
   );
 });
+
+test("research canonicalizes whitespace, smart punctuation, and ellipsis quotes back to exact source spans", async () => {
+  const pageText = "Engineers own distributed\n  consensus — including “zero-downtime” leader election and failover.";
+  const candidateNote = "Led multi-region raft\nupgrades   across 40 clusters.";
+  const fixture = await harness({
+    pages: [{ ...sourcePage, text: pageText }],
+    replies: {
+      research: {
+        ...researchOutput,
+        competencies: [{ id: "comp-1", name: "Distributed consensus", claimIds: ["emp-1", "sup-1"] }],
+        employerClaims: [{
+          id: "emp-1",
+          text: "Owns leader election and failover.",
+          sourceId: "public-1",
+          quote: "...distributed consensus - including \"zero-downtime\" leader election...",
+        }],
+        suppliedClaims: [{
+          id: "sup-1",
+          text: "Led multi-region raft upgrades.",
+          sourceId: "candidate-notes",
+          quote: "led multi-region raft upgrades across 40 clusters.",
+        }],
+      },
+    },
+  });
+
+  const baseInput = researchInput();
+  const result = await fixture.agent.interviewer.research({
+    ...baseInput,
+    privateExcerpts: [{ id: "candidate-notes", label: "Resume", locator: "p.1", text: candidateNote }],
+  });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(
+    result.value.brief.employerClaims[0]?.quote,
+    "distributed\n  consensus — including “zero-downtime” leader election",
+  );
+  assert.equal(pageText.includes(result.value.brief.employerClaims[0]!.quote), true);
+  assert.equal(result.value.brief.suppliedClaims[0]?.quote, candidateNote);
+
+  const spliced = await harness({
+    pages: [{ ...sourcePage, text: pageText }],
+    replies: {
+      research: {
+        ...researchOutput,
+        employerClaims: [{
+          id: "claim-public",
+          text: "Spliced quote.",
+          sourceId: "public-1",
+          quote: "Engineers own ... failover.",
+        }],
+      },
+    },
+  });
+  const splicedResult = await spliced.agent.interviewer.research(baseInput);
+  assert.equal(splicedResult.ok, false);
+  if (!splicedResult.ok) assert.equal(splicedResult.error.code, "invalid_output");
+});
+

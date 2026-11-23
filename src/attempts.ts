@@ -2,6 +2,7 @@ import { QUESTIONS, type Question } from './data';
 import type { PrepareReply, ProviderSettings } from '../desktop/contracts';
 
 export type Packet = {
+  id?: string;
   name: string;
   text: string;
   file: File;

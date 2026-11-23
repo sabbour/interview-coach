@@ -19,6 +19,8 @@ import {
   assertCoachAskRequest,
   assertFoundryLocalModelStatusReply,
   assertFoundryLocalTestReply,
+  assertPacketExtractReply,
+  assertPacketExtractRequest,
   assertPrepareReply,
   assertPrepareRequest,
   assertPrefetchReply,
@@ -109,6 +111,16 @@ const api: InterviewCoachAPI = {
       assertSetupRequest(request);
       const reply: unknown = await ipcRenderer.invoke('interview.setup', request);
       assertSetupResult(reply);
+      return reply;
+    },
+    extractPacket: async (request) => {
+      if (!(request?.bytes instanceof Uint8Array)) {
+        throw new TypeError('Invalid interview packet request.');
+      }
+      const normalized = { name: request.name, bytes: request.bytes.slice() };
+      assertPacketExtractRequest(normalized);
+      const reply: unknown = await ipcRenderer.invoke('interview.extractPacket', normalized);
+      assertPacketExtractReply(reply);
       return reply;
     },
     prepare: async (request) => {

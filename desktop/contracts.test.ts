@@ -13,6 +13,8 @@ import {
   assertCoachAskRequest,
   assertCancelPrefetchReply,
   assertCancelPrefetchRequest,
+  assertPacketExtractReply,
+  assertPacketExtractRequest,
   assertPrepareReply,
   assertPrepareRequest,
   assertPrefetchReply,
@@ -407,6 +409,31 @@ describe('desktop IPC contracts', () => {
       backend: 'foundry',
       message: 'Connected.',
       apiKey: 'secret',
+    })).toThrow();
+  });
+
+  it('validates packet extraction IPC requests and replies', () => {
+    expect(() => assertPacketExtractRequest({
+      name: 'resume.pdf',
+      bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]),
+    })).not.toThrow();
+    expect(() => assertPacketExtractRequest({
+      name: 'resume.docx',
+      bytes: new Uint8Array([1, 2, 3]),
+    })).toThrow();
+    expect(() => assertPacketExtractRequest({
+      name: 'empty.txt',
+      bytes: new Uint8Array(0),
+    })).toThrow();
+    expect(() => assertPacketExtractReply({
+      text: 'Extracted resume text',
+      truncated: false,
+      pageCount: 2,
+    })).not.toThrow();
+    expect(() => assertPacketExtractReply({
+      text: 'Extracted text',
+      truncated: false,
+      pageCount: -1,
     })).toThrow();
   });
 });

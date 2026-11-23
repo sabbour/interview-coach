@@ -19,6 +19,8 @@ export type ActivityName =
   | 'coach/ask-coach'
   | 'public-discovery'
   | 'public-reader'
+  | 'read-packet'
+  | 'web-search'
   | 'decision-1'
   | 'sample-question'
   | 'local-answer-score'
@@ -58,7 +60,13 @@ const bundledSkillNames = new Set<ActivityName>([
   'coach/review',
   'coach/ask-coach',
 ]);
-const toolNames = new Set<ActivityName>(['public-discovery', 'public-reader']);
+const toolNames = new Set<ActivityName>([
+  'public-discovery',
+  'public-reader',
+  'read-packet',
+  'web-search',
+  'decision-1',
+]);
 const localNames = new Set<ActivityName>([
   'sample-question',
   'local-answer-score',

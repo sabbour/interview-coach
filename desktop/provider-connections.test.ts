@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { setupFailureMessage, testResponsesConnection, testSpeechConnection } from './provider-connections';
+import { AgentAdapterError } from '@agent-core';
+import {
+  prepareFailureMessage,
+  setupFailureMessage,
+  testResponsesConnection,
+  testSpeechConnection,
+} from './provider-connections';
 import { createFoundryAdapters } from './foundry';
 
 describe('synthetic cloud connection tests', () => {
@@ -325,5 +331,22 @@ describe('synthetic cloud connection tests', () => {
     expect(setupFailureMessage(error)).toBe(expected);
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(expected).not.toContain('private');
+  });
+
+  it('maps interview preparation errors to actionable setup guidance without exposing raw strings', () => {
+    expect(prepareFailureMessage(new Error('Foundry endpoint, deployment, and key are required. private-secret')))
+      .toBe('Add a Foundry endpoint, deployment, and saved API key in Settings to start a tailored interview.');
+    expect(prepareFailureMessage(new AgentAdapterError('credential_required', 'private-secret', false)))
+      .toBe('Foundry rejected the API key, or no key is saved. Save a key in Settings, then try again.');
+    expect(prepareFailureMessage(new AgentAdapterError('rate_limited', 'private-secret', true)))
+      .toBe('Foundry rate-limited the request. Wait a moment, then select Start practice again.');
+    expect(prepareFailureMessage(new AgentAdapterError('deadline', 'private-secret', true)))
+      .toBe('Interview preparation timed out. Select Start practice to try again.');
+    expect(prepareFailureMessage(new AgentAdapterError('invalid_output', 'private-secret', false)))
+      .toBe('Foundry returned an incomplete interview plan. Select Start practice to try again.');
+    expect(prepareFailureMessage(new AgentAdapterError('provider_unavailable', 'Foundry output token budget was exhausted.', true)))
+      .toBe('Foundry reached the response token limit during preparation. Select Start practice to try again.');
+    expect(prepareFailureMessage(new Error('unexpected private provider payload')))
+      .toBe('Interview preparation failed. Your setup plan is unchanged. Select Start practice to try again.');
   });
 });

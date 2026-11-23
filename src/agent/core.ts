@@ -1,4 +1,5 @@
 import { isIP } from "node:net";
+import { getDomain } from "tldts";
 import { resolveJsonSchema, validateJsonValue } from "./schema.ts";
 import type {
   AgentAdapters,
@@ -33,6 +34,7 @@ import type {
   RubricAnchor,
   SourceExcerpt,
   SubmittedTurn,
+  ToolPublicPage,
 } from "./types.ts";
 
 const MAX_DOMAINS = 20;
@@ -135,7 +137,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       addLink(accepted, sourceLinks, seenLinks);
     }
 
-    if (adapters.discovery && sourceLinks.length < MAX_LINKS) {
+    if (adapters.discovery && allowedHosts.length > 0 && sourceLinks.length < MAX_LINKS) {
       const discoveryInput: PublicDiscoveryInput = {
         publicContext: normalized.value.publicContext,
         approvedDomains: [...allowedHosts],
@@ -165,6 +167,123 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
 
     const publicSources: SourceExcerpt[] = [];
     const remainingPublicCharacters = MAX_TOTAL_CHARACTERS - privateCharacters;
+    const candidateSources = await Promise.all(
+      privateExcerpts.map(async (excerpt) => ({
+        id: excerpt.id,
+        label: excerpt.label,
+        locator: excerpt.locator,
+        text: excerpt.text,
+        contentHash: await sha256(excerpt.text),
+      })),
+    );
+    const candidateIds = new Set<string>();
+    for (const source of candidateSources) {
+      if (candidateIds.has(source.id)) {
+        return failure("invalid_input", "Evidence source IDs must be unique.");
+      }
+      candidateIds.add(source.id);
+    }
+
+    const correlation: OperationCorrelation = {
+      operation: "research",
+      interviewId: normalized.value.interviewId,
+      requestId: normalized.value.requestId,
+      bundleRevision: bundle.revision,
+      evidenceRevision: normalized.value.evidenceRevision,
+    };
+
+    if (adapters.researchWithTools) {
+      const reference = bundle.manifest.operations.research;
+      const outputSchema = bundle.schemas[reference.outputSchema];
+      const role = bundle.roles[reference.roleId];
+      const skill = bundle.skills[reference.skillId];
+      const promptVersion = bundle.promptVersions.research;
+      const schemaVersion = bundle.schemaVersions.research;
+      const baseMetadata: AgentMetadata = {
+        operation: "research",
+        roleId: role.id,
+        roleVersion: role.roleVersion,
+        skillId: skill.id,
+        skillVersion: skill.skillVersion,
+        promptVersion,
+        schemaVersion,
+        bundleVersion: bundle.bundleVersion,
+        bundleRevision: bundle.revision,
+        evidenceVersion: correlation.evidenceRevision,
+        providerVersions: [],
+        correlation,
+      };
+      try {
+        const reply = await adapters.researchWithTools.research({
+          operation: "research",
+          roleId: role.id,
+          roleVersion: role.roleVersion,
+          skillId: skill.id,
+          skillVersion: skill.skillVersion,
+          promptVersion,
+          schemaVersion,
+          bundleVersion: bundle.bundleVersion,
+          bundleRevision: bundle.revision,
+          correlation,
+          instructions: `${role.instructions}\n\n${skill.instructions}`,
+          publicContext: normalized.value.publicContext,
+          approvedDomains: normalized.value.approvedDomains,
+          publicLinks: sourceLinks,
+          privateExcerpts,
+          evidenceRevision: normalized.value.evidenceRevision,
+          outputSchema: resolveJsonSchema(outputSchema),
+        });
+        if (typeof reply?.providerVersion !== "string" || !reply.providerVersion.trim()) {
+          return failure("provider_unavailable", "The research tool adapter omitted its provider version.", true);
+        }
+        if (typeof reply.outputText !== "string" || reply.outputText.length > MAX_MODEL_OUTPUT_CHARACTERS) {
+          return failure("invalid_output", "Research output exceeds the result size limit.");
+        }
+        let parsedValue: unknown;
+        try {
+          parsedValue = JSON.parse(reply.outputText);
+        } catch {
+          return failure("invalid_output", "The model returned malformed JSON.");
+        }
+        const outputIssue = validateJsonValue(parsedValue, outputSchema);
+        if (outputIssue) return failure("invalid_output", outputIssue);
+        const toolSources = await acceptToolPages(
+          reply.publicPages,
+          remainingPublicCharacters,
+          candidateIds,
+        );
+        publicSources.push(...toolSources);
+        const evidence = [
+          ...publicSources,
+          ...candidateSources.map((source) => ({
+            id: source.id,
+            kind: "candidate_material" as const,
+            title: source.label,
+            locator: source.locator,
+            text: source.text,
+            contentHash: source.contentHash,
+          })),
+        ];
+        const brief = validateResearchBrief(parsedValue, evidence);
+        if (!brief.ok) return brief;
+        const evidenceVersion = `sha256:${await sha256(JSON.stringify(evidence))}`;
+        return success(
+          {
+            brief: brief.value,
+            evidence: { revision: evidenceVersion, sources: evidence },
+            sourceStatus: brief.value.sourceStatus,
+          },
+          { ...baseMetadata, providerVersions: [reply.providerVersion], evidenceVersion },
+          [...warnings, ...(reply.warnings ?? [])],
+        );
+      } catch (error) {
+        if (error instanceof AgentAdapterError) {
+          return failure(error.code, error.message, error.retryable);
+        }
+        return failure("provider_unavailable", "The research tool adapter failed.", true);
+      }
+    }
+
     if (sourceLinks.length && remainingPublicCharacters > 0) {
       const readerInput: PublicReadInput = {
         links: sourceLinks.map((url) => ({ url })),
@@ -194,15 +313,6 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       }
     }
 
-    const candidateSources = await Promise.all(
-      privateExcerpts.map(async (excerpt) => ({
-        id: excerpt.id,
-        label: excerpt.label,
-        locator: excerpt.locator,
-        text: excerpt.text,
-        contentHash: await sha256(excerpt.text),
-      })),
-    );
     const sourceIds = new Set<string>();
     for (const source of [...publicSources, ...candidateSources]) {
       if (sourceIds.has(source.id)) {
@@ -211,13 +321,6 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       sourceIds.add(source.id);
     }
 
-    const correlation: OperationCorrelation = {
-      operation: "research",
-      interviewId: normalized.value.interviewId,
-      requestId: normalized.value.requestId,
-      bundleRevision: bundle.revision,
-      evidenceRevision: normalized.value.evidenceRevision,
-    };
     const requestInput = {
       publicContext: normalized.value.publicContext,
       approvedDomains: normalized.value.approvedDomains,
@@ -812,8 +915,8 @@ function normalizeResearchInput(
   if (!company || !role) {
     return { ok: false, error: issue("invalid_input", "Public company and role context are required.", false) };
   }
-  if (!Array.isArray(input.approvedDomains) || input.approvedDomains.length < 1 || input.approvedDomains.length > MAX_DOMAINS) {
-    return { ok: false, error: issue("invalid_input", "Provide between 1 and 20 approved domains.", false) };
+  if (!Array.isArray(input.approvedDomains) || input.approvedDomains.length > MAX_DOMAINS) {
+    return { ok: false, error: issue("invalid_input", "Provide up to 20 approved domains.", false) };
   }
   const approvedDomains: string[] = [];
   for (const domain of input.approvedDomains) {
@@ -928,7 +1031,8 @@ async function acceptPages(
     ) {
       continue;
     }
-    const finalUrl = approvedUrl(page.url, approvedDomains);
+    const finalUrl = approvedUrl(page.url, approvedDomains)
+      ?? approvedContainedRedirectUrl(page.url, page.requestedUrl);
     if (!finalUrl || !page.text.trim() || remaining <= 0) continue;
     const text = page.text.slice(0, Math.min(MAX_EXCERPT_CHARACTERS, remaining));
     if (!text.trim()) continue;
@@ -939,6 +1043,48 @@ async function acceptPages(
       title: page.title.slice(0, 300),
       url: finalUrl,
       locator: page.locator.slice(0, 300),
+      text,
+      contentHash: await sha256(text),
+    });
+  }
+  return result;
+}
+
+async function acceptToolPages(
+  pages: readonly ToolPublicPage[],
+  characterLimit: number,
+  reservedIds: ReadonlySet<string>,
+): Promise<SourceExcerpt[]> {
+  if (!Array.isArray(pages)) return [];
+  const result: SourceExcerpt[] = [];
+  const seenIds = new Set(reservedIds);
+  let remaining = characterLimit;
+  for (const page of pages.slice(0, MAX_PAGES)) {
+    if (
+      !page ||
+      !isNonEmptyString(page.id) ||
+      page.id.length > 128 ||
+      seenIds.has(page.id) ||
+      typeof page.requestedUrl !== "string" ||
+      typeof page.url !== "string" ||
+      typeof page.title !== "string" ||
+      typeof page.locator !== "string" ||
+      typeof page.text !== "string"
+    ) {
+      continue;
+    }
+    const finalUrl = approvedContainedRedirectUrl(page.url, page.requestedUrl);
+    if (!finalUrl || !page.text.trim() || remaining <= 0) continue;
+    const text = page.text.slice(0, Math.min(MAX_EXCERPT_CHARACTERS, remaining));
+    if (!text.trim()) continue;
+    seenIds.add(page.id);
+    remaining -= text.length;
+    result.push({
+      id: page.id,
+      kind: "employer_public",
+      title: (page.title || new URL(finalUrl).hostname).slice(0, 300),
+      url: finalUrl,
+      locator: (page.locator || finalUrl).slice(0, 300),
       text,
       contentHash: await sha256(text),
     });
@@ -998,6 +1144,60 @@ function validateResearchBrief(
   };
 }
 
+function normalizeQuoteCharacter(ch: string) {
+  if (/[\u2018\u2019\u201B\u0060\u00B4]/.test(ch)) return "'";
+  if (/[\u201C\u201D\u201F]/.test(ch)) return '"';
+  if (/[\u2010-\u2015\u2212]/.test(ch)) return "-";
+  const lower = ch.toLowerCase();
+  return lower.length === 1 ? lower : ch;
+}
+
+function normalizeTextWithOffsets(text: string) {
+  let normalized = "";
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let pendingSpace: { start: number; end: number } | null = null;
+  let index = 0;
+  while (index < text.length) {
+    if (/\s/.test(text[index])) {
+      const start = index;
+      while (index < text.length && /\s/.test(text[index])) index += 1;
+      if (normalized.length > 0) pendingSpace = { start, end: index };
+      continue;
+    }
+    if (pendingSpace) {
+      normalized += " ";
+      starts.push(pendingSpace.start);
+      ends.push(pendingSpace.end);
+      pendingSpace = null;
+    }
+    normalized += normalizeQuoteCharacter(text[index]);
+    starts.push(index);
+    ends.push(index + 1);
+    index += 1;
+  }
+  return { normalized, starts, ends };
+}
+
+export function recoverCanonicalQuote(sourceText: string, quote: string): string | undefined {
+  if (!quote.trim()) return undefined;
+  if (sourceText.includes(quote)) return quote.length <= 2000 ? quote : undefined;
+  const stripped = quote.trim()
+    .replace(/^(?:\.\.\.|…)+\s*/, "")
+    .replace(/\s*(?:\.\.\.|…)+$/, "");
+  if (!stripped) return undefined;
+  if (sourceText.includes(stripped)) return stripped.length <= 2000 ? stripped : undefined;
+  const sourceNormalized = normalizeTextWithOffsets(sourceText);
+  const quoteNormalized = normalizeTextWithOffsets(stripped).normalized;
+  if (!quoteNormalized) return undefined;
+  const matchIndex = sourceNormalized.normalized.indexOf(quoteNormalized);
+  if (matchIndex < 0) return undefined;
+  const origStart = sourceNormalized.starts[matchIndex];
+  const origEnd = sourceNormalized.ends[matchIndex + quoteNormalized.length - 1];
+  const canonical = sourceText.slice(origStart, origEnd);
+  return canonical.length > 0 && canonical.length <= 2000 ? canonical : undefined;
+}
+
 function validateClaims(
   value: unknown,
   sources: ReadonlyMap<string, SourceExcerpt>,
@@ -1018,11 +1218,18 @@ function validateClaims(
       return undefined;
     }
     const source = sources.get(claim.sourceId);
-    if (!source || source.kind !== requiredKind || !claim.quote || !source.text.includes(claim.quote)) {
+    if (!source || source.kind !== requiredKind) {
+      return undefined;
+    }
+    const canonicalQuote = recoverCanonicalQuote(source.text, claim.quote);
+    if (!canonicalQuote) {
       return undefined;
     }
     claimIds.add(claim.id);
-    result.push(claim as unknown as RoleBrief["employerClaims"][number]);
+    result.push({
+      ...(claim as unknown as RoleBrief["employerClaims"][number]),
+      quote: canonicalQuote,
+    });
   }
   return result;
 }
@@ -1239,6 +1446,42 @@ function approvedUrl(value: unknown, domains: readonly string[]): string | undef
   } catch {
     return undefined;
   }
+}
+
+function publicHttpsUrl(value: unknown): URL | undefined {
+  if (typeof value !== "string" || value.length > 2048) return undefined;
+  try {
+    const url = new URL(value);
+    const host = normalizeDomain(url.hostname);
+    if (
+      !host ||
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      (url.port && url.port !== "443") ||
+      isIP(host)
+    ) {
+      return undefined;
+    }
+    url.hash = "";
+    return url;
+  } catch {
+    return undefined;
+  }
+}
+
+function approvedContainedRedirectUrl(finalValue: unknown, requestedValue: unknown): string | undefined {
+  const finalUrl = publicHttpsUrl(finalValue);
+  const requestedUrl = publicHttpsUrl(requestedValue);
+  if (!finalUrl || !requestedUrl) return undefined;
+  const finalHost = normalizeDomain(finalUrl.hostname);
+  const requestedHost = normalizeDomain(requestedUrl.hostname);
+  if (!finalHost || !requestedHost) return undefined;
+  if (finalHost === requestedHost) return finalUrl.href;
+  const finalDomain = getDomain(finalHost, { allowPrivateDomains: true });
+  const requestedDomain = getDomain(requestedHost, { allowPrivateDomains: true });
+  if (!finalDomain || !requestedDomain || finalDomain !== requestedDomain) return undefined;
+  return finalUrl.href;
 }
 
 function addLink(url: string, links: string[], seen: Set<string>): void {

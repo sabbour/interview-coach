@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { assertSetupReply, assertSetupRequest, assertSetupResult, setupMessagesForProvider } from './setup-chat';
+import {
+  assertSetupReply,
+  assertSetupRequest,
+  assertSetupResult,
+  extractSetupUrls,
+  sanitizeSetupUrlDisplay,
+  setupMessagesForProvider,
+} from './setup-chat';
 import { createActivityRecorder } from './activity';
 
 describe('setup chat contracts', () => {
@@ -12,6 +19,20 @@ describe('setup chat contracts', () => {
     expect(() => assertSetupRequest({
       requestId: 'setup-1', endpoint: '', deployment: '', messages: [{ role: 'user', text: 'Engineer' }],
     })).not.toThrow();
+    expect(() => assertSetupRequest({
+      requestId: 'setup-1',
+      conversationId: 'conv-123',
+      endpoint: '',
+      deployment: '',
+      messages: [{ role: 'user', text: 'Engineer' }],
+    })).not.toThrow();
+    expect(() => assertSetupRequest({
+      requestId: 'setup-1',
+      conversationId: '   ',
+      endpoint: '',
+      deployment: '',
+      messages: [{ role: 'user', text: 'Engineer' }],
+    })).toThrow();
     expect(() => assertSetupRequest({
       requestId: 'setup-1', endpoint: '', deployment: '', messages: [{ role: 'user', text: 'x'.repeat(4001) }],
     })).toThrow();
@@ -55,5 +76,54 @@ describe('setup chat contracts', () => {
     expect(() => assertSetupResult({
       kind: 'error', message: 'Setup failed.', activities: recorder.snapshot(),
     })).not.toThrow();
+  });
+
+  it('validates packet excerpts, source summaries, and URL extraction helpers', () => {
+    expect(() => assertSetupRequest({
+      requestId: 'setup-2',
+      endpoint: '',
+      deployment: '',
+      messages: [{ role: 'user', text: 'Staff Engineer' }],
+      excerpts: [{ id: 'packet-1', name: 'resume.pdf', text: 'Principal systems engineer.' }],
+    })).not.toThrow();
+    expect(() => assertSetupRequest({
+      requestId: 'setup-2',
+      endpoint: '',
+      deployment: '',
+      messages: [{ role: 'user', text: 'Staff Engineer' }],
+      excerpts: [
+        { id: 'dup', name: 'a.txt', text: 'one' },
+        { id: 'dup', name: 'b.txt', text: 'two' },
+      ],
+    })).toThrow();
+    expect(() => assertSetupResult({
+      ...plan,
+      sources: {
+        readUrls: ['careers.example.com/jobs/123'],
+        unreadableUrls: ['private.example.com/login'],
+        packetNames: ['resume.pdf'],
+      },
+    })).not.toThrow();
+    expect(() => assertSetupResult({
+      ...plan,
+      sources: {
+        readUrls: ['careers.example.com/jobs/123?secret=1'],
+        unreadableUrls: [],
+        packetNames: [],
+      },
+    })).toThrow();
+
+    expect(extractSetupUrls([
+      { role: 'user', text: 'Check https://careers.example.com/jobs/1?gh_jid=9#apply).' },
+      { role: 'assistant', text: 'Ignored https://assistant.example.com/nope' },
+      { role: 'user', text: 'Also https://user:pw@example.com/bad and https://careers.example.com/jobs/2,' },
+    ])).toEqual([
+      'https://careers.example.com/jobs/1?gh_jid=9',
+      'https://careers.example.com/jobs/2',
+    ]);
+    expect(sanitizeSetupUrlDisplay('https://user:pw@careers.example.com/jobs/42/?token=secret#frag'))
+      .toBe('careers.example.com/jobs/42');
+    expect(sanitizeSetupUrlDisplay('https://careers.example.com/jobs/42/?token=secret', true))
+      .toBe('careers.example.com');
   });
 });

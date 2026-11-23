@@ -138,7 +138,7 @@ export type CoachOperationDiagnostic = {
   reason: string | null;
 };
 export type AgentAdapterResolution = { adapters: AgentAdapters; backend: 'fixture' | 'foundry' };
-export type AgentAdapterSource = AgentAdapters | ((request: PrepareRequest) => AgentAdapterResolution);
+export type AgentAdapterSource = AgentAdapters | ((request: PrepareRequest, activities?: ActivityRecorder) => AgentAdapterResolution);
 
 export const PRESENTATION_PROBE_DEADLINE_MS = 2_400;
 
@@ -204,8 +204,14 @@ function runActivity<T>(
   operation: () => T | Promise<T>,
   options?: ActivityRunOptions<T>,
 ) {
+  const category = name === 'public-discovery'
+    || name === 'public-reader'
+    || name === 'read-packet'
+    || name === 'web-search'
+    ? 'tool'
+    : 'skill';
   return activities
-    ? activities.run(name === 'public-discovery' || name === 'public-reader' ? 'tool' : 'skill', name, operation, {
+    ? activities.run(category, name, operation, {
       ...options,
       errorCode: activityErrorCode,
     })
@@ -213,7 +219,7 @@ function runActivity<T>(
 }
 
 function instrumentAdapters(adapters: AgentAdapters, activities?: ActivityRecorder): AgentAdapters {
-  if (!activities) return adapters;
+  if (!activities || adapters.researchWithTools) return adapters;
   return {
     ...adapters,
     reader: {
@@ -401,7 +407,7 @@ export class AgentRuntime {
   async prepare(request: PrepareRequest, activities?: ActivityRecorder): Promise<PrepareReply> {
     if (this.active.has(request.interviewId)) throw new Error('Interview is already active.');
     const resolved = typeof this.adapterSource === 'function'
-      ? this.adapterSource(request)
+      ? this.adapterSource(request, activities)
       : { adapters: this.adapterSource, backend: this.backend };
     if (request.restore) {
       return this.restore(request, resolved, activities);
@@ -414,7 +420,7 @@ export class AgentRuntime {
     const initialRevision = initialEvidenceRevision(request);
     let research: ResearchResult;
     let warnings: AgentIssue[] = [];
-    if (request.approvedDomains.length > 0) {
+    if (request.approvedDomains.length > 0 || Boolean(resolved.adapters.researchWithTools)) {
       const outcome = await runActivity(activities, 'interviewer/research', async () => {
         const result = await timeout(scopedAgent.interviewer.research({
           publicContext: request.publicContext,

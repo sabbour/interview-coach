@@ -1,5 +1,6 @@
 export { AgentBundleError, loadAgentBundle } from "./bundle.ts";
-export { AgentAdapterError, createAgent } from "./core.ts";
+export { AgentAdapterError, createAgent, recoverCanonicalQuote } from "./core.ts";
+export { resolveJsonSchema, validateJsonValue } from "./schema.ts";
 export type {
   AgentAdapters,
   AgentBundle,
@@ -62,4 +63,8 @@ export type {
   SubmittedTurn,
   ToolFunctionDeclaration,
   ToolId,
+  ToolPublicPage,
+  ToolResearchAdapter,
+  ToolResearchReply,
+  ToolResearchRequest,
 } from "./types.ts";

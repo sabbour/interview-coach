@@ -45,8 +45,8 @@ const LEGACY_SIMPLE_SKILL_HASH = '987b5d957ad978bfb07be837600bba7ed6e6dd69171d08
 const LEGACY_SIMPLE_SKILL = 'finishing-skills/simple-technical-english/SKILL.md';
 
 export const OPERATION_DEADLINES: Record<AgentOperation, number> = {
-  research: 30_000,
-  prepare: 30_000,
+  research: 60_000,
+  prepare: 60_000,
   proposeProbe: 6_000,
   observe: 10_000,
   review: 15_000,
@@ -289,6 +289,43 @@ async function migrateQuestionBufferAssets(localRoot: string, defaultRoot: strin
   }
 }
 
+async function migrateZeroDomainResearchAssets(localRoot: string, defaultRoot: string) {
+  for (const relativePath of [
+    ['schemas', 'research.input.schema.json'],
+    ['tools', 'public-discovery.json'],
+  ] as const) {
+    const targetPath = path.join(localRoot, ...relativePath);
+    const defaultPath = path.join(defaultRoot, ...relativePath);
+    const [targetText, defaultText] = await Promise.all([
+      readFile(targetPath, 'utf8'),
+      readFile(defaultPath, 'utf8'),
+    ]);
+    const targetJson = JSON.parse(targetText) as Record<string, unknown>;
+    const defaultJson = JSON.parse(defaultText) as Record<string, unknown>;
+    const targetContainer = relativePath[0] === 'tools' && isRecord(targetJson.parameters)
+      ? targetJson.parameters
+      : targetJson;
+    const defaultContainer = relativePath[0] === 'tools' && isRecord(defaultJson.parameters)
+      ? defaultJson.parameters
+      : defaultJson;
+    const targetProps = isRecord(targetContainer.properties) ? targetContainer.properties : {};
+    const defaultProps = isRecord(defaultContainer.properties) ? defaultContainer.properties : {};
+    if (isRecord(targetProps.approvedDomains)
+      && targetProps.approvedDomains.minItems === 1
+      && isRecord(defaultProps.approvedDomains)
+      && defaultProps.approvedDomains.minItems === 0) {
+      const updatedContainer = {
+        ...targetContainer,
+        properties: { ...targetProps, approvedDomains: defaultProps.approvedDomains },
+      };
+      const updatedJson = relativePath[0] === 'tools'
+        ? { ...targetJson, parameters: updatedContainer }
+        : updatedContainer;
+      await writeFile(targetPath, `${JSON.stringify(updatedJson, null, 2)}\n`);
+    }
+  }
+}
+
 export class AgentAssetStore {
   readonly snapshotRoot: string;
 
@@ -328,6 +365,7 @@ export class AgentAssetStore {
       }
     }
     await migrateQuestionBufferAssets(this.localRoot, this.defaultRoot);
+    await migrateZeroDomainResearchAssets(this.localRoot, this.defaultRoot);
     const [bundle, finishing] = await Promise.all([
       loadAgentBundle(this.localRoot),
       readFinishingAssets(this.localRoot),

@@ -10,6 +10,18 @@ export const MAX_SPEECH_FRAME_BYTES = 32_000;
 export const MAX_SPEECH_CAPTURE_BYTES = 16 * 1024 * 1024;
 export const MAX_SPEECH_CAPTURE_SEGMENTS = 1_000;
 export const SPEECH_CAPTURE_DRAIN_MS = 8_000;
+export const MAX_PACKET_FILE_BYTES = 10 * 1024 * 1024;
+export const MAX_PACKET_PAGES = 30;
+export const MAX_PACKET_CHARS = 24_000;
+export type PacketExtractRequest = {
+  name: string;
+  bytes: Uint8Array;
+};
+export type PacketExtractReply = {
+  text: string;
+  truncated: boolean;
+  pageCount?: number;
+};
 type AgentIssue = {
   code: 'invalid_input' | 'invalid_output' | 'invalid_bundle' | 'source_unavailable'
     | 'credential_required' | 'rate_limited' | 'provider_unavailable' | 'deadline';
@@ -320,6 +332,7 @@ export type InterviewCoachAPI = {
   };
   interview: {
     setup: (request: SetupRequest) => Promise<SetupResult>;
+    extractPacket: (request: PacketExtractRequest) => Promise<PacketExtractReply>;
     prepare: (request: PrepareRequest) => Promise<PrepareReply>;
     prefetch: (request: PrefetchRequest) => Promise<PrefetchReply>;
     cancelPrefetch: (request: CancelPrefetchRequest) => Promise<CancelPrefetchReply>;
@@ -436,7 +449,8 @@ function isActivityStep(value: unknown): value is ActivityStep {
     || typeof value.name !== 'string'
     || ![
       'setup-planner', 'interviewer/research', 'interviewer/prepare', 'interviewer/probe',
-      'coach/observe', 'coach/review', 'coach/ask-coach', 'public-discovery', 'public-reader', 'decision-1',
+      'coach/observe', 'coach/review', 'coach/ask-coach',
+      'public-discovery', 'public-reader', 'read-packet', 'web-search', 'decision-1',
       'sample-question', 'local-answer-score', 'local-review',
     ].includes(String(value.name))
     || !Array.isArray(value.bundledSkills)
@@ -445,7 +459,11 @@ function isActivityStep(value: unknown): value is ActivityStep {
     || !Number.isFinite(value.startedAt) || Number(value.startedAt) < 0
     || !(value.durationMs === null || (Number.isFinite(value.durationMs) && Number(value.durationMs) >= 0))
     || !isActivityMeta(value.meta)) return false;
-  const tool = value.name === 'public-discovery' || value.name === 'public-reader';
+  const tool = value.name === 'public-discovery'
+    || value.name === 'public-reader'
+    || value.name === 'read-packet'
+    || value.name === 'web-search'
+    || value.name === 'decision-1';
   const local = value.name === 'sample-question'
     || value.name === 'local-answer-score'
     || value.name === 'local-review';
@@ -1297,6 +1315,37 @@ function isCloseRequest(value: unknown): value is CloseRequest {
 
 function isCloseReply(value: unknown): value is CloseReply {
   return isRecord(value) && exact(value, ['closed']) && value.closed === true;
+}
+
+function isPacketExtractRequest(value: unknown): value is PacketExtractRequest {
+  return isRecord(value)
+    && exact(value, ['name', 'bytes'])
+    && string(value.name, 1, 300)
+    && value.name.trim().length > 0
+    && !/[\u0000-\u001f\u007f]/.test(value.name)
+    && /\.(?:txt|md|markdown|html|htm|pdf)$/i.test(value.name.trim())
+    && value.bytes instanceof Uint8Array
+    && value.bytes.byteLength > 0
+    && value.bytes.byteLength <= MAX_PACKET_FILE_BYTES;
+}
+
+function isPacketExtractReply(value: unknown): value is PacketExtractReply {
+  return isRecord(value)
+    && exactOptional(value, ['text', 'truncated'], ['pageCount'])
+    && string(value.text, 0, MAX_PACKET_CHARS)
+    && typeof value.truncated === 'boolean'
+    && (value.pageCount === undefined
+      || (Number.isInteger(value.pageCount)
+        && Number(value.pageCount) >= 0
+        && Number(value.pageCount) <= 100_000));
+}
+
+export function assertPacketExtractRequest(value: unknown): asserts value is PacketExtractRequest {
+  if (!isPacketExtractRequest(value)) throw new TypeError('Invalid interview packet request.');
+}
+
+export function assertPacketExtractReply(value: unknown): asserts value is PacketExtractReply {
+  if (!isPacketExtractReply(value)) throw new TypeError('Invalid interview packet response.');
 }
 
 export function assertAgentStatusRequest(value: unknown): asserts value is undefined {

@@ -12,7 +12,7 @@
     "build:web": "vite build",
     "typecheck": "tsc -b --pretty false",
     "test": "vitest run --exclude \"src/agent/__tests__/**\" && node --test \"src/agent/__tests__/core.test.ts\"",
-    "desktop:build": "npm run typecheck && npm run build:web && node scripts/copy-agent-assets.mjs && esbuild desktop/main.ts --bundle --platform=node --format=esm --external:electron --external:@azure/identity --external:foundry-local-sdk --external:microsoft-cognitiveservices-speech-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/desktop/main.mjs && esbuild desktop/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=build/desktop/preload.cjs",
+    "desktop:build": "npm run typecheck && npm run build:web && node scripts/copy-agent-assets.mjs && esbuild desktop/main.ts --bundle --platform=node --format=esm --external:electron --external:@azure/identity --external:@github/copilot-sdk --external:foundry-local-sdk --external:microsoft-cognitiveservices-speech-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/desktop/main.mjs && esbuild desktop/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=build/desktop/preload.cjs",
     "desktop:dev": "npm run desktop:build && electron build/desktop/main.mjs",
     "desktop:smoke": "npm run desktop:build && electron build/desktop/main.mjs --smoke",
     "desktop:smoke-pipes": "node scripts/test-smoke-pipes.mjs",
@@ -21,14 +21,15 @@
     "desktop:speech-smoke": "npm run desktop:build && electron build/desktop/main.mjs --speech-smoke",
     "desktop:package": "npm run desktop:build && electron-builder --win --arm64 --dir",
     "desktop:foundry-smoke": "npm run desktop:build && electron build/desktop/main.mjs --foundry-smoke",
-    "desktop:foundry-diagnostic:build": "esbuild desktop/foundry-diagnostic-main.ts --bundle --platform=node --format=esm --external:electron --external:@azure/identity --external:foundry-local-sdk --external:microsoft-cognitiveservices-speech-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/diagnostics/foundry-diagnostic.mjs",
+    "desktop:foundry-diagnostic:build": "esbuild desktop/foundry-diagnostic-main.ts --bundle --platform=node --format=esm --external:electron --external:@azure/identity --external:@github/copilot-sdk --external:foundry-local-sdk --external:microsoft-cognitiveservices-speech-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/diagnostics/foundry-diagnostic.mjs",
     "desktop:foundry-diagnostic": "electron build/diagnostics/foundry-diagnostic.mjs",
     "desktop:foundry-local-smoke": "npm run desktop:build && electron build/desktop/main.mjs --foundry-local-smoke",
-    "desktop:decision-shadow": "esbuild desktop/decision-shadow.ts --bundle --platform=node --format=esm --external:@azure/identity --alias:@agent-core=./src/agent/index.ts --outfile=build/desktop/decision-shadow.mjs && node build/desktop/decision-shadow.mjs",
+    "desktop:decision-shadow": "esbuild desktop/decision-shadow.ts --bundle --platform=node --format=esm --external:@azure/identity --external:@github/copilot-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/desktop/decision-shadow.mjs && node build/desktop/decision-shadow.mjs",
     "desktop:slow-probe-smoke": "npm run desktop:build && electron build/desktop/main.mjs --smoke --slow-probe"
   },
   "dependencies": {
     "@azure/identity": "^4.10.2",
+    "@github/copilot-sdk": "1.0.14",
     "@typesafe-ai/sdk": "^0.7.0",
     "ajv": "^8.17.1",
     "foundry-local-sdk": "^2.5.0",
@@ -36,7 +37,9 @@
     "microsoft-cognitiveservices-speech-sdk": "^1.53.0",
     "openai": "^7.57.0",
     "react": "^19.1.1",
-    "react-dom": "^19.1.1"
+    "react-dom": "^19.1.1",
+    "tldts": "^7.5.4",
+    "unpdf": "^2.2.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
@@ -79,7 +82,12 @@
       "icon": "assets/app.ico"
     },
     "asarUnpack": [
-      "node_modules/foundry-local-sdk/prebuilds/**/*"
+      "node_modules/foundry-local-sdk/prebuilds/**/*",
+      "node_modules/@github/copilot-sdk-*/**/*",
+      "node_modules/koffi/**/*"
     ]
+  },
+  "optionalDependencies": {
+    "@github/copilot-sdk-win32-arm64": "1.0.14"
   }
 }

@@ -65,21 +65,28 @@ import {
   selectedMicrophoneMissing,
   type MicrophoneChoice,
 } from './microphones';
-import type {
-  PrepareReply,
-  PrepareRequest,
-  ProviderSettings,
-  ConnectionErrorCode,
-  ConnectionKeyResult,
-  ConnectionService,
-  FoundryLocalModelStatusReply,
-  ReviewReply,
-  SpeechSettings,
-  SpeechCaptureStatusReply,
-  SpeechStatusReply,
+import { getDomain } from 'tldts';
+import {
+  MAX_PACKET_FILE_BYTES,
+  type PrepareReply,
+  type PrepareRequest,
+  type ProviderSettings,
+  type ConnectionErrorCode,
+  type ConnectionKeyResult,
+  type ConnectionService,
+  type FoundryLocalModelStatusReply,
+  type ReviewReply,
+  type SpeechSettings,
+  type SpeechCaptureStatusReply,
+  type SpeechStatusReply,
 } from '../desktop/contracts';
 import type { ActivityStep, ActivityTarget } from '../desktop/activity';
-import type { SetupMessage as SetupChatMessage, SetupReply } from '../desktop/setup-chat';
+import type {
+  SetupExcerpt,
+  SetupMessage as ProviderSetupMessage,
+  SetupReply,
+  SetupSourceSummary,
+} from '../desktop/setup-chat';
 import {
   applyCoachCoverage,
   applyCoverageReply,
@@ -102,16 +109,59 @@ type ConnectionKeyStatuses = Record<
   ConnectionService,
   { endpoint: string; configured: boolean; error?: ConnectionErrorCode }
 >;
+type SetupTurn = ProviderSetupMessage & {
+  requestId?: string;
+  turnIndex?: number;
+  sources?: SetupSourceSummary;
+  planRole?: string;
+  planInterviewType?: string;
+  attachments?: string[];
+  syntheticOnly?: boolean;
+};
+
+const SUPPORTED_PACKET_EXTS = new Set(['txt', 'md', 'markdown', 'html', 'htm', 'pdf']);
+const GENERIC_JOB_PORTAL_DOMAINS = new Set([
+  'ashbyhq.com',
+  'bamboohr.com',
+  'eightfold.ai',
+  'glassdoor.com',
+  'greenhouse.io',
+  'icims.com',
+  'indeed.com',
+  'jobvite.com',
+  'lever.co',
+  'linkedin.com',
+  'myworkdayjobs.com',
+  'smartrecruiters.com',
+  'workable.com',
+  'workday.com',
+]);
+
+function stripClientHtml(html: string) {
+  return html
+    .replace(/<(script|style|noscript|template|iframe|object|svg)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(br|\/p|\/div|\/li|\/h[1-6]|\/section|\/article|\/tr)\b[^>]*>/gi, '\n')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/[ \t\f\v]+/g, ' ')
+    .replace(/\s*\n\s*/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
 export const createPackets = async (files: File[]): Promise<Packet[]> => {
-  const packets = await Promise.all(files.map(async (file) => {
+  const packets = await Promise.all(files.map(async (file): Promise<Packet | null> => {
     const extension = file.name.split('.').pop()?.toLowerCase();
-    if (!extension || !['txt', 'md', 'markdown', 'html', 'htm', 'pdf'].includes(extension)) {
+    if (!extension || !SUPPORTED_PACKET_EXTS.has(extension)) {
       return null;
     }
-    return { name: file.name, text: extension === 'pdf' ? '' : await file.text(), file };
+    const rawText = extension === 'pdf' ? '' : await file.text();
+    const text = extension === 'html' || extension === 'htm'
+      ? stripClientHtml(rawText)
+      : rawText;
+    return { id: crypto.randomUUID(), name: file.name, text, file };
   }));
-  return packets.filter((packet): packet is Packet => packet !== null);
+  return packets.filter((item): item is Packet => item !== null);
 };
 
 export const appendPackets = (packets: Packet[], additions: Packet[]) => [...packets, ...additions];
@@ -133,23 +183,103 @@ function nextUnansweredIndex(item: InterviewSession) {
 }
 
 function urlsFromText(value: string) {
-  const found = new Set<string>();
+  const found: string[] = [];
   for (const match of value.matchAll(/https:\/\/[^\s<>"']+/gi)) {
     const candidate = match[0].replace(/[),.;\]}]+$/, '');
     try {
       const url = new URL(candidate);
-      if (!url.username && !url.password) found.add(url.href);
+      if (url.protocol !== 'https:'
+        || url.username
+        || url.password
+        || (url.port && url.port !== '443')) continue;
+      url.hash = '';
+      const existing = found.indexOf(url.href);
+      if (existing >= 0) found.splice(existing, 1);
+      found.push(url.href);
     } catch {
       continue;
     }
   }
-  return [...found];
+  return found.slice(-10);
 }
 
-function companyFromText(value: string) {
-  const match = value.match(/\b(?:company\s*[:=]\s*|(?:at|with)\s+)([^,\n.!?]+)/i);
-  const company = match?.[1]?.trim().replace(/\s+(?:behavioral|technical|system design|leadership)(?: interview)?$/i, '');
-  return company && !/^(?:a|an|the)\b/i.test(company) ? company.slice(0, 200) : 'Not specified';
+function approvedDomainForUrl(rawUrl: string): string | null {
+  try {
+    const hostname = new URL(rawUrl).hostname.trim().toLowerCase().replace(/\.$/, '');
+    if (!hostname) return null;
+    return getDomain(hostname, { allowPrivateDomains: true }) ?? hostname;
+  } catch {
+    return null;
+  }
+}
+
+function companyFromText(value: string, role = '', urls: readonly string[] = []) {
+  const lines = value.split('\n').map((line) => line.trim()).filter(Boolean).reverse();
+  for (const line of lines) {
+    const withoutUrls = line.replace(/https?:\/\/\S+/gi, ' ');
+    const match = withoutUrls.match(/\b(?:company\s*[:=]\s*|(?:at|with)\s+)([^,\n.!?]+)/i);
+    const company = match?.[1]
+      ?.trim()
+      .replace(/\s+(?:for|as)\s+.*$/i, '')
+      .replace(/\s+(?:behavioral|technical|system design|leadership|product sense)(?: interview)?$/i, '')
+      .trim();
+    if (company && !/^(?:a|an|the|my|this|our|role|position|interview|team)\b/i.test(company)) {
+      return company.slice(0, 200);
+    }
+  }
+  const rolePrefix = role.trim().match(
+    /^([A-Z][A-Za-z0-9&.'-]+(?:\s+[A-Z][A-Za-z0-9&.'-]+)?)\s+(?:Junior|Mid|Senior|Staff|Principal|Lead|Distinguished|Associate|Group|Director|VP|Head|Product|Program|Software|Systems|Data|Machine|AI|Frontend|Backend|Full[- ]Stack|Cloud|Security|Site|SRE|UX|Design|Engineering|Technical)\b/,
+  );
+  if (rolePrefix?.[1]
+    && !/^(?:Junior|Mid|Senior|Staff|Principal|Lead|Distinguished|Associate|Group|Director|VP|Head|Product|Program|Software|Systems|Data|Machine|AI|Frontend|Backend|Full|Cloud|Security|Site|SRE|UX|Design|Engineering|Technical)$/i.test(rolePrefix[1])) {
+    return rolePrefix[1].slice(0, 200);
+  }
+  for (const rawUrl of [...urls].reverse()) {
+    const domain = approvedDomainForUrl(rawUrl);
+    if (!domain || GENERIC_JOB_PORTAL_DOMAINS.has(domain)) continue;
+    const label = domain.split('.')[0];
+    if (label && label.length >= 2 && !['www', 'jobs', 'careers', 'apply', 'boards'].includes(label)) {
+      return titleCase(label.replace(/-/g, ' ')).slice(0, 200);
+    }
+  }
+  return 'Not specified';
+}
+
+function buildPacketExcerpts(packets: readonly Packet[], maxTotalChars: number): SetupExcerpt[] {
+  const excerpts: SetupExcerpt[] = [];
+  let remaining = maxTotalChars;
+  for (let index = 0; index < packets.length && excerpts.length < 10 && remaining > 0; index += 1) {
+    const item = packets[index];
+    const clean = item.text.trim();
+    if (!clean) continue;
+    const baseId = `packet-${index + 1}`;
+    let offset = 0;
+    let part = 1;
+    while (offset < clean.length && excerpts.length < 10 && remaining > 0) {
+      const sliceLength = Math.min(12_000, remaining, clean.length - offset);
+      const slice = clean.slice(offset, offset + sliceLength).trim();
+      if (slice) {
+        excerpts.push({
+          id: part === 1 ? baseId : `${baseId}-part-${part}`,
+          name: item.name.slice(0, 200),
+          text: slice,
+        });
+        remaining -= slice.length;
+        part += 1;
+      }
+      offset += sliceLength;
+    }
+  }
+  return excerpts;
+}
+
+function cleanDesktopErrorMessage(error: unknown): string | null {
+  if (!(error instanceof Error) || !error.message) return null;
+  const cleaned = error.message
+    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
+    .replace(/^(?:[A-Za-z]+Error|Error):\s*/i, '')
+    .trim();
+  return cleaned || null;
 }
 
 function App() {
@@ -160,18 +290,24 @@ function App() {
   const [packet, setPacket] = useState<Packet[]>([]);
   const [setupMessage, setSetupMessage] = useState('');
   const [setupPending, setSetupPending] = useState(false);
-  const [setupMessages, setSetupMessages] = useState<SetupChatMessage[]>([]);
+  const [setupMessages, setSetupMessages] = useState<SetupTurn[]>([]);
   const [setupReply, setSetupReply] = useState<SetupReply | null>(null);
   const [setupChatPending, setSetupChatPending] = useState(false);
   const [setupChatFailed, setSetupChatFailed] = useState(false);
   const [setupChoice, setSetupChoice] = useState('');
+  const [sentPacketIds, setSentPacketIds] = useState<string[]>([]);
+  const [packetExtractingCount, setPacketExtractingCount] = useState(0);
+  const [setupAnnouncement, setSetupAnnouncement] = useState('');
+  const [prepareInterviewId, setPrepareInterviewId] = useState<string | null>(null);
   const [setupActivityTarget, setSetupActivityTarget] = useState<
     Extract<ActivityTarget, { kind: 'setup' }> | null
   >(null);
   const [activitySteps, setActivitySteps] = useState<ActivityStep[]>([]);
   const setupChatGeneration = useRef(0);
+  const setupConversationIdRef = useRef<string>(crypto.randomUUID());
   const setupChatPendingRef = useRef(false);
   const setupTranscriptRef = useRef<HTMLDivElement>(null);
+  const setupDraftElementRef = useRef<HTMLTextAreaElement>(null);
   const [setupDictationNote, setSetupDictationNote] = useState('Type anytime or start local dictation.');
   const [setupDictationListening, setSetupDictationListening] = useState(false);
   const [setupDictationPending, setSetupDictationPending] = useState(false);
@@ -361,6 +497,24 @@ function App() {
       step.target,
       setupActivityTarget,
     ));
+  const prepareActivitySteps = prepareInterviewId === null
+    ? []
+    : activitySteps.filter((step) => matchesActivityTarget(
+      step.target,
+      { kind: 'prepare', interviewId: prepareInterviewId },
+    ));
+  const unsentPackets = packet.filter((item) => !item.id || !sentPacketIds.includes(item.id));
+  const submittedPackets = packet.filter((item) => Boolean(item.id && sentPacketIds.includes(item.id)));
+  const packetExtracting = packetExtractingCount > 0;
+  const canSendSetup = isDesktopApp
+    ? (Boolean(draft.trim()) || unsentPackets.length > 0)
+      && !setupChatPending
+      && !setupPending
+      && !packetExtracting
+      && !setupDictationListening
+      && !setupDictationPending
+      && !speechCapturePending
+    : !setupPending;
   const callActivitySteps = session
     ? activitySteps.filter(({ target }) => target.kind !== 'setup'
       && target.interviewId === session.id
@@ -515,10 +669,19 @@ function App() {
   ): Promise<PrepareReply> => {
     if (!window.interviewCoach) throw new Error('Desktop bridge is unavailable.');
     const urls = urlsFromText(brief);
+    const approvedDomains = [...new Set(
+      urls
+        .map((value) => approvedDomainForUrl(value))
+        .filter((domain): domain is string => Boolean(domain)),
+    )];
+    const packetExcerpts = buildPacketExcerpts(
+      selectedPacket,
+      urls.length > 0 ? 16_000 : 24_000,
+    );
     return window.interviewCoach.interview.prepare({
       interviewId,
-      publicContext: { company: companyFromText(brief), role },
-      approvedDomains: [...new Set(urls.map((value) => new URL(value).hostname))],
+      publicContext: { company: companyFromText(brief, role, urls), role },
+      approvedDomains,
       interviewType,
       brief,
       questionCount,
@@ -530,15 +693,12 @@ function App() {
             responsesDeployment: '',
           }
         : connectionSnapshot,
-      privateExcerpts: selectedPacket
-        .filter(({ text }) => text.trim())
-        .slice(0, 30)
-        .map(({ name, text }, index) => ({
-          id: `packet-${index + 1}`,
-          label: name.slice(0, 200),
-          locator: name.slice(0, 300),
-          text: text.slice(0, 12_000),
-        })),
+      privateExcerpts: packetExcerpts.map((item) => ({
+        id: item.id,
+        label: item.name,
+        locator: item.name,
+        text: item.text,
+      })),
       ...(restore ? { restore } : {}),
       ...(sample ? { sample: true } : {}),
     });
@@ -1544,13 +1704,73 @@ function App() {
     fileRef.current?.click();
   };
 
+  const removeSetupPacket = (target: Packet, fallbackIndex?: number) => {
+    setPacket((items) => {
+      if (target.id) return items.filter((item) => item.id !== target.id);
+      return fallbackIndex === undefined ? items : removePacket(items, fallbackIndex);
+    });
+    if (target.id) {
+      setSentPacketIds((current) => current.filter((id) => id !== target.id));
+    }
+  };
+
   const loadPacket = async (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? []);
     event.target.value = '';
     if (!files.length) return;
-    const accepted = await createPackets(files);
-    if (accepted.length) setPacket((items) => appendPackets(items, accepted));
-    setSetupMessage(accepted.length === files.length ? '' : 'Paste the relevant text from this file into the composer.');
+    if (!isDesktopApp || !window.interviewCoach) {
+      const accepted = await createPackets(files);
+      if (accepted.length) setPacket((items) => appendPackets(items, accepted));
+      setSetupMessage(accepted.length === files.length ? '' : 'Paste the relevant text from this file into the composer.');
+      return;
+    }
+
+    const generation = setupChatGeneration.current;
+    setPacketExtractingCount((count) => count + 1);
+    setSetupMessage('');
+    try {
+      const additions: Packet[] = [];
+      let warningMessage = '';
+      for (const file of files) {
+        const extension = file.name.split('.').pop()?.toLowerCase();
+        if (!extension || !SUPPORTED_PACKET_EXTS.has(extension)) {
+          warningMessage = 'Select a PDF, HTML, Markdown, or text file.';
+          continue;
+        }
+        if (file.size > MAX_PACKET_FILE_BYTES) {
+          warningMessage = 'Each packet file must be 10 MB or smaller.';
+          continue;
+        }
+        try {
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          const extracted = await window.interviewCoach.interview.extractPacket({
+            name: file.name,
+            bytes,
+          });
+          if (generation !== setupChatGeneration.current) return;
+          if (!extracted.text.trim()) {
+            warningMessage = 'This file has no readable text. Paste the role details into the composer.';
+            continue;
+          }
+          additions.push({
+            id: crypto.randomUUID(),
+            name: file.name,
+            text: extracted.text,
+            file,
+          });
+        } catch {
+          if (generation !== setupChatGeneration.current) return;
+          warningMessage = 'Interview Coach cannot read this file. Paste the role details into the composer.';
+        }
+      }
+      if (generation !== setupChatGeneration.current) return;
+      if (additions.length > 0) {
+        setPacket((items) => appendPackets(items, additions));
+      }
+      setSetupMessage(warningMessage);
+    } finally {
+      setPacketExtractingCount((count) => Math.max(0, count - 1));
+    }
   };
 
   const startInterview = async (
@@ -1564,6 +1784,7 @@ function App() {
     if (setupPendingRef.current) return;
     setupPendingRef.current = true;
     setSetupPending(true);
+    setSetupMessage('');
     if (desktopCapturePurposeRef.current === 'setup') await finishDesktopCapture();
     else stopSetupDictation();
     stopAudio();
@@ -1579,6 +1800,7 @@ function App() {
         !isDesktopApp && sample ? [] : practiceQuestion ? [practiceQuestion] : QUESTIONS,
       );
       nextSession = { ...nextSession, sampleMode: sample };
+      setPrepareInterviewId(nextSession.id);
       if (!isDesktopApp && sample) {
         recordLocalActivity(
           { kind: 'prepare', interviewId: nextSession.id },
@@ -1631,39 +1853,54 @@ function App() {
       draftRef.current = '';
       setDraft('');
       setupChatGeneration.current += 1;
+      setupConversationIdRef.current = crypto.randomUUID();
       setSetupMessages([]);
       setSetupReply(null);
       setSetupChatFailed(false);
       setSetupChoice('');
+      setSentPacketIds([]);
+      setPrepareInterviewId(null);
+      setSetupAnnouncement('');
       setSetupMessage('');
       setScreen('call');
-    } catch {
+    } catch (error) {
+      const desktopDetail = isDesktopApp ? cleanDesktopErrorMessage(error) : null;
       setSetupMessage(isDesktopApp && !foundryConfigured && !sample
         ? 'Add a Foundry endpoint, deployment, and saved API key in Settings to start a tailored interview.'
-        : 'Interview preparation failed. Your setup is still here. Check the role details and try again.');
+        : desktopDetail || 'Interview preparation stopped. Retry Start practice, or revise the setup below.');
     } finally {
       setupPendingRef.current = false;
       setSetupPending(false);
     }
   };
 
-  const requestSetupReply = async (messages: SetupChatMessage[]) => {
+  const requestSetupReply = async (turns: SetupTurn[], activePackets: Packet[] = packet) => {
     if (setupChatPendingRef.current) return;
     setupChatPendingRef.current = true;
     setSetupChatPending(true);
     setSetupChatFailed(false);
     setSetupMessage('');
-    const turnIndex = Math.max(0, messages.filter((message) => message.role === 'user').length - 1);
+    const wireMessages: ProviderSetupMessage[] = turns.map((turn) => ({
+      role: turn.role,
+      text: turn.planRole && turn.planInterviewType
+        ? `${turn.text}\nRole: ${turn.planRole}\nInterview type: ${turn.planInterviewType}`
+        : turn.text,
+    }));
+    const turnIndex = Math.max(0, wireMessages.filter((message) => message.role === 'user').length - 1);
     const requestId = crypto.randomUUID();
     setSetupActivityTarget({ kind: 'setup', requestId, turnIndex });
     const generation = setupChatGeneration.current;
     try {
       if (!window.interviewCoach) throw new Error('Desktop bridge is unavailable.');
+      const urls = urlsFromText(wireMessages.map((message) => message.text).join('\n'));
+      const excerpts = buildPacketExcerpts(activePackets, urls.length > 0 ? 16_000 : 24_000);
       const reply = await window.interviewCoach.interview.setup({
         requestId,
-        messages,
+        conversationId: setupConversationIdRef.current,
+        messages: wireMessages,
         endpoint: providerSettings.responsesEndpoint,
         deployment: providerSettings.responsesDeployment,
+        ...(excerpts.length > 0 ? { excerpts } : {}),
       });
       if (generation !== setupChatGeneration.current) return;
       mergeActivities(reply.activities);
@@ -1672,17 +1909,27 @@ function App() {
         setSetupMessage(reply.message);
         return;
       }
+      setSetupActivityTarget(null);
       setSetupReply(reply);
-      setSetupMessages([...messages, {
+      setSetupMessages([...turns, {
         role: 'assistant',
-        text: reply.kind === 'plan'
-          ? `${reply.message}\nRole: ${reply.role}\nInterview type: ${reply.interviewType}`
-          : reply.message,
+        text: reply.message,
+        requestId,
+        turnIndex,
+        ...(reply.sources ? { sources: reply.sources } : {}),
+        ...(reply.kind === 'plan'
+          ? { planRole: reply.role, planInterviewType: reply.interviewType }
+          : {}),
       }]);
+      setSetupAnnouncement(
+        reply.kind === 'plan'
+          ? `${reply.message} Role: ${reply.role}. Interview type: ${reply.interviewType}.`
+          : reply.message,
+      );
     } catch {
       if (generation !== setupChatGeneration.current) return;
       setSetupChatFailed(true);
-      setSetupMessage('Setup could not continue. Retry the request.');
+      setSetupMessage('Setup stopped before a reply arrived. Select Retry.');
     } finally {
       if (generation === setupChatGeneration.current) {
         setupChatPendingRef.current = false;
@@ -1693,20 +1940,43 @@ function App() {
 
   const sendSetupMessage = (value: string) => {
     const content = value.trim();
-    if (!content || setupChatPendingRef.current
-      || desktopCapturePurposeRef.current === 'setup' || setupDictation.isActive()) return;
-    const messages: SetupChatMessage[] = [...setupMessages, { role: 'user', text: content }];
-    if (content.length > 4000 || messages.length > 40
-      || messages.reduce((total, message) => total + message.text.length, 0) > 10_000) {
+    const pendingUnsent = packet.filter((item) => !item.id || !sentPacketIds.includes(item.id));
+    if ((!content && pendingUnsent.length === 0)
+      || setupChatPendingRef.current
+      || setupPendingRef.current
+      || packetExtractingCount > 0
+      || desktopCapturePurposeRef.current === 'setup'
+      || setupDictation.isActive()) return;
+    const unsentNames = pendingUnsent.map((item) => item.name);
+    const wireText = content || `[Shared interview packet: ${unsentNames.join(', ')}]`;
+    const nextTurn: SetupTurn = {
+      role: 'user',
+      text: wireText,
+      ...(unsentNames.length > 0 ? { attachments: unsentNames } : {}),
+      ...(!content ? { syntheticOnly: true } : {}),
+    };
+    const nextTurns: SetupTurn[] = [...setupMessages, nextTurn];
+    const totalChars = nextTurns.reduce((total, turn) => {
+      const wireLen = turn.planRole && turn.planInterviewType
+        ? `${turn.text}\nRole: ${turn.planRole}\nInterview type: ${turn.planInterviewType}`.length
+        : turn.text.length;
+      return total + wireLen;
+    }, 0);
+    if (wireText.length > 4000 || nextTurns.length > 40 || totalChars > 10_000) {
       setSetupMessage('Setup is too long. Shorten your message and try again.');
       return;
     }
-    setSetupMessages(messages);
+    if (pendingUnsent.length > 0) {
+      const newIds = pendingUnsent.map((item) => item.id).filter((id): id is string => Boolean(id));
+      setSentPacketIds((current) => [...new Set([...current, ...newIds])]);
+    }
+    setPrepareInterviewId(null);
+    setSetupMessages(nextTurns);
     setSetupReply(null);
     setSetupChoice('');
     draftRef.current = '';
     setDraft('');
-    void requestSetupReply(messages);
+    void requestSetupReply(nextTurns, packet);
   };
 
   const submitSetup = async (event: FormEvent) => {
@@ -2201,6 +2471,7 @@ function App() {
     if (desktopCapturePurposeRef.current === 'setup') void cancelDesktopCapture();
     else stopSetupDictation();
     setupChatGeneration.current += 1;
+    setupConversationIdRef.current = crypto.randomUUID();
     if (setupChatPendingRef.current) setSetupChatFailed(true);
     setupChatPendingRef.current = false;
     setSetupChatPending(false);
@@ -2468,12 +2739,17 @@ function App() {
     setSetupActivityTarget(null);
     setCoachActivityRequestId(null);
     setupChatGeneration.current += 1;
+    setupConversationIdRef.current = crypto.randomUUID();
     setupChatPendingRef.current = false;
     setSetupChatPending(false);
     setSetupMessages([]);
     setSetupReply(null);
     setSetupChatFailed(false);
     setSetupChoice('');
+    setSentPacketIds([]);
+    setPacketExtractingCount(0);
+    setPrepareInterviewId(null);
+    setSetupAnnouncement('');
     draftRef.current = '';
     setDraft('');
     setPacket([]);
@@ -2764,18 +3040,70 @@ function App() {
       {screen === 'setup' && (
         <main className={`setup-screen${setupMessages.length ? ' setup-screen--chat' : ''}`}>
           <section className="setup-stage" aria-labelledby="setup-title">
+            <div className="sr-only" role="status" aria-live="polite">{setupAnnouncement}</div>
             <div className={`setup-copy${setupMessages.length ? ' sr-only' : ''}`}>
               <h1 id="setup-title">What interview are you preparing for?</h1>
               <p>Share the role and interview type. Add a packet if you have one.</p>
             </div>
             {setupMessages.length > 0 && (
-              <div ref={setupTranscriptRef} className="setup-transcript" aria-label="Setup conversation" aria-live="polite">
-                {setupMessages.map((message, index) => (
-                  <div className={`setup-chat-message setup-chat-message--${message.role}`} key={index}>
-                    <strong>{message.role === 'user' ? 'You' : 'Interview Coach'}</strong>
-                    <p>{message.text}</p>
-                  </div>
-                ))}
+              <div ref={setupTranscriptRef} className="setup-transcript" aria-label="Setup conversation">
+                {setupMessages.map((message, index) => {
+                  const turnSteps = message.role === 'assistant'
+                    && message.requestId !== undefined
+                    && message.turnIndex !== undefined
+                    ? activitySteps.filter((step) => matchesActivityTarget(step.target, {
+                        kind: 'setup',
+                        requestId: message.requestId!,
+                        turnIndex: message.turnIndex!,
+                      }))
+                    : [];
+                  return (
+                    <div className={`setup-chat-message setup-chat-message--${message.role}`} key={index}>
+                      <strong className={message.role === 'user' ? 'sr-only' : 'setup-chat-author'}>
+                        {message.role === 'user' ? 'You' : 'Interview Coach'}
+                      </strong>
+                      {turnSteps.length > 0 && (
+                        <ActivityTrace label="Setup activity" steps={turnSteps} />
+                      )}
+                      {message.attachments && message.attachments.length > 0 && (
+                        <div className="setup-turn-packets">
+                          {message.attachments.map((name, attachmentIndex) => (
+                            <span className="setup-turn-packet" key={`${name}-${attachmentIndex}`}>
+                              <Icon name="document" size={15} />
+                              <span>{name}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {!message.syntheticOnly && <p>{message.text}</p>}
+                      {message.planRole && message.planInterviewType && (
+                        <div className="setup-plan-tags">
+                          <span className="setup-plan-tag">Role: {message.planRole}</span>
+                          <span className="setup-plan-tag">Interview type: {message.planInterviewType}</span>
+                        </div>
+                      )}
+                      {message.sources && (
+                        <div className="setup-sources" aria-label="Setup sources">
+                          {message.sources.readUrls.map((url) => (
+                            <span className="setup-source setup-source--read" key={`read-${url}`}>
+                              Read {url}
+                            </span>
+                          ))}
+                          {message.sources.unreadableUrls.map((url) => (
+                            <span className="setup-source setup-source--unreadable" key={`unread-${url}`}>
+                              Cannot read {url} — paste the job text if needed
+                            </span>
+                          ))}
+                          {message.sources.packetNames.map((name) => (
+                            <span className="setup-source setup-source--packet" key={`packet-${name}`}>
+                              Packet: {name}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
                 {setupChatPending && <p className="setup-chat-wait">Preparing your setup…</p>}
                 <ActivityTrace label="Setup activity" steps={setupActivitySteps} />
               </div>
@@ -2789,42 +3117,90 @@ function App() {
                       key={choice}
                       className={setupChoice === choice ? 'setup-choice setup-choice--selected' : 'setup-choice'}
                       aria-pressed={setupChoice === choice}
-                      onClick={() => setSetupChoice(choice)}
+                      disabled={setupDictationListening || setupDictationPending || speechCapturePending}
+                      onClick={() => {
+                        flushSync(() => {
+                          draftRef.current = choice;
+                          setDraft(choice);
+                          setSetupChoice(choice);
+                          setSetupMessage('');
+                        });
+                        const field = setupDraftElementRef.current;
+                        if (field) {
+                          field.focus();
+                          field.setSelectionRange(choice.length, choice.length);
+                        }
+                      }}
                     >{choice}</button>
                   ))}
-                  {setupReply.choices.length > 0 && (
-                    <button type="button" className="setup-action" disabled={!setupChoice || Boolean(draft.trim()) || setupDictationListening || setupDictationPending || speechCapturePending}
-                      onClick={() => sendSetupMessage(setupChoice)}>Continue</button>
-                  )}
                   {setupReply.optional && (
-                    <button type="button" className="setup-action" disabled={Boolean(draft.trim()) || setupDictationListening || setupDictationPending || speechCapturePending} onClick={() => sendSetupMessage('Skip this question.')}>Skip</button>
+                    <button
+                      type="button"
+                      className="setup-action"
+                      disabled={(Boolean(draft.trim()) && draft !== setupChoice) || setupDictationListening || setupDictationPending || speechCapturePending}
+                      onClick={() => sendSetupMessage('Skip this question.')}
+                    >Skip</button>
                   )}
-                  <p>Or type your answer below.</p>
                 </div>
               )}
               {setupReply?.kind === 'plan' && (
                 <div className="setup-plan">
-                  <p>Change the plan by sending a message below.</p>
-                  <button type="button" className="setup-action" disabled={setupPending || setupChatPending || Boolean(draft.trim()) || setupDictationListening || setupDictationPending || speechCapturePending}
+                  <button
+                    type="button"
+                    className="primary-button setup-action setup-start-button"
+                    disabled={setupPending || setupChatPending || packetExtracting || Boolean(draft.trim()) || unsentPackets.length > 0 || setupDictationListening || setupDictationPending || speechCapturePending}
                     onClick={() => {
-                      const brief = setupMessages.filter((message) => message.role === 'user').map((message) => message.text).join('\n');
+                      const userText = setupMessages
+                        .filter((message) => message.role === 'user' && !message.syntheticOnly)
+                        .map((message) => message.text)
+                        .join('\n');
+                      const brief = userText || `${setupReply.role}\n${setupReply.interviewType}`;
                       void startInterview(brief, setupReply.role, setupReply.interviewType, packet);
-                    }}>Start practice</button>
+                    }}
+                  >{setupPending ? 'Preparing practice…' : 'Start practice'}</button>
+                  <span className="setup-plan-hint">Send a message below to change the plan.</span>
                 </div>
               )}
+              <ActivityTrace label="Interview preparation" steps={prepareActivitySteps} />
               {setupChatFailed && (
-                <button type="button" className="setup-action" disabled={setupChatPending}
-                  onClick={() => void requestSetupReply(setupMessages)}>Retry</button>
+                <button type="button" className="setup-action setup-retry-button" disabled={setupChatPending}
+                  onClick={() => void requestSetupReply(setupMessages, packet)}>Retry</button>
+              )}
+              {isDesktopApp && submittedPackets.length > 0 && (
+                <div className="setup-packet-bar" aria-label="Active interview packets">
+                  <span className="setup-packet-bar__label">
+                    {submittedPackets.length === 1 ? 'Active packet' : 'Active packets'}
+                  </span>
+                  <div className="setup-packet-bar__items">
+                    {submittedPackets.map((attachment, index) => (
+                      <div key={attachment.id ?? `${attachment.name}-${index}`} className="packet-chip packet-chip--compact">
+                        <Icon name="document" />
+                        <span title={attachment.name}>{attachment.name}</span>
+                        <button
+                          type="button"
+                          className="icon-button"
+                          onClick={() => removeSetupPacket(attachment)}
+                          aria-label={`Remove ${attachment.name}`}
+                        >
+                          <Icon name="close" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
               <div className="setup-composer">
-                {packet.map((attachment, index) => (
-                  <div key={`${attachment.name}-${index}`} className="packet-chip">
+                {packetExtracting && (
+                  <p className="setup-packet-extracting" role="status">Reading interview packet…</p>
+                )}
+                {(isDesktopApp ? unsentPackets : packet).map((attachment, index) => (
+                  <div key={attachment.id ?? `${attachment.name}-${index}`} className="packet-chip">
                     <Icon name="document" />
                     <span title={attachment.name}>{attachment.name}</span>
                     <button
                       type="button"
                       className="icon-button"
-                      onClick={() => setPacket((items) => removePacket(items, index))}
+                      onClick={() => removeSetupPacket(attachment, index)}
                       aria-label={`Remove ${attachment.name}`}
                     >
                       <Icon name="close" />
@@ -2856,6 +3232,7 @@ function App() {
                   <label className="sr-only" htmlFor="setup-draft">Role and interview type</label>
                   <textarea
                     id="setup-draft"
+                    ref={setupDraftElementRef}
                     rows={1}
                     value={draft}
                     onKeyDown={(event) => {
@@ -2865,15 +3242,17 @@ function App() {
                         (value) => {
                           draftRef.current = value;
                           setDraft(value);
+                          if (setupChoice && value !== setupChoice) setSetupChoice('');
                           setSetupMessage('');
                         },
-                        !(setupChatPending || (isDesktopApp
-                          && (setupDictationListening || setupDictationPending || speechCapturePending))),
+                        canSendSetup,
                       );
                     }}
                     onChange={(event) => {
-                      setDraft(event.target.value);
-                      draftRef.current = event.target.value;
+                      const nextValue = event.target.value;
+                      setDraft(nextValue);
+                      draftRef.current = nextValue;
+                      if (setupChoice && nextValue !== setupChoice) setSetupChoice('');
                       setSetupMessage('');
                     }}
                     placeholder="Role, type, company, job link"
@@ -2896,7 +3275,12 @@ function App() {
                   >
                     <Icon name={setupDictationListening ? 'stop' : 'mic'} />
                   </button>
-                  <button className="send-button" type="submit" aria-label={isDesktopApp ? 'Send setup message' : 'Start interview'} disabled={setupChatPending || (isDesktopApp && (setupDictationListening || setupDictationPending || speechCapturePending))}>
+                  <button
+                    className="send-button"
+                    type="submit"
+                    aria-label={isDesktopApp ? 'Send setup message' : 'Start interview'}
+                    disabled={!canSendSetup}
+                  >
                     <Icon name="arrow" />
                   </button>
                 </div>
@@ -2924,7 +3308,7 @@ function App() {
                       : setupDictationNote
                 )}</p>
               </div>
-              <div className="setup-meta">
+              <div className="setup-meta setup-footer">
                 <button
                   className="sample-button"
                   type="button"
@@ -2943,7 +3327,6 @@ function App() {
                 >
                   Try a sample interview
                 </button>
-                {isDesktopApp && <span>Sending setup text uses your configured Foundry connection. Attachments are sent when practice starts.</span>}
               </div>
 
             </form>

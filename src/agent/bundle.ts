@@ -436,7 +436,9 @@ export function validateHostToolDeclarations(
   );
   expectString(publicContext.company, 1, 200, "public-discovery.company");
   expectString(publicContext.role, 1, 200, "public-discovery.role");
-  expectArrayOfStrings(discovery.approvedDomains, 1, 20, 1, 253, "public-discovery.approvedDomains");
+  const approvedDomains = asRecord(discovery.approvedDomains);
+  const minDomains = approvedDomains?.minItems === 0 ? 0 : 1;
+  expectArrayOfStrings(discovery.approvedDomains, minDomains, 20, 1, 253, "public-discovery.approvedDomains");
   expectInteger(discovery.maxResults, 1, 10, "public-discovery.maxResults");
 
   const reader = exactToolProperties(
