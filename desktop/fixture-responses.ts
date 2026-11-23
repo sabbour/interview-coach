@@ -41,11 +41,49 @@ function fixtureOutput(operation: AgentOperation, input: JsonRecord, includeFram
 
   if (operation === 'prepare') {
     const count = Number(input.questionCount);
-    if (!Number.isInteger(count) || count < 1 || count > QUESTIONS.length) {
+    if (!Number.isInteger(count) || count < 1 || count > 20) {
       throw new Error('Fixture question count is invalid.');
     }
+    const previous = Array.isArray(input.previousQuestions) ? input.previousQuestions : [];
+    const start = previous.length;
+    const questions = Array.from({ length: count }, (_, questionOffset) => {
+      const questionIndex = start + questionOffset;
+      const fixed = QUESTIONS[questionIndex];
+      if (fixed) {
+        return {
+          id: fixed.id,
+          text: fixed.text,
+          points: fixed.points,
+        };
+      }
+      const generatedNumber = questionIndex - QUESTIONS.length + 1;
+      return {
+        id: `extended-question-${generatedNumber}`,
+        text: `Tell me about another project where you handled a distinct challenge ${generatedNumber}.`,
+        points: [
+          {
+            id: `context-${generatedNumber}`,
+            label: 'Relevant context',
+            keywords: [`challenge ${generatedNumber}`],
+            tip: 'Name the situation and constraints.',
+          },
+          {
+            id: `action-${generatedNumber}`,
+            label: 'Your action',
+            keywords: [`decision ${generatedNumber}`],
+            tip: 'Explain one decision you made.',
+          },
+          {
+            id: `result-${generatedNumber}`,
+            label: 'Result',
+            keywords: [`result ${generatedNumber}`],
+            tip: 'Describe the measurable outcome.',
+          },
+        ],
+      };
+    });
     return {
-      questions: QUESTIONS.slice(0, count).map((question, questionIndex) => ({
+      questions: questions.map((question, questionOffset) => ({
         id: question.id,
         text: question.text,
         competency: String(input.role ?? 'Interview practice'),
@@ -54,7 +92,7 @@ function fixtureOutput(operation: AgentOperation, input: JsonRecord, includeFram
         generic: true,
         followUpIntent: 'Explore a decision or result.',
         anchors: question.points.map((point) => ({
-          id: `q${questionIndex + 1}-${point.id}`,
+          id: `q${start + questionOffset + 1}-${point.id}`,
           label: point.label,
           coveredWhen: point.keywords.join(' | '),
           partialWhen: point.tip,
@@ -65,9 +103,17 @@ function fixtureOutput(operation: AgentOperation, input: JsonRecord, includeFram
 
   if (operation === 'proposeProbe') {
     const ids = Array.isArray(input.allowedAnchorIds) ? input.allowedAnchorIds : [];
+    const turn = isRecord(input.turn) ? input.turn : {};
+    const question = isRecord(turn.question) ? turn.question : {};
+    const questionId = String(question.id ?? '');
     return {
       followUp: typeof ids[0] === 'string'
-        ? { anchorId: ids[0], text: 'What did you decide, and why?' }
+        ? {
+            anchorId: ids[0],
+            text: questionId === 'project-led'
+              ? 'What did you decide, and why?'
+              : `What specific decision shaped your answer to ${questionId}, and why?`,
+          }
         : null,
     };
   }
@@ -101,6 +147,11 @@ function fixtureOutput(operation: AgentOperation, input: JsonRecord, includeFram
   }
 
   if (operation === 'review') {
+    if (typeof input.message === 'string') {
+      return {
+        text: 'Start with one short sentence about the team, problem, and goal. Then focus on your own decision and the result.',
+      };
+    }
     const observations = Array.isArray(input.observations) ? input.observations : [];
     const covered = observations.find((item: unknown) => isRecord(item) && item.rating === 'covered');
     const missing = observations.find((item: unknown) =>
@@ -121,16 +172,31 @@ function fixtureOutput(operation: AgentOperation, input: JsonRecord, includeFram
   throw new Error('Fixture operation is unsupported.');
 }
 
-export function createFixtureResponsesAdapter(options: { probeDelayMs?: number } = {}): ResponsesAdapter {
+export function createFixtureResponsesAdapter(options: {
+  probeDelayMs?: number;
+  prefetchDelayMs?: number;
+  coachReplyDelayMs?: number;
+} = {}): ResponsesAdapter {
   return {
     async create(request) {
       if (request.operation === 'proposeProbe' && options.probeDelayMs) {
         await new Promise((resolve) => setTimeout(resolve, options.probeDelayMs));
       }
+      const input = readInput(request);
+      if (request.operation === 'review' && typeof input.message === 'string'
+        && options.coachReplyDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.coachReplyDelayMs));
+      }
+      if (request.operation === 'prepare'
+        && options.prefetchDelayMs
+        && Array.isArray(input.previousQuestions)
+        && input.previousQuestions.length > 0) {
+        await new Promise((resolve) => setTimeout(resolve, options.prefetchDelayMs));
+      }
       return {
         outputText: JSON.stringify(fixtureOutput(
           request.operation,
-          readInput(request),
+          input,
           request.operation === 'research'
             && isRecord(request.text.format.schema.properties)
             && Object.hasOwn(request.text.format.schema.properties, 'frameworkClaims'),
@@ -143,7 +209,11 @@ export function createFixtureResponsesAdapter(options: { probeDelayMs?: number }
 
 export function createFixtureAgentAdapters(
   reader: PublicReaderAdapter,
-  options: { probeDelayMs?: number } = {},
+  options: {
+    probeDelayMs?: number;
+    prefetchDelayMs?: number;
+    coachReplyDelayMs?: number;
+  } = {},
 ): AgentAdapters {
   return {
     responses: createFixtureResponsesAdapter(options),

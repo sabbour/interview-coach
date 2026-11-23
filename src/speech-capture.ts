@@ -3,10 +3,19 @@ import type {
   SpeechCaptureFinished,
   SpeechCaptureSession,
 } from '../desktop/contracts';
+import {
+  microphoneAudioConstraints,
+  microphoneStartErrorMessage,
+} from './microphones';
 
 export type StartAudioCapture = (
   sendFrame: (pcm: Uint8Array) => void,
+  deviceId?: string,
 ) => Promise<() => Promise<void>>;
+
+export function isCompletedEmptyCapture(result: SpeechCaptureFinished | null) {
+  return result?.status === 'completed' && !result.text.trim();
+}
 
 export function createDesktopCaptureLifecycle(options: {
   openCapture: () => Promise<SpeechCaptureSession>;
@@ -79,7 +88,7 @@ export function createDesktopCaptureLifecycle(options: {
       state = 'active';
       for (const pcm of pendingFrames.splice(0)) sendFrame(pcm);
     } catch (error) {
-      options.onError('Speech capture could not start. Type your answer instead.');
+      options.onError(microphoneStartErrorMessage(error));
       await cancel();
       throw error;
     }
@@ -124,9 +133,14 @@ export function createDesktopCaptureLifecycle(options: {
 
 export async function startPcmAudioWorklet(
   sendFrame: (pcm: Uint8Array) => void,
+  deviceId = '',
 ): Promise<() => Promise<void>> {
+  const fixture = (window as typeof window & {
+    __interviewCoachAudioCaptureFixture?: StartAudioCapture;
+  }).__interviewCoachAudioCaptureFixture;
+  if (fixture) return fixture(sendFrame, deviceId);
   const media = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    audio: microphoneAudioConstraints(deviceId),
   });
   let context: AudioContext | null = null;
   let node: AudioWorkletNode | null = null;

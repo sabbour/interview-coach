@@ -1,3 +1,6 @@
+import type { SetupRequest, SetupResult } from './setup-chat';
+import type { ActivityMeta, ActivityStep } from './activity';
+
 type AgentOperation = 'research' | 'prepare' | 'proposeProbe' | 'observe' | 'review';
 type RoleId = 'interviewer' | 'coach';
 type SourceStatus = 'grounded' | 'general_only' | 'missing_sources';
@@ -23,6 +26,17 @@ export type PracticeQuestion = {
   generic: boolean;
   followUpIntent: string | null;
   anchors: readonly RubricAnchor[];
+};
+export type RoleBrief = {
+  roleScope: string;
+  seniority: string;
+  competencies: readonly { id: string; name: string; claimIds: readonly string[] }[];
+  employerClaims: readonly { id: string; text: string; sourceId: string; quote: string }[];
+  frameworkClaims?: readonly { id: string; text: string; sourceId: string; quote: string }[];
+  suppliedClaims: readonly { id: string; text: string; sourceId: string; quote: string }[];
+  generalSuggestions: readonly { id: string; text: string; label: 'general' }[];
+  gaps: readonly string[];
+  sourceStatus: SourceStatus;
 };
 export type SubmittedTurn = {
   interviewId: string;
@@ -81,6 +95,19 @@ export type PrepareRequest = {
   publicLinks: { url: string }[];
   privateExcerpts: { id: string; label: string; locator: string; text: string }[];
   providerSettings: ProviderSettings;
+  sample?: boolean;
+  restore?: {
+    bundleRevision: string;
+    evidenceRevision: string;
+    rubricVersion: string;
+    questions: readonly PracticeQuestion[];
+    answeredTurns: readonly SubmittedTurn[];
+    nextQuestionIndex: number;
+    roleBrief: RoleBrief;
+    sourceCount: number;
+    sourceStatus: SourceStatus;
+    warnings: readonly AgentIssue[];
+  };
 };
 export type PrepareReply = {
   interviewId: string;
@@ -92,12 +119,51 @@ export type PrepareReply = {
   sourceStatus: SourceStatus;
   warnings: readonly AgentIssue[];
   backend: 'fixture' | 'foundry';
+  roleBrief: RoleBrief;
+  activities?: readonly ActivityStep[];
 };
 export type ProbeReply = {
   key: { interviewId: string; turnId: string; answerVersion: string; operation: 'proposeProbe' };
   bundleRevision: string;
   status: 'completed' | 'deadline' | 'failed' | 'stale';
   followUp: { anchorId: string; text: string } | null;
+  activities?: readonly ActivityStep[];
+};
+export type CoverageReply = {
+  key: {
+    interviewId: string;
+    turnId: string;
+    answerVersion: string;
+    questionId: string;
+  };
+  bundleRevision: string;
+  evidenceRevision: string;
+  rubricVersion: string;
+  source: 'decision' | 'coach' | 'unavailable';
+  coveredAnchorIds: readonly string[];
+  activities?: readonly ActivityStep[];
+};
+export type CoachAskRequest = {
+  interviewId: string;
+  requestId: string;
+  bundleRevision: string;
+  evidenceRevision: string;
+  rubricVersion: string;
+  question: { id: string; text: string };
+  rubric: readonly RubricAnchor[];
+  message: string;
+};
+export type CoachAskReply = {
+  key: {
+    interviewId: string;
+    requestId: string;
+    questionId: string;
+  };
+  bundleRevision: string;
+  evidenceRevision: string;
+  rubricVersion: string;
+  text: string;
+  activities?: readonly ActivityStep[];
 };
 export type ReviewRequest = {
   interviewId: string;
@@ -112,6 +178,29 @@ export type ReviewReply = {
   rubricVersion: string;
   review: CoachingReview;
   observations: readonly Observation[];
+  activities?: readonly ActivityStep[];
+};
+export type PrefetchRequest = {
+  interviewId: string;
+  bundleRevision: string;
+  evidenceRevision: string;
+  rubricVersion: string;
+  afterQuestionId: string;
+  sequence: number;
+};
+export type PrefetchReply = PrefetchRequest & {
+  status: 'completed' | 'failed' | 'stale';
+  question: PracticeQuestion | null;
+  activities?: readonly ActivityStep[];
+};
+export type CancelPrefetchRequest = Pick<PrefetchRequest,
+  'interviewId' | 'bundleRevision' | 'evidenceRevision' | 'rubricVersion'> & {
+    sequence: number;
+  };
+export type CancelPrefetchReply = {
+  interviewId: string;
+  sequence: number;
+  cancelled: true;
 };
 
 export type AgentStatusReply = AgentProfileStatus & { backend: 'fixture' | 'foundry' };
@@ -135,10 +224,12 @@ export type ProviderSettings = {
   responsesDeployment: string;
   decisionEndpoint: string;
   decisionDeployment: string;
+  decisionCoverageEnabled: boolean;
   speechEndpoint: string;
   speechRegion: string;
   speechLocale: string;
   speechVoice: string;
+  speechCoachVoice: string;
 };
 export type ConnectionService = 'foundry' | 'decision' | 'speech';
 export type ConnectionErrorCode =
@@ -188,6 +279,11 @@ export type SpeechCaptureFinished = {
   status: 'completed' | 'deadline' | 'cancelled';
   text: string;
   segments: readonly SpeechCaptureSegment[];
+  input: {
+    frames: number;
+    bytes: number;
+    nonSilentFrames: number;
+  };
 };
 export type SpeechCaptureEvent =
   | { type: 'ready'; backend: 'foundry-local' | 'fixture' }
@@ -207,15 +303,29 @@ export type SpeechCaptureSession = {
 };
 export type CloseRequest = { interviewId: string };
 export type CloseReply = { closed: true };
+export type WindowStateReply = { maximized: boolean; minimized: boolean };
 
 export type InterviewCoachAPI = {
+  desktopWindow?: {
+    minimize: () => Promise<WindowStateReply>;
+    toggleMaximize: () => Promise<WindowStateReply>;
+    close: () => Promise<WindowStateReply>;
+    state: () => Promise<WindowStateReply>;
+    onStateChange: (listener: (state: WindowStateReply) => void) => () => void;
+  };
   agent: {
     status: () => Promise<AgentStatusReply>;
     restoreDefaults: () => Promise<AgentStatusReply>;
+    onActivity: (listener: (step: ActivityStep) => void) => () => void;
   };
   interview: {
+    setup: (request: SetupRequest) => Promise<SetupResult>;
     prepare: (request: PrepareRequest) => Promise<PrepareReply>;
+    prefetch: (request: PrefetchRequest) => Promise<PrefetchReply>;
+    cancelPrefetch: (request: CancelPrefetchRequest) => Promise<CancelPrefetchReply>;
     submitTurn: (request: SubmittedTurn) => Promise<ProbeReply>;
+    coverage: (request: SubmittedTurn) => Promise<CoverageReply>;
+    askCoach: (request: CoachAskRequest) => Promise<CoachAskReply>;
     review: (request: ReviewRequest) => Promise<ReviewReply | null>;
     close: (request: CloseRequest) => Promise<CloseReply>;
   };
@@ -261,6 +371,120 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function exact(value: Record<string, unknown>, keys: readonly string[]) {
   return Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+
+function exactOptional(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+) {
+  const keys = [...required, ...optional];
+  return required.every((key) => Object.hasOwn(value, key))
+    && Object.keys(value).every((key) => keys.includes(key));
+}
+
+function isActivityTarget(value: unknown): boolean {
+  if (!isRecord(value) || typeof value.kind !== 'string') return false;
+  switch (value.kind) {
+    case 'setup':
+      return exact(value, ['kind', 'requestId', 'turnIndex'])
+        && string(value.requestId, 1, 128)
+        && Number.isSafeInteger(value.turnIndex) && Number(value.turnIndex) >= 0 && Number(value.turnIndex) < 40;
+    case 'prepare':
+    case 'review':
+      return exact(value, ['kind', 'interviewId']) && string(value.interviewId, 1, 128);
+    case 'prefetch':
+      return exact(value, ['kind', 'interviewId', 'sequence'])
+        && string(value.interviewId, 1, 128)
+        && Number.isSafeInteger(value.sequence) && Number(value.sequence) >= 0;
+    case 'turn':
+      return exact(value, ['kind', 'interviewId', 'turnId'])
+        && string(value.interviewId, 1, 128) && string(value.turnId, 1, 128);
+    case 'askCoach':
+      return exact(value, ['kind', 'interviewId', 'requestId'])
+        && string(value.interviewId, 1, 128) && string(value.requestId, 1, 128);
+    default:
+      return false;
+  }
+}
+
+function isActivityMeta(value: unknown): value is ActivityMeta | null {
+  if (value === null) return true;
+  if (!isRecord(value)
+    || !Object.keys(value).every((key) => [
+      'domainCount', 'pageCount', 'coveredCount', 'totalCount', 'followUp', 'errorCode',
+    ].includes(key))) return false;
+  return (value.domainCount === undefined || (Number.isSafeInteger(value.domainCount) && Number(value.domainCount) >= 0 && Number(value.domainCount) <= 10_000))
+    && (value.pageCount === undefined || (Number.isSafeInteger(value.pageCount) && Number(value.pageCount) >= 0 && Number(value.pageCount) <= 10_000))
+    && (value.coveredCount === undefined || (Number.isSafeInteger(value.coveredCount) && Number(value.coveredCount) >= 0 && Number(value.coveredCount) <= 10_000))
+    && (value.totalCount === undefined || (Number.isSafeInteger(value.totalCount) && Number(value.totalCount) >= 0 && Number(value.totalCount) <= 10_000))
+    && (value.followUp === undefined || typeof value.followUp === 'boolean')
+    && (value.errorCode === undefined || (string(value.errorCode, 1, 64) && /^[a-z0-9_-]+$/i.test(value.errorCode)));
+}
+
+function isActivityStep(value: unknown): value is ActivityStep {
+  if (!isRecord(value)
+    || !exact(value, [
+      'id', 'seq', 'scopeId', 'target', 'category', 'name', 'bundledSkills',
+      'status', 'startedAt', 'durationMs', 'meta',
+    ])
+    || !Number.isSafeInteger(value.seq) || Number(value.seq) < 0
+    || !string(value.scopeId, 36, 36) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.scopeId)
+    || value.id !== `${value.scopeId}:${value.seq}`
+    || !isActivityTarget(value.target)
+    || !['skill', 'tool', 'local'].includes(String(value.category))
+    || typeof value.name !== 'string'
+    || ![
+      'setup-planner', 'interviewer/research', 'interviewer/prepare', 'interviewer/probe',
+      'coach/observe', 'coach/review', 'coach/ask-coach', 'public-discovery', 'public-reader', 'decision-1',
+      'sample-question', 'local-answer-score', 'local-review',
+    ].includes(String(value.name))
+    || !Array.isArray(value.bundledSkills)
+    || !value.bundledSkills.every((tag: unknown) => tag === 'dehedge' || tag === 'simple-english')
+    || !['running', 'completed', 'failed'].includes(String(value.status))
+    || !Number.isFinite(value.startedAt) || Number(value.startedAt) < 0
+    || !(value.durationMs === null || (Number.isFinite(value.durationMs) && Number(value.durationMs) >= 0))
+    || !isActivityMeta(value.meta)) return false;
+  const tool = value.name === 'public-discovery' || value.name === 'public-reader';
+  const local = value.name === 'sample-question'
+    || value.name === 'local-answer-score'
+    || value.name === 'local-review';
+  const bundled = value.name.startsWith('interviewer/') || value.name.startsWith('coach/');
+  return value.category === (tool ? 'tool' : local ? 'local' : 'skill')
+    && (bundled
+      ? value.bundledSkills.length === 2
+        && value.bundledSkills[0] === 'dehedge' && value.bundledSkills[1] === 'simple-english'
+      : value.bundledSkills.length === 0)
+    && (value.status === 'running'
+      ? value.durationMs === null && (value.meta === null || value.meta.errorCode === undefined)
+      : value.durationMs !== null && (value.status === 'failed'
+        ? value.meta !== null && value.meta.errorCode !== undefined
+        : value.meta === null || value.meta.errorCode === undefined));
+}
+
+export function isActivitySteps(value: unknown): value is readonly ActivityStep[] {
+  if (!Array.isArray(value) || value.length > 100 || !value.every(isActivityStep)) return false;
+  return value.every((step, index) => index === 0
+    || (step.scopeId === value[0].scopeId && step.seq > value[index - 1].seq));
+}
+
+function hasActivities(value: Record<string, unknown>): boolean {
+  return value.activities === undefined || isActivitySteps(value.activities);
+}
+
+export function assertActivitySteps(value: unknown): asserts value is readonly ActivityStep[] {
+  if (!isActivitySteps(value)) throw new TypeError('Invalid activity list.');
+}
+
+export function assertActivityStep(value: unknown): asserts value is ActivityStep {
+  if (!isActivityStep(value)) throw new TypeError('Invalid activity event.');
+}
+
+function isWindowStateReply(value: unknown): value is WindowStateReply {
+  return isRecord(value)
+    && exact(value, ['maximized', 'minimized'])
+    && typeof value.maximized === 'boolean'
+    && typeof value.minimized === 'boolean';
 }
 
 function string(value: unknown, min = 0, max = 12_000): value is string {
@@ -337,18 +561,22 @@ function isProviderSettings(value: unknown): value is ProviderSettings {
   return isRecord(value)
     && exact(value, [
       'responsesEndpoint', 'responsesDeployment', 'decisionEndpoint', 'decisionDeployment',
-      'speechEndpoint', 'speechRegion', 'speechLocale', 'speechVoice',
+      'decisionCoverageEnabled',
+      'speechEndpoint', 'speechRegion', 'speechLocale', 'speechVoice', 'speechCoachVoice',
     ])
     && validEndpointField(value.responsesEndpoint)
     && string(value.responsesDeployment, 0, 128)
     && validEndpointField(value.decisionEndpoint)
     && string(value.decisionDeployment, 0, 128)
+    && typeof value.decisionCoverageEnabled === 'boolean'
     && validEndpointField(value.speechEndpoint)
     && string(value.speechRegion, 0, 63)
     && string(value.speechLocale, 5, 5)
     && /^[a-z]{2}-[A-Z]{2}$/.test(value.speechLocale)
     && string(value.speechVoice, 1, 120)
-    && /^[A-Za-z0-9:._-]+$/.test(value.speechVoice);
+    && /^[A-Za-z0-9:._-]+$/.test(value.speechVoice)
+    && string(value.speechCoachVoice, 1, 120)
+    && /^[A-Za-z0-9:._-]+$/.test(value.speechCoachVoice);
 }
 
 function isConnectionService(value: unknown): value is ConnectionService {
@@ -507,9 +735,20 @@ function isSpeechCaptureSegment(value: unknown): value is SpeechCaptureSegment {
 
 function isSpeechCaptureFinished(value: unknown): value is SpeechCaptureFinished {
   if (!isRecord(value)
-    || !exact(value, ['status', 'text', 'segments'])
+    || !exact(value, ['status', 'text', 'segments', 'input'])
     || !['completed', 'deadline', 'cancelled'].includes(String(value.status))
     || !string(value.text, 0, MAX_SPEECH_TEXT_LENGTH)
+    || !isRecord(value.input)
+    || !exact(value.input, ['frames', 'bytes', 'nonSilentFrames'])
+    || !Number.isInteger(value.input.frames)
+    || Number(value.input.frames) < 0
+    || Number(value.input.frames) > MAX_SPEECH_CAPTURE_BYTES / 2
+    || !Number.isInteger(value.input.bytes)
+    || Number(value.input.bytes) < 0
+    || Number(value.input.bytes) > MAX_SPEECH_CAPTURE_BYTES
+    || !Number.isInteger(value.input.nonSilentFrames)
+    || Number(value.input.nonSilentFrames) < 0
+    || Number(value.input.nonSilentFrames) > Number(value.input.frames)
     || !Array.isArray(value.segments)
     || value.segments.length > MAX_SPEECH_CAPTURE_SEGMENTS
     || !value.segments.every(isSpeechCaptureSegment)) return false;
@@ -532,8 +771,13 @@ function isSpeechCaptureEvent(value: unknown): value is SpeechCaptureEvent {
       && isSpeechCaptureSegment({ sequence: value.sequence, text: value.text });
   }
   if (value.type === 'finished') {
-    return exact(value, ['type', 'status', 'text', 'segments'])
-      && isSpeechCaptureFinished({ status: value.status, text: value.text, segments: value.segments });
+    return exact(value, ['type', 'status', 'text', 'segments', 'input'])
+      && isSpeechCaptureFinished({
+        status: value.status,
+        text: value.text,
+        segments: value.segments,
+        input: value.input,
+      });
   }
   if (value.type === 'error') {
     return exact(value, ['type', 'code'])
@@ -563,10 +807,21 @@ function isSpeechCaptureClientMessage(value: unknown): value is SpeechCaptureCli
 
 function isPrepareRequest(value: unknown): value is PrepareRequest {
   if (!isRecord(value)
-    || !exact(value, [
+    || !(
+      exact(value, [
       'interviewId', 'publicContext', 'approvedDomains', 'interviewType',
       'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings',
-    ])
+      ]) || exact(value, [
+      'interviewId', 'publicContext', 'approvedDomains', 'interviewType',
+      'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings', 'restore',
+      ]) || exact(value, [
+      'interviewId', 'publicContext', 'approvedDomains', 'interviewType',
+      'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings', 'sample',
+      ]) || exact(value, [
+      'interviewId', 'publicContext', 'approvedDomains', 'interviewType',
+      'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings', 'restore', 'sample',
+      ])
+    )
     || !string(value.interviewId, 1, 128)
     || !isRecord(value.publicContext)
     || !exact(value.publicContext, ['company', 'role'])
@@ -588,6 +843,8 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
     || !Array.isArray(value.privateExcerpts)
     || value.privateExcerpts.length > 30) return false;
   if (!isProviderSettings(value.providerSettings)) return false;
+  if (value.sample !== undefined && typeof value.sample !== 'boolean') return false;
+  if (value.restore !== undefined && !isRestoreState(value.restore)) return false;
   const ids = new Set<string>();
   return value.privateExcerpts.every((excerpt: unknown) => {
     if (!isRecord(excerpt)
@@ -600,6 +857,59 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
     ids.add(excerpt.id);
     return true;
   });
+}
+
+function isSourcedClaim(value: unknown) {
+  return isRecord(value)
+    && exact(value, ['id', 'text', 'sourceId', 'quote'])
+    && string(value.id, 1, 128)
+    && string(value.text, 1, 2000)
+    && string(value.sourceId, 1, 128)
+    && string(value.quote, 0, 2000);
+}
+
+function isRoleBrief(value: unknown): value is RoleBrief {
+  if (!isRecord(value)
+    || !Object.keys(value).every((key) => [
+      'roleScope', 'seniority', 'competencies', 'employerClaims', 'frameworkClaims',
+      'suppliedClaims', 'generalSuggestions', 'gaps', 'sourceStatus',
+    ].includes(key))
+    || !string(value.roleScope, 1, 500)
+    || !string(value.seniority, 1, 200)
+    || !Array.isArray(value.competencies)
+    || value.competencies.length > 30
+    || !value.competencies.every((competency: unknown) => isRecord(competency)
+      && exact(competency, ['id', 'name', 'claimIds'])
+      && string(competency.id, 1, 128)
+      && string(competency.name, 1, 300)
+      && strings(competency.claimIds, 40, 128))
+    || !Array.isArray(value.employerClaims)
+    || value.employerClaims.length > 60
+    || !value.employerClaims.every(isSourcedClaim)
+    || (value.frameworkClaims !== undefined
+      && (!Array.isArray(value.frameworkClaims)
+        || value.frameworkClaims.length > 12
+        || !value.frameworkClaims.every(isSourcedClaim)))
+    || !Array.isArray(value.suppliedClaims)
+    || value.suppliedClaims.length > 60
+    || !value.suppliedClaims.every(isSourcedClaim)
+    || !Array.isArray(value.generalSuggestions)
+    || value.generalSuggestions.length > 40
+    || !value.generalSuggestions.every((suggestion: unknown) => isRecord(suggestion)
+      && exact(suggestion, ['id', 'text', 'label'])
+      && string(suggestion.id, 1, 128)
+      && string(suggestion.text, 1, 2000)
+      && suggestion.label === 'general')
+    || !strings(value.gaps, 40, 500)
+    || !['grounded', 'general_only', 'missing_sources'].includes(String(value.sourceStatus))) return false;
+  return Object.hasOwn(value, 'roleScope')
+    && Object.hasOwn(value, 'seniority')
+    && Object.hasOwn(value, 'competencies')
+    && Object.hasOwn(value, 'employerClaims')
+    && Object.hasOwn(value, 'suppliedClaims')
+    && Object.hasOwn(value, 'generalSuggestions')
+    && Object.hasOwn(value, 'gaps')
+    && Object.hasOwn(value, 'sourceStatus');
 }
 
 function isPracticeQuestion(value: unknown): value is PracticeQuestion {
@@ -629,6 +939,40 @@ function isPracticeQuestion(value: unknown): value is PracticeQuestion {
   });
 }
 
+function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['restore']> {
+  if (!isRecord(value)
+    || !exact(value, [
+      'bundleRevision', 'evidenceRevision', 'rubricVersion', 'questions', 'answeredTurns',
+      'nextQuestionIndex', 'roleBrief', 'sourceCount', 'sourceStatus', 'warnings',
+    ])
+    || typeof value.bundleRevision !== 'string'
+    || !/^[a-f0-9]{64}$/.test(value.bundleRevision)
+    || !string(value.evidenceRevision, 1, 128)
+    || !string(value.rubricVersion, 1, 128)
+    || !Array.isArray(value.questions)
+    || value.questions.length < 1
+    || value.questions.length > 200
+    || !value.questions.every(isPracticeQuestion)
+    || !Array.isArray(value.answeredTurns)
+    || value.answeredTurns.length > 200
+    || !value.answeredTurns.every(isSubmittedTurn)
+    || !Number.isInteger(value.nextQuestionIndex)
+    || Number(value.nextQuestionIndex) < 0
+    || Number(value.nextQuestionIndex) > Number(value.questions.length)
+    || !isRoleBrief(value.roleBrief)
+    || !Number.isInteger(value.sourceCount)
+    || Number(value.sourceCount) < 0
+    || Number(value.sourceCount) > 30
+    || !['grounded', 'general_only', 'missing_sources'].includes(String(value.sourceStatus))
+    || !Array.isArray(value.warnings)
+    || value.warnings.length > 20
+    || !value.warnings.every(isAgentIssue)) return false;
+  const ids = new Set(value.questions.map(({ id }) => id));
+  const text = new Set(value.questions.map(({ text }) =>
+    text.trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US')));
+  return ids.size === value.questions.length && text.size === value.questions.length;
+}
+
 function isAgentIssue(value: unknown): value is AgentIssue {
   return isRecord(value)
     && exact(value, ['code', 'message', 'retryable'])
@@ -639,17 +983,18 @@ function isAgentIssue(value: unknown): value is AgentIssue {
 
 function isPrepareReply(value: unknown, request: PrepareRequest): value is PrepareReply {
   if (!isRecord(value)
-    || !exact(value, [
+    || !exactOptional(value, [
       'interviewId', 'bundleRevision', 'evidenceRevision', 'rubricVersion',
-      'questions', 'sourceCount', 'sourceStatus', 'warnings', 'backend',
-    ])
+      'questions', 'sourceCount', 'sourceStatus', 'warnings', 'backend', 'roleBrief',
+    ], ['activities'])
+    || !hasActivities(value)
     || value.interviewId !== request.interviewId
     || typeof value.bundleRevision !== 'string'
     || !/^[a-f0-9]{64}$/.test(value.bundleRevision)
     || !string(value.evidenceRevision, 1, 128)
     || !string(value.rubricVersion, 1, 128)
     || !Array.isArray(value.questions)
-    || value.questions.length !== request.questionCount
+    || value.questions.length !== (request.restore?.questions.length ?? 1)
     || !Number.isInteger(value.sourceCount)
     || Number(value.sourceCount) < 0
     || Number(value.sourceCount) > 30
@@ -657,13 +1002,68 @@ function isPrepareReply(value: unknown, request: PrepareRequest): value is Prepa
     || !Array.isArray(value.warnings)
     || value.warnings.length > 20
     || !value.warnings.every(isAgentIssue)
-    || (value.backend !== 'fixture' && value.backend !== 'foundry')) return false;
+    || (value.backend !== 'fixture' && value.backend !== 'foundry')
+    || !isRoleBrief(value.roleBrief)) return false;
   const ids = new Set<string>();
+  const text = new Set<string>();
   return value.questions.every((question: unknown) => {
-    if (!isPracticeQuestion(question) || ids.has(question.id)) return false;
+    const normalized = isPracticeQuestion(question)
+      ? question.text.trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US')
+      : null;
+    if (!isPracticeQuestion(question) || ids.has(question.id) || normalized === null || text.has(normalized)) return false;
     ids.add(question.id);
+    text.add(normalized);
     return true;
   });
+}
+
+function isPrefetchRequest(value: unknown): value is PrefetchRequest {
+  return isRecord(value)
+    && exact(value, [
+      'interviewId', 'bundleRevision', 'evidenceRevision', 'rubricVersion', 'afterQuestionId', 'sequence',
+    ])
+    && string(value.interviewId, 1, 128)
+    && typeof value.bundleRevision === 'string'
+    && /^[a-f0-9]{64}$/.test(value.bundleRevision)
+    && string(value.evidenceRevision, 1, 128)
+    && string(value.rubricVersion, 1, 128)
+    && string(value.afterQuestionId, 1, 128)
+    && Number.isSafeInteger(value.sequence)
+    && Number(value.sequence) >= 0;
+}
+
+function isPrefetchReply(value: unknown, request: PrefetchRequest): value is PrefetchReply {
+  if (!isRecord(value)
+    || !exactOptional(value, [
+      'interviewId', 'bundleRevision', 'evidenceRevision', 'rubricVersion', 'afterQuestionId',
+      'sequence', 'status', 'question',
+    ], ['activities'])
+    || !hasActivities(value)
+    || !isPrefetchRequest({
+      interviewId: value.interviewId,
+      bundleRevision: value.bundleRevision,
+      evidenceRevision: value.evidenceRevision,
+      rubricVersion: value.rubricVersion,
+      afterQuestionId: value.afterQuestionId,
+      sequence: value.sequence,
+    })
+    || (Object.keys(request) as (keyof PrefetchRequest)[]).some((key) => value[key] !== request[key])
+    || !['completed', 'failed', 'stale'].includes(String(value.status))) return false;
+  return value.question === null || (value.status === 'completed' && isPracticeQuestion(value.question));
+}
+
+function isCancelPrefetchRequest(value: unknown): value is CancelPrefetchRequest {
+  if (!isRecord(value)
+    || !exact(value, ['interviewId', 'bundleRevision', 'evidenceRevision', 'rubricVersion', 'sequence'])) return false;
+  return isPrefetchRequest({ ...value, afterQuestionId: 'cancel' });
+}
+
+function isCancelPrefetchReply(value: unknown, request: CancelPrefetchRequest): value is CancelPrefetchReply {
+  return isRecord(value)
+    && exact(value, ['interviewId', 'sequence', 'cancelled'])
+    && value.interviewId === request.interviewId
+    && value.sequence === request.sequence
+    && value.cancelled === true;
 }
 
 function isSubmittedTurn(value: unknown): value is SubmittedTurn {
@@ -703,9 +1103,59 @@ function isSubmittedTurn(value: unknown): value is SubmittedTurn {
   });
 }
 
+function isCoachAskRequest(value: unknown): value is CoachAskRequest {
+  if (!isRecord(value)
+    || !exact(value, [
+      'interviewId', 'requestId', 'bundleRevision', 'evidenceRevision',
+      'rubricVersion', 'question', 'rubric', 'message',
+    ])
+    || !string(value.interviewId, 1, 128)
+    || !string(value.requestId, 1, 128)
+    || typeof value.bundleRevision !== 'string'
+    || !/^[a-f0-9]{64}$/.test(value.bundleRevision)
+    || !string(value.evidenceRevision, 1, 128)
+    || !string(value.rubricVersion, 1, 128)
+    || !isRecord(value.question)
+    || !exact(value.question, ['id', 'text'])
+    || !string(value.question.id, 1, 128)
+    || !string(value.question.text, 1, 1200)
+    || !Array.isArray(value.rubric)
+    || value.rubric.length < 1
+    || value.rubric.length > 10
+    || !string(value.message, 1, 4_000)) return false;
+  const ids = new Set<string>();
+  return value.rubric.every((anchor: unknown) => {
+    if (!isRecord(anchor)
+      || !exact(anchor, ['id', 'label', 'coveredWhen', 'partialWhen'])
+      || !string(anchor.id, 1, 128)
+      || ids.has(anchor.id)
+      || !string(anchor.label, 1, 300)
+      || !string(anchor.coveredWhen, 1, 500)
+      || !string(anchor.partialWhen, 1, 500)) return false;
+    ids.add(anchor.id);
+    return true;
+  });
+}
+
+function isCoachAskReply(value: unknown, request: CoachAskRequest): value is CoachAskReply {
+  return isRecord(value)
+    && exactOptional(value, ['key', 'bundleRevision', 'evidenceRevision', 'rubricVersion', 'text'], ['activities'])
+    && hasActivities(value)
+    && isRecord(value.key)
+    && exact(value.key, ['interviewId', 'requestId', 'questionId'])
+    && value.key.interviewId === request.interviewId
+    && value.key.requestId === request.requestId
+    && value.key.questionId === request.question.id
+    && value.bundleRevision === request.bundleRevision
+    && value.evidenceRevision === request.evidenceRevision
+    && value.rubricVersion === request.rubricVersion
+    && string(value.text, 1, 4_000);
+}
+
 function isProbeReply(value: unknown, request: SubmittedTurn): value is ProbeReply {
   if (!isRecord(value)
-    || !exact(value, ['key', 'bundleRevision', 'status', 'followUp'])
+    || !exactOptional(value, ['key', 'bundleRevision', 'status', 'followUp'], ['activities'])
+    || !hasActivities(value)
     || !isRecord(value.key)
     || !exact(value.key, ['interviewId', 'turnId', 'answerVersion', 'operation'])
     || value.key.interviewId !== request.interviewId
@@ -722,6 +1172,30 @@ function isProbeReply(value: unknown, request: SubmittedTurn): value is ProbeRep
     && string(followUp.anchorId, 1, 128)
     && request.rubric.some(({ id }) => id === followUp.anchorId)
     && string(followUp.text, 1, 500);
+}
+
+function isCoverageReply(value: unknown, request: SubmittedTurn): value is CoverageReply {
+  if (!isRecord(value)
+    || !exactOptional(value, [
+      'key', 'bundleRevision', 'evidenceRevision', 'rubricVersion',
+      'source', 'coveredAnchorIds',
+    ], ['activities'])
+    || !hasActivities(value)
+    || !isRecord(value.key)
+    || !exact(value.key, ['interviewId', 'turnId', 'answerVersion', 'questionId'])
+    || value.key.interviewId !== request.interviewId
+    || value.key.turnId !== request.turnId
+    || value.key.answerVersion !== request.committedAnswer.version
+    || value.key.questionId !== request.question.id
+    || value.bundleRevision !== request.bundleRevision
+    || value.evidenceRevision !== request.evidenceRevision
+    || value.rubricVersion !== request.rubricVersion
+    || !['decision', 'coach', 'unavailable'].includes(String(value.source))
+    || !Array.isArray(value.coveredAnchorIds)
+    || value.coveredAnchorIds.length > request.rubric.length
+    || new Set(value.coveredAnchorIds).size !== value.coveredAnchorIds.length) return false;
+  return value.coveredAnchorIds.every((id: unknown) =>
+    typeof id === 'string' && request.rubric.some((anchor) => anchor.id === id));
 }
 
 function isReviewRequest(value: unknown): value is ReviewRequest {
@@ -794,10 +1268,11 @@ function isCoachingReview(value: unknown, observationIds: Set<string>): value is
 function isReviewReply(value: unknown, request: ReviewRequest): value is ReviewReply | null {
   if (value === null) return true;
   if (!isRecord(value)
-    || !exact(value, [
+    || !exactOptional(value, [
       'interviewId', 'bundleRevision', 'evidenceRevision', 'rubricVersion',
       'review', 'observations',
-    ])
+    ], ['activities'])
+    || !hasActivities(value)
     || value.interviewId !== request.interviewId
     || value.bundleRevision !== request.bundleRevision
     || value.evidenceRevision !== request.evidenceRevision
@@ -826,6 +1301,14 @@ function isCloseReply(value: unknown): value is CloseReply {
 
 export function assertAgentStatusRequest(value: unknown): asserts value is undefined {
   if (value !== undefined) throw new TypeError('Invalid agent status request.');
+}
+
+export function assertWindowRequest(value: unknown): asserts value is undefined {
+  if (value !== undefined) throw new TypeError('Invalid window request.');
+}
+
+export function assertWindowStateReply(value: unknown): asserts value is WindowStateReply {
+  if (!isWindowStateReply(value)) throw new TypeError('Invalid window state response.');
 }
 
 export function assertAgentStatusReply(value: unknown): asserts value is AgentStatusReply {
@@ -912,12 +1395,40 @@ export function assertPrepareReply(value: unknown, request: PrepareRequest): ass
   if (!isPrepareReply(value, request)) throw new TypeError('Invalid interview preparation response.');
 }
 
+export function assertPrefetchRequest(value: unknown): asserts value is PrefetchRequest {
+  if (!isPrefetchRequest(value)) throw new TypeError('Invalid question prefetch request.');
+}
+
+export function assertPrefetchReply(value: unknown, request: PrefetchRequest): asserts value is PrefetchReply {
+  if (!isPrefetchReply(value, request)) throw new TypeError('Invalid question prefetch response.');
+}
+
+export function assertCancelPrefetchRequest(value: unknown): asserts value is CancelPrefetchRequest {
+  if (!isCancelPrefetchRequest(value)) throw new TypeError('Invalid prefetch cancellation request.');
+}
+
+export function assertCancelPrefetchReply(value: unknown, request: CancelPrefetchRequest): asserts value is CancelPrefetchReply {
+  if (!isCancelPrefetchReply(value, request)) throw new TypeError('Invalid prefetch cancellation response.');
+}
+
 export function assertSubmitTurnRequest(value: unknown): asserts value is SubmittedTurn {
   if (!isSubmittedTurn(value)) throw new TypeError('Invalid submitted turn.');
 }
 
 export function assertSubmitTurnReply(value: unknown, request: SubmittedTurn): asserts value is ProbeReply {
   if (!isProbeReply(value, request)) throw new TypeError('Invalid interviewer response.');
+}
+
+export function assertCoverageReply(value: unknown, request: SubmittedTurn): asserts value is CoverageReply {
+  if (!isCoverageReply(value, request)) throw new TypeError('Invalid Coach coverage response.');
+}
+
+export function assertCoachAskRequest(value: unknown): asserts value is CoachAskRequest {
+  if (!isCoachAskRequest(value)) throw new TypeError('Invalid Coach message request.');
+}
+
+export function assertCoachAskReply(value: unknown, request: CoachAskRequest): asserts value is CoachAskReply {
+  if (!isCoachAskReply(value, request)) throw new TypeError('Invalid Coach reply.');
 }
 
 export function assertReviewRequest(value: unknown): asserts value is ReviewRequest {

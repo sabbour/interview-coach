@@ -1,0 +1,3 @@
+scripts:
+  - name: Run
+    command: npm run desktop:dev

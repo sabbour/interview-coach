@@ -51,14 +51,18 @@ export function fixtureStreamFactory(): RecognitionStreamFactory {
   return async () => {
     let events: RecognitionEvents | null = null;
     let frameCount = 0;
+    let signalFrames = 0;
     return {
       start: async (listeners) => { events = listeners; },
-      write: () => {
+      write: (pcm) => {
         frameCount += 1;
-        if (frameCount === 1) events?.partial('Fixture recognition is listening.');
+        if (pcmHasSignal(pcm)) {
+          signalFrames += 1;
+          if (signalFrames === 1) events?.partial('Fixture recognition is listening.');
+        }
       },
       finish: async () => {
-        if (frameCount > 0) events?.final('Fixture transcript from ordered PCM frames.');
+        if (signalFrames > 0) events?.final('Fixture transcript from ordered PCM frames.');
       },
       cancel: async () => {},
     };
@@ -69,6 +73,14 @@ function captureText(segments: readonly SpeechCaptureSegment[]) {
   return segments.map(({ text }) => text).join(' ');
 }
 
+export function pcmHasSignal(pcm: ArrayBuffer) {
+  const samples = new Int16Array(pcm);
+  for (const sample of samples) {
+    if (Math.abs(sample) > 64) return true;
+  }
+  return false;
+}
+
 class ActiveCapture {
   private readonly segments: SpeechCaptureSegment[] = [];
   private readonly removeMessageListener: () => void;
@@ -76,6 +88,7 @@ class ActiveCapture {
   private state: 'opening' | 'active' | 'finishing' | 'draining' | 'closed' = 'opening';
   private expectedFrameSequence = 0;
   private receivedBytes = 0;
+  private nonSilentFrames = 0;
   private pendingFinishSequence: number | null = null;
   private finishTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -175,6 +188,7 @@ class ActiveCapture {
       return;
     }
     const copy = value.pcm.slice(0);
+    if (pcmHasSignal(copy)) this.nonSilentFrames += 1;
     try {
       this.stream?.write(copy);
     } catch {
@@ -260,7 +274,17 @@ class ActiveCapture {
     this.finishTimer = null;
     this.state = 'closed';
     const segments = [...this.segments];
-    this.port.postMessage({ type: 'finished', status, text: captureText(segments), segments });
+    this.port.postMessage({
+      type: 'finished',
+      status,
+      text: captureText(segments),
+      segments,
+      input: {
+        frames: this.expectedFrameSequence,
+        bytes: this.receivedBytes,
+        nonSilentFrames: this.nonSilentFrames,
+      },
+    });
     this.cleanup();
   }
 

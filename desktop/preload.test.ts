@@ -18,6 +18,7 @@ vi.mock('electron', () => ({
             status: 'completed',
             text: 'Fixture transcript.',
             segments: [{ sequence: 0, text: 'Fixture transcript.' }],
+            input: { frames: 2, bytes: 4, nonSilentFrames: 1 },
           });
         }
       };
@@ -28,6 +29,16 @@ vi.mock('electron', () => ({
 }));
 
 import './preload';
+import { ipcRenderer } from 'electron';
+
+it('passes sanitized setup errors through the validated bridge', async () => {
+  const request = { endpoint: '', deployment: '', messages: [{ role: 'user', text: 'Engineer' }] };
+  const error = { kind: 'error', message: 'Foundry setup timed out. Retry the request.' };
+  vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce(error);
+  await expect(state.api.interview.setup(request)).resolves.toEqual(error);
+  vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce({ ...error, raw: 'private' });
+  await expect(state.api.interview.setup(request)).rejects.toThrow('Invalid setup error.');
+});
 
 it('sends the last pushed PCM sequence with finish', async () => {
   const capture = await state.api.speech.openCapture();

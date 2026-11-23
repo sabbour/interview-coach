@@ -3,9 +3,11 @@ import { DEFAULT_SETTINGS } from './attempts';
 import {
   DEFAULT_PROVIDER_SETTINGS,
   loadLoopsOpen,
+  loadMicrophoneDeviceId,
   loadProviderSettings,
   loadSettings,
   saveLoopsOpen,
+  saveMicrophoneDeviceId,
   saveProviderSettings,
   saveSettings,
 } from './preferences';
@@ -34,6 +36,32 @@ describe('browser preferences', () => {
     expect(loadLoopsOpen(storage)).toBe(true);
   });
 
+  it('migrates legacy voice preferences', () => {
+    const storage = memoryStorage();
+    storage.setItem('interview-coach-settings', JSON.stringify({
+      voiceURI: 'legacy-local',
+      character: 'neutral',
+      cueSoundsEnabled: false,
+    }));
+
+    expect(loadSettings(storage)).toEqual({
+      interviewerVoiceURI: 'legacy-local',
+      coachVoiceURI: '',
+      character: 'neutral',
+      cueSoundsEnabled: false,
+    });
+
+  });
+
+  it('stores the microphone device independently from interview settings', () => {
+    const storage = memoryStorage();
+    expect(loadMicrophoneDeviceId(storage)).toBe('');
+    saveMicrophoneDeviceId('usb-microphone-2', storage);
+    expect(loadMicrophoneDeviceId(storage)).toBe('usb-microphone-2');
+    saveMicrophoneDeviceId('bad value with spaces', storage);
+    expect(loadMicrophoneDeviceId(storage)).toBe('');
+  });
+
   it('stores nonsecret provider settings and uses environment defaults for missing fields', () => {
     const storage = memoryStorage();
     const defaults = { ...DEFAULT_PROVIDER_SETTINGS, responsesEndpoint: 'https://resource.services.ai.azure.com/' };
@@ -51,6 +79,30 @@ describe('browser preferences', () => {
       responsesEndpoint: defaults.responsesEndpoint,
       speechEndpoint: 'https://speech.example.com',
       speechVoice: defaults.speechVoice,
+      speechCoachVoice: defaults.speechCoachVoice,
+      decisionCoverageEnabled: false,
+    });
+  });
+
+  it('keeps saved MAI voice IDs instead of silently migrating them', () => {
+    const storage = memoryStorage();
+    storage.setItem('interview-coach-provider-settings', JSON.stringify({
+      speechVoice: 'en-US-Harper:MAI-Voice-2-Preview',
+      speechCoachVoice: 'en-US-Sage:MAI-Voice-2-Preview',
+    }));
+    const settings = loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage);
+    expect(settings.speechVoice).toBe('en-US-Harper:MAI-Voice-2-Preview');
+    expect(settings.speechCoachVoice).toBe('en-US-Sage:MAI-Voice-2-Preview');
+  });
+
+  it('keeps Decision coverage opt-in off for legacy preferences', () => {
+    const storage = memoryStorage();
+    storage.setItem('interview-coach-provider-settings', JSON.stringify({
+      decisionEndpoint: 'https://resource.services.ai.azure.com/',
+      decisionDeployment: 'Decision-1',
+    }));
+    expect(loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage)).toMatchObject({
+      decisionCoverageEnabled: false,
     });
   });
 

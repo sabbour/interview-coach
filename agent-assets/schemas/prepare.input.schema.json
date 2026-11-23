@@ -6,7 +6,20 @@
     "level": { "type": ["string", "null"], "maxLength": 200 },
     "questionCount": { "type": "integer", "minimum": 1, "maximum": 20 },
     "evidenceRevision": { "type": "string", "minLength": 1, "maxLength": 128 },
-    "brief": { "$ref": "#/definitions/roleBrief" }
+    "brief": { "$ref": "#/definitions/roleBrief" },
+    "previousQuestions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "text": { "type": "string", "minLength": 1, "maxLength": 1200 }
+        },
+        "required": ["id", "text"],
+        "additionalProperties": false
+      },
+      "maxItems": 200
+    }
   },
   "definitions": {
     "roleBrief": {

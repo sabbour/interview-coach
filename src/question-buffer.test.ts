@@ -1,0 +1,44 @@
+import { describe, expect, it } from 'vitest';
+import type { Question } from './data';
+import {
+  contiguousAnsweredCount,
+  hasReadyBaseAfter,
+  nextReadyQuestion,
+  shouldPrefetchBase,
+} from './question-buffer';
+
+const base = (id: string): Question => ({
+  id,
+  text: id,
+  points: [],
+  feedback: '',
+});
+
+describe('question buffer navigation', () => {
+  it('prefetches only after a base without a ready base', () => {
+    expect(shouldPrefetchBase([base('base-1')], base('base-1'), true)).toBe(true);
+    expect(shouldPrefetchBase([base('base-1')], base('base-1'), false)).toBe(false);
+    expect(shouldPrefetchBase(
+      [base('base-1'), base('base-2')],
+      base('base-1'),
+      true,
+    )).toBe(false);
+  });
+
+  it('keeps a probe before the buffered base', () => {
+    const questions = [base('base-1'), base('followup-turn-1'), base('base-2')];
+
+    expect(nextReadyQuestion(questions, questions[0])?.id).toBe('followup-turn-1');
+    expect(hasReadyBaseAfter(questions, questions[0])).toBe(true);
+  });
+
+  it('does not start a refill from a probe', () => {
+    const probe = base('followup-turn-1');
+    expect(shouldPrefetchBase([base('base-1'), probe, base('base-2')], probe, true)).toBe(false);
+  });
+
+  it('keeps the displayed answered question separate from the runtime next index', () => {
+    const questions = [base('base-1'), base('base-2')];
+    expect(contiguousAnsweredCount(questions, { 'base-1': { answer: 'saved' } })).toBe(1);
+  });
+});

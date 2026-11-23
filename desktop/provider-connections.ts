@@ -1,5 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { AgentAdapterError, type ResponsesRequest } from '@agent-core';
+import { AgentAdapterError } from '@agent-core';
 import type {
   ConnectionErrorCode,
   ConnectionTestReply,
@@ -7,8 +6,12 @@ import type {
   SpeechConnectionTestRequest,
 } from './contracts';
 import { createDecisionShadowClient } from './decision-shadow';
-import { createFoundryAdapters } from './foundry';
 import {
+  FoundryResponseError,
+  testFoundryResponsesConnection,
+} from './foundry';
+import {
+  DEFAULT_COACH_SPEECH_VOICE,
   DEFAULT_SPEECH_LOCALE,
   DEFAULT_SPEECH_VOICE,
   createSpeechAdapter,
@@ -25,51 +28,15 @@ export function readProviderSettings(env: Environment = process.env): ProviderSe
       ?? env.INTERVIEW_COACH_SYSTEMONE_ENDPOINT?.trim()
       ?? '',
     decisionDeployment: env.INTERVIEW_COACH_DECISION_DEPLOYMENT?.trim() || 'Decision-1',
+    decisionCoverageEnabled: false,
     speechEndpoint: env.INTERVIEW_COACH_SPEECH_ENDPOINT?.trim() ?? '',
     speechRegion: env.INTERVIEW_COACH_SPEECH_REGION?.trim() ?? '',
     speechLocale: env.INTERVIEW_COACH_SPEECH_LOCALE && /^[a-z]{2}-[A-Z]{2}$/.test(env.INTERVIEW_COACH_SPEECH_LOCALE)
       ? env.INTERVIEW_COACH_SPEECH_LOCALE
       : DEFAULT_SPEECH_LOCALE,
     speechVoice: env.INTERVIEW_COACH_SPEECH_VOICE?.trim() || DEFAULT_SPEECH_VOICE,
-  };
-}
-
-function testRequest(): ResponsesRequest {
-  const bundleRevision = '0'.repeat(64);
-  return {
-    operation: 'prepare',
-    roleId: 'interviewer',
-    roleVersion: 'connection-test',
-    skillId: 'prepare',
-    skillVersion: 'connection-test',
-    promptVersion: 'connection-test',
-    schemaVersion: 'connection-test',
-    bundleVersion: 'connection-test',
-    bundleRevision,
-    correlation: {
-      operation: 'prepare',
-      interviewId: 'connection-test',
-      requestId: randomUUID(),
-      bundleRevision,
-      evidenceRevision: `sha256:${'1'.repeat(64)}`,
-    },
-    instructions: 'Return exactly the JSON object {"ok":true}. This is a synthetic connection test.',
-    input: 'Synthetic connection test. No interview or candidate data is included.',
-    text: {
-      format: {
-        type: 'json_schema',
-        name: 'connection_test',
-        strict: true,
-        schema: {
-          type: 'object',
-          properties: { ok: { type: 'boolean' } },
-          required: ['ok'],
-          additionalProperties: false,
-        },
-      },
-    },
-    maxOutputTokens: 48,
-    store: false,
+    speechCoachVoice: env.INTERVIEW_COACH_SPEECH_COACH_VOICE?.trim()
+      || DEFAULT_COACH_SPEECH_VOICE,
   };
 }
 
@@ -114,8 +81,104 @@ function reply(backend: ConnectionTestReply['backend'], message: string): Connec
   return { ok: true, backend, message };
 }
 
+function safeDiagnosticField(value: string | undefined, values?: ReadonlySet<string>) {
+  if (!value || value.length > 128) return null;
+  if (values) return values.has(value) ? value : null;
+  return /^[A-Za-z0-9_.:-]+$/.test(value) ? value : null;
+}
+
+function foundryDiagnostic(error: FoundryResponseError) {
+  const details = [`HTTP ${error.status}`];
+  if (error.requestId && /^[A-Za-z0-9._:-]{1,128}$/.test(error.requestId)) {
+    details.push(`request ID ${error.requestId}`);
+  }
+  const code = safeDiagnosticField(error.providerCode, new Set([
+    'invalid_request_error',
+    'unsupported_parameter',
+    'invalid_value',
+    'model_not_found',
+    'deployment_not_found',
+    'BadArgument',
+  ]));
+  const param = safeDiagnosticField(error.providerParam, new Set([
+    'model',
+    'input',
+    'store',
+    'text',
+    'text.format',
+    'text.format.type',
+    'text.format.name',
+    'text.format.strict',
+    'text.format.schema',
+    'input[0].role',
+    'input[0].content',
+    'input[1].role',
+    'input[1].content',
+    'input.0.role',
+    'input.0.content',
+    'input.1.role',
+    'input.1.content',
+    'max_output_tokens',
+  ]));
+  if (code) details.push(`code ${code}`);
+  if (param) details.push(`parameter ${param}`);
+  return ` (${details.join('; ')})`;
+}
+
 function failure(backend: ConnectionTestReply['backend'], error: unknown): ConnectionTestReply {
   const code = safeConnectionError(error);
+  if (backend === 'foundry' && error instanceof FoundryResponseError) {
+    if (error.reason === 'max_output_tokens') {
+      return {
+        ok: false,
+        backend,
+        error: 'provider_unavailable',
+        message: 'Foundry used the response token limit before it returned a reply. Retry the request.',
+      };
+    }
+    if (error.reason === 'invalid_output' || error.reason === 'incomplete_output') {
+      return {
+        ok: false,
+        backend,
+        error: 'provider_unavailable',
+        message: error.reason === 'invalid_output'
+          ? `Foundry returned an invalid setup reply. Retry the request.${foundryDiagnostic(error)}`
+          : `Foundry did not return a completed setup reply. Retry the request.${foundryDiagnostic(error)}`,
+      };
+    }
+    if (error.reason === 'not_found') {
+      return {
+        ok: false,
+        backend,
+        error: 'provider_unavailable',
+        message: `The Foundry endpoint or deployment was not found. Check the project endpoint and deployment name.${foundryDiagnostic(error)}`,
+      };
+    }
+    if (error.reason === 'request_rejected') {
+      return {
+        ok: false,
+        backend,
+        error: 'provider_unavailable',
+        message: `Foundry rejected the request. Check the endpoint route and deployment settings.${foundryDiagnostic(error)}`,
+      };
+    }
+  }
+  if (backend === 'speech' && error instanceof SpeechError && error.code === 'not_found') {
+    return {
+      ok: false,
+      backend,
+      error: 'provider_unavailable',
+      message: 'The Speech endpoint was not found. Check the regional host and `/cognitiveservices/v1` route.',
+    };
+  }
+  if (backend === 'speech' && error instanceof SpeechError && error.code === 'invalid_request') {
+    return {
+      ok: false,
+      backend,
+      error: 'provider_unavailable',
+      message: 'Speech rejected the request. Check the endpoint, region, key, and MAI-Voice-2.1 voice ID.',
+    };
+  }
   return { ok: false, backend, message: connectionErrorMessage(code), error: code };
 }
 
@@ -126,24 +189,29 @@ export function connectionFailureReply(
   return failure(backend, error);
 }
 
+export function setupFailureMessage(error: unknown): string {
+  const result = failure('foundry', error);
+  if (result.error === 'timeout') return 'Foundry setup timed out. Retry the request.';
+  if (result.message === connectionErrorMessage('provider_unavailable')) {
+    return `Foundry could not complete setup. Retry the request.${error instanceof FoundryResponseError
+      ? foundryDiagnostic(error)
+      : ''}`;
+  }
+  return result.message;
+}
+
 export async function testResponsesConnection(
   input: { endpoint: string; deployment: string },
   apiKey: string,
   fetch?: typeof globalThis.fetch,
 ) {
   try {
-    const adapter = createFoundryAdapters({
+    await testFoundryResponsesConnection({
       endpoint: input.endpoint,
       deployment: input.deployment,
       apiKey,
       fetch,
     });
-    const response = await adapter.responses.create(testRequest());
-    const output: unknown = JSON.parse(response.outputText);
-    if (!output || typeof output !== 'object' || Array.isArray(output)
-      || Object.keys(output).length !== 1 || (output as { ok?: unknown }).ok !== true) {
-      throw new Error('Invalid synthetic response.');
-    }
     return reply('foundry', 'Foundry connection works.');
   } catch (error) {
     return failure('foundry', error);
@@ -183,11 +251,35 @@ export async function testSpeechConnection(
         INTERVIEW_COACH_SPEECH_VOICE: input.voice,
       },
       apiKey,
-      fetch,
+      synthesize: fetch
+        ? async (options) => {
+            const response = await fetch(options.endpoint, {
+              method: 'POST',
+              redirect: 'error',
+              headers: {
+                'api-key': options.apiKey,
+                'Content-Type': 'application/ssml+xml',
+                'X-Microsoft-OutputFormat': 'audio-24khz-160kbitrate-mono-mp3',
+              },
+              body: buildSpeechTestBody(options.voice, options.locale, options.text),
+              signal: AbortSignal.timeout(options.timeoutMs),
+            });
+            if (response.status === 400) throw new SpeechError('invalid_request');
+            if (response.status === 404) throw new SpeechError('not_found');
+            if (response.status === 401 || response.status === 403) throw new SpeechError('credentials');
+            if (response.status === 429) throw new SpeechError('rate_limited');
+            if (!response.ok) throw new SpeechError('unavailable');
+            return new Uint8Array(await response.arrayBuffer());
+          }
+        : undefined,
     });
     await speech.synthesize('Synthetic voice connection test.');
-    return reply('speech', 'MAI Voice 2 connection works.');
+    return reply('speech', 'MAI Voice 2.1 connection works.');
   } catch (error) {
     return failure('speech', error);
+  }
+
+  function buildSpeechTestBody(voice: string, locale: string, text: string) {
+    return `<speak version="1.0" xml:lang="${locale}"><voice name="${voice}">${text}</voice></speak>`;
   }
 }

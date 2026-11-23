@@ -1,7 +1,35 @@
 {
-  "formatVersion": 1,
+  "formatVersion": 3,
   "skills": {
-    "simple-technical-english": "finishing-skills/simple-technical-english/SKILL.md",
-    "dehedge": "finishing-skills/dehedge/SKILL.md"
+    "dehedge": "finishing-skills/dehedge/SKILL.md",
+    "simple-english": "finishing-skills/simple-english/SKILL.md"
+  },
+  "licenses": {
+    "dehedge": "finishing-skills/dehedge/LICENSE",
+    "simple-english": "finishing-skills/simple-english/LICENSE"
+  },
+  "support": [
+    "finishing-skills/dehedge/README.md",
+    "finishing-skills/dehedge/scripts/cya_scan.py",
+    "finishing-skills/dehedge/examples/01-coding-agent-summary.md",
+    "finishing-skills/dehedge/examples/02-research-answer.md",
+    "finishing-skills/dehedge/examples/03-api-docs.md",
+    "finishing-skills/dehedge/examples/04-code-review.md",
+    "finishing-skills/dehedge/examples/05-status-update.md",
+    "finishing-skills/dehedge/examples/06-data-analysis.md",
+    "finishing-skills/simple-english/references/rule-catalog.md",
+    "finishing-skills/simple-english/references/strict-vocabulary.md",
+    "finishing-skills/simple-english/references/use-cases.md",
+    "finishing-skills/simple-english/references/word-swaps.md"
+  ],
+  "sources": {
+    "dehedge": {
+      "repository": "sabbour/dehedge",
+      "revision": "554e28a42e8af009d477e5cbcc06b7d6ff0f77cc"
+    },
+    "simple-english": {
+      "repository": "AminBlg/SimpleEnglish",
+      "revision": "300432a9e4c473229a7049ab61b8ca2522d9214c"
+    }
   }
 }

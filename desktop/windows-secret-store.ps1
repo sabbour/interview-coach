@@ -125,10 +125,10 @@ try {
             $code = [InterviewCoachCredentialStore]::Write($target, $secretBytes)
             if ($code -eq 0) {
                 [Console]::Out.WriteLine('{"ok":true}')
-            } elseif ($code -eq 5) {
-                [Console]::Out.WriteLine('{"ok":false,"error":"access_denied"}')
             } else {
-                [Console]::Out.WriteLine('{"ok":false,"error":"store_unavailable"}')
+                $storeError = if ($code -eq 5) { 'access_denied' } else { 'store_unavailable' }
+                $reply = @{ ok = $false; error = $storeError } | ConvertTo-Json -Compress
+                [Console]::Out.WriteLine($reply)
             }
         }
         'read' {
@@ -151,10 +151,10 @@ try {
             $code = [InterviewCoachCredentialStore]::Delete($target)
             if ($code -eq 0 -or $code -eq 1168) {
                 [Console]::Out.WriteLine('{"ok":true}')
-            } elseif ($code -eq 5) {
-                [Console]::Out.WriteLine('{"ok":false,"error":"access_denied"}')
             } else {
-                [Console]::Out.WriteLine('{"ok":false,"error":"store_unavailable"}')
+                $storeError = if ($code -eq 5) { 'access_denied' } else { 'store_unavailable' }
+                $reply = @{ ok = $false; error = $storeError } | ConvertTo-Json -Compress
+                [Console]::Out.WriteLine($reply)
             }
         }
         default { [Console]::Out.WriteLine('{"ok":false,"error":"store_unavailable"}') }

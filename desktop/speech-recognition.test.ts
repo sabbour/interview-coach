@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   SpeechCaptureManager,
   fixtureStreamFactory,
+  pcmHasSignal,
   speechCaptureStatus,
   type CapturePort,
   type RecognitionStream,
@@ -49,6 +50,41 @@ function streamFactory(stream: RecognitionStream) {
 }
 
 describe('Foundry Local speech capture transport', () => {
+  it('reports input signal without retaining PCM samples', () => {
+    expect(pcmHasSignal(new Int16Array(8).buffer)).toBe(false);
+    expect(pcmHasSignal(new Int16Array([0, 65, 0, 0]).buffer)).toBe(true);
+  });
+
+  it('distinguishes silent and non-silent PCM when recognition returns no words', async () => {
+    for (const [pcm, nonSilentFrames] of [
+      [new Int16Array(8), 0],
+      [new Int16Array([0, 128, 0, 0]), 1],
+    ] as const) {
+      const stream: RecognitionStream = {
+        start: async () => {},
+        write: () => {},
+        finish: async () => {},
+        cancel: async () => {},
+      };
+      const manager = new SpeechCaptureManager(() => config(), {
+        streamFactory: streamFactory(stream),
+      });
+      const port = new TestPort();
+      manager.open(port);
+      await port.waitFor((event) => (event as any).type === 'ready');
+      port.send({ type: 'frame', sequence: 0, pcm: pcm.buffer });
+      port.send({ type: 'finish', lastSequence: 0 });
+      const finished = await port.waitFor((event) => (event as any).type === 'finished') as any;
+
+      expect(finished).toMatchObject({
+        status: 'completed',
+        text: '',
+        segments: [],
+        input: { frames: 1, bytes: pcm.byteLength, nonSilentFrames },
+      });
+    }
+  });
+
   it('uses the loaded local model or reports browser-local fallback without Azure routing', () => {
     expect(speechCaptureStatus(config())).toEqual({
       backend: 'foundry-local',
@@ -71,7 +107,7 @@ describe('Foundry Local speech capture transport', () => {
     const port = new TestPort();
     manager.open(port);
     await port.waitFor((event) => (event as any).type === 'ready');
-    port.send({ type: 'frame', sequence: 0, pcm: new ArrayBuffer(4) });
+    port.send({ type: 'frame', sequence: 0, pcm: new Int16Array([128, 128]).buffer });
     port.send({ type: 'finish', lastSequence: 0 });
     const finished = await port.waitFor((event) => (event as any).type === 'finished') as any;
     expect(finished.text).toBe('Fixture transcript from ordered PCM frames.');
@@ -111,6 +147,7 @@ describe('Foundry Local speech capture transport', () => {
       status: 'completed',
       text: 'first second',
       segments: [{ sequence: 0, text: 'first' }, { sequence: 1, text: 'second' }],
+      input: { frames: 2, bytes: 12, nonSilentFrames: 0 },
     });
     expect(port.events.filter((event: any) => event.type === 'final').map((event: any) => event.sequence))
       .toEqual([0, 1]);
@@ -232,7 +269,12 @@ describe('Foundry Local speech capture transport', () => {
     const cancelled = await port.waitFor((event) => (event as any).type === 'finished') as any;
     port.send({ type: 'frame', sequence: 1, pcm: new ArrayBuffer(4) });
 
-    expect(cancelled).toMatchObject({ status: 'cancelled', text: '', segments: [] });
+    expect(cancelled).toMatchObject({
+      status: 'cancelled',
+      text: '',
+      segments: [],
+      input: { frames: 1, bytes: 4, nonSilentFrames: 0 },
+    });
     expect(write).toHaveBeenCalledOnce();
     expect(port.closed).toBe(true);
   });

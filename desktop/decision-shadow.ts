@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import type { ResponsesRequest } from '@agent-core';
+import { APIError, TypeSafeClient } from '@typesafe-ai/sdk';
 import type { ConnectionErrorCode } from './contracts';
 import { createFoundryAdapters } from './foundry';
 
@@ -70,12 +71,32 @@ export function normalizeDecisionEndpoint(endpoint: string) {
   }
   let basePath = url.pathname.replace(/\/+$/, '');
   if (basePath.endsWith('/providers/microsoft/v1/systemone')) return url;
+  if (basePath.endsWith('/providers/microsoft/v1')) {
+    url.pathname = `${basePath}/systemone`;
+    return url;
+  }
+  if (basePath.endsWith('/providers/microsoft')) {
+    url.pathname = `${basePath}/v1/systemone`;
+    return url;
+  }
+  if (basePath.startsWith('/api/projects/')
+    && !basePath.endsWith('/openai/v1')
+    && !basePath.endsWith('/openai/v1/responses')) {
+    url.pathname = `${basePath}/providers/microsoft/v1/systemone`;
+    return url;
+  }
   if (basePath && !basePath.endsWith('/openai/v1') && !basePath.endsWith('/openai/v1/responses')) {
     throw new TypeError('Decision endpoint route is invalid.');
   }
   basePath = basePath.replace(/\/openai\/v1(?:\/responses)?$/, '');
   url.pathname = `${basePath}/providers/microsoft/v1/systemone`;
   return url;
+}
+
+export function decisionSdkBaseUrl(endpoint: string) {
+  const fullUrl = normalizeDecisionEndpoint(endpoint);
+  fullUrl.pathname = fullUrl.pathname.replace(/\/v1\/systemone$/, '');
+  return fullUrl.href;
 }
 
 export function buildDecisionPayload(model: string, state: string) {
@@ -133,42 +154,6 @@ function validateDecisionReply(value: unknown, expectedModel: string): DecisionS
   };
 }
 
-async function readBoundedText(response: Response) {
-  const length = Number(response.headers.get('content-length'));
-  if (Number.isFinite(length) && length > MAX_DECISION_RESPONSE_BYTES) {
-    throw new DecisionShadowError('Decision-1 response exceeds the size limit.');
-  }
-  const reader = response.body?.getReader();
-  if (!reader) throw new DecisionShadowError('Decision-1 response is empty.');
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_DECISION_RESPONSE_BYTES) {
-        await reader.cancel();
-        throw new DecisionShadowError('Decision-1 response exceeds the size limit.');
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch {
-    throw new DecisionShadowError('Decision-1 response is not valid UTF-8.');
-  }
-}
-
 export function createDecisionShadowClient(options: {
   endpoint: string;
   model: string;
@@ -176,7 +161,52 @@ export function createDecisionShadowClient(options: {
   fetch?: Fetch;
 }) {
   const url = normalizeDecisionEndpoint(options.endpoint);
+  const baseURL = decisionSdkBaseUrl(options.endpoint);
   const fetcher = options.fetch ?? globalThis.fetch;
+  const sdk = new TypeSafeClient({
+    apiKey: options.apiKey,
+    baseURL,
+    defaultModel: options.model,
+    logLevel: 'off',
+    compression: false,
+    timeout: DECISION_TIMEOUT_MS,
+    retry: { maxRetries: 0 },
+    fetch: async (input, init = {}) => {
+      const requestUrl = new URL(String(input));
+      if (requestUrl.href !== url.href) {
+        throw new DecisionShadowError('Decision-1 SDK URL is invalid.');
+      }
+      const headers = new Headers(init.headers);
+      headers.delete('authorization');
+      for (const key of [
+        'x-typesafe-retry-count',
+        'x-typesafe-sdk',
+        'x-typesafe-runtime',
+        'user-agent',
+      ]) {
+        headers.delete(key);
+      }
+      headers.set('api-key', options.apiKey);
+      const response = await fetcher(requestUrl, {
+        ...init,
+        headers,
+        redirect: 'error',
+      });
+      const announcedLength = Number(response.headers.get('content-length'));
+      if (Number.isFinite(announcedLength) && announcedLength > MAX_DECISION_RESPONSE_BYTES) {
+        throw new DecisionShadowError('Decision-1 response exceeds the size limit.');
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.byteLength > MAX_DECISION_RESPONSE_BYTES) {
+        throw new DecisionShadowError('Decision-1 response exceeds the size limit.');
+      }
+      return new Response(bytes, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
+    },
+  });
 
   return {
     async classify(state: string): Promise<DecisionShadowReply> {
@@ -186,47 +216,44 @@ export function createDecisionShadowClient(options: {
       }
       if (!options.apiKey) throw new DecisionShadowError('Decision-1 API key is required.', 'key_required');
 
-      let response: Response;
+      let result;
       try {
-        response = await fetcher(url, {
-          method: 'POST',
-          signal: AbortSignal.timeout(DECISION_TIMEOUT_MS),
-          redirect: 'error',
-          headers: {
-            'api-key': options.apiKey,
-            'Content-Type': 'application/json',
-          },
-          body,
-        });
+        const payload = JSON.parse(body) as {
+          model: string;
+          state: string;
+          questions: Record<string, {
+            type: 'choice';
+            instructions: string;
+            criteria: Record<string, string>;
+          }>;
+        };
+        result = await sdk.systemOne(payload, { timeout: DECISION_TIMEOUT_MS });
       } catch (error) {
+        if (error instanceof DecisionShadowError) throw error;
+        if (error instanceof APIError) {
+          if (error.status === 401 || error.status === 403) {
+            throw new DecisionShadowError('Decision-1 API key was rejected.', 'key_required');
+          }
+          if (error.status === 429) throw new DecisionShadowError('Decision-1 is rate limited.', 'rate_limited');
+          if (error.status === 404) throw new DecisionShadowError('Decision-1 route was not found.', 'provider_unavailable');
+          throw new DecisionShadowError('Decision-1 provider is unavailable.');
+        }
         const cause = error && typeof error === 'object' ? (error as { cause?: unknown }).cause : undefined;
+        if (cause instanceof DecisionShadowError) throw cause;
         if ([error, cause].some((value) => value instanceof Error && /redirect/i.test(value.message))) {
           throw new DecisionShadowError('Decision-1 redirect was rejected.', 'redirect_rejected');
         }
-        if (error instanceof DOMException && error.name === 'TimeoutError') {
+        if (error instanceof Error && /timeout/i.test(error.message)) {
           throw new DecisionShadowError('Decision-1 request timed out.', 'timeout');
         }
         throw new DecisionShadowError('Decision-1 request failed before a response was received.');
       }
-      if (!response.ok) {
-        if (response.status === 401 || response.status === 403) {
-          throw new DecisionShadowError('Decision-1 API key was rejected.', 'key_required');
-        }
-        if (response.status === 429) throw new DecisionShadowError('Decision-1 is rate limited.', 'rate_limited');
-        if (response.status === 408 || response.status === 504) {
-          throw new DecisionShadowError('Decision-1 request timed out.', 'timeout');
-        }
-        throw new DecisionShadowError('Decision-1 provider is unavailable.');
-      }
-
-      let payload: unknown;
       try {
-        payload = JSON.parse(await readBoundedText(response)) as unknown;
+        return validateDecisionReply(result, options.model);
       } catch (error) {
         if (error instanceof DecisionShadowError) throw error;
-        throw new DecisionShadowError('Decision-1 response is not valid JSON.');
+        throw new DecisionShadowError('Decision-1 response is invalid.');
       }
-      return validateDecisionReply(payload, options.model);
     },
   };
 }

@@ -142,10 +142,15 @@ export function createFoundryLocalRecognitionStream(
     for (const item of response.output) {
       if (item.type !== 'speechResult') continue;
       for (const segment of item.segments) {
+        if (segment.kind !== 'final' || typeof segment.text !== 'string') continue;
         const text = segment.text.trim();
-        if (segment.kind !== 'final' || !text) continue;
+        if (!text) continue;
         finalCount += 1;
         listeners?.final(text);
+      }
+      if (finalCount === 0 && item.text.trim()) {
+        finalCount += 1;
+        listeners?.final(item.text.trim());
       }
     }
     if (response.finishReason === 'error') throw new Error('Foundry Local recognition failed.');

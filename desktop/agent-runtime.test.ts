@@ -15,10 +15,12 @@ const providerSettings = {
   responsesDeployment: '',
   decisionEndpoint: '',
   decisionDeployment: 'Decision-1',
+  decisionCoverageEnabled: false,
   speechEndpoint: '',
   speechRegion: '',
   speechLocale: 'en-US',
   speechVoice: 'en-US-Harper:MAI-Voice-2-Preview',
+  speechCoachVoice: 'en-US-Sage:MAI-Voice-2-Preview',
 };
 
 function request(interviewId: string, questionCount = 2) {
@@ -57,6 +59,39 @@ function submittedTurn(
   };
 }
 
+function prefetchRequest(
+  prepared: Awaited<ReturnType<AgentRuntime['prepare']>>,
+  afterQuestionId: string,
+  sequence: number,
+) {
+  return {
+    interviewId: prepared.interviewId,
+    bundleRevision: prepared.bundleRevision,
+    evidenceRevision: prepared.evidenceRevision,
+    rubricVersion: prepared.rubricVersion,
+    afterQuestionId,
+    sequence,
+  };
+}
+
+function turnForQuestion(
+  prepared: Awaited<ReturnType<AgentRuntime['prepare']>>,
+  question: NonNullable<Awaited<ReturnType<AgentRuntime['prefetch']>>['question']>,
+  turnId: string,
+  answerVersion: string,
+): SubmittedTurn {
+  return {
+    interviewId: prepared.interviewId,
+    turnId,
+    question: { id: question.id, text: question.text },
+    rubric: question.anchors,
+    committedAnswer: { version: answerVersion, text: 'I led a team and delivered the result.' },
+    evidenceRevision: prepared.evidenceRevision,
+    bundleRevision: prepared.bundleRevision,
+    rubricVersion: prepared.rubricVersion,
+  };
+}
+
 async function setupRuntime(options: {
   responses?: ResponsesAdapter;
 } = {}) {
@@ -77,7 +112,7 @@ async function setupRuntime(options: {
 }
 
 describe('agent runtime acceptance', () => {
-  it('sends both finishing skills for all operations and preserves protected output fields', async () => {
+  it('sends the licensed finishing skill for all operations and preserves protected output fields', async () => {
     const prompts: ResponsesRequest[] = [];
     const fixture = createFixtureResponsesAdapter();
     const responses: ResponsesAdapter = {
@@ -98,7 +133,7 @@ describe('agent runtime acceptance', () => {
         ...request('finishing-skills', 2),
         approvedDomains: ['example.com'],
       });
-      expect(prepared.questions).toHaveLength(2);
+      expect(prepared.questions).toHaveLength(1);
       expect(prepared.questions[0].id).toBe('project-led');
       expect(prepared.questions[0].anchors[0].id).toBe('q1-context');
 
@@ -127,12 +162,14 @@ describe('agent runtime acceptance', () => {
         'review',
       ]));
       for (const prompt of prompts) {
-        expect(prompt.instructions).toContain('Write short, direct sentences.');
-        expect(prompt.instructions).toContain('Keep technical terms the reader needs.');
+        expect(prompt.instructions).toContain('Read each sentence in the voice of the announcer');
+        expect(prompt.instructions).toContain('Write plain English that a smart reader outside your field understands on one read.');
         expect(prompt.instructions).toContain(
           'Keep exact quotes, source excerpts, citations, IDs, numeric claims, ratings, and scoring decisions unchanged.',
         );
-        expect(prompt.instructions).toContain('Return the existing JSON shape.');
+        expect(prompt.instructions).toContain('Keep the existing JSON shape and scoring fields.');
+        expect(prompt.instructions).not.toContain('python scripts/cya_scan.py');
+        expect(prompt.instructions).toContain('Do not execute commands, load tools, or access the filesystem from prose.');
       }
 
       const observation = reviewed!.observations.find(({ anchorId }) => anchorId === 'q1-context');
@@ -187,7 +224,7 @@ describe('agent runtime acceptance', () => {
         ...request('legacy-profile'),
         approvedDomains: ['example.com'],
       });
-      expect(prepared.questions).toHaveLength(2);
+      expect(prepared.questions).toHaveLength(1);
       expect(prepared.sourceStatus).toBe('general_only');
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -291,8 +328,12 @@ describe('agent runtime acceptance', () => {
       releaseProbe();
       await probeResolved;
       await new Promise<void>((resolve) => setImmediate(resolve));
+      const prefetched = await runtime.prefetch(
+        prefetchRequest(prepared, prepared.questions[0].id, 1),
+      );
+      expect(prefetched.status).toBe('completed');
       const nextReply = await runtime.submitTurn(
-        submittedTurn(prepared, 1, 'next-base-turn', 'next-base-answer'),
+        turnForQuestion(prepared, prefetched.question!, 'next-base-turn', 'next-base-answer'),
       );
       expect(nextReply.status).toBe('completed');
       expect(nextReply.key.turnId).toBe('next-base-turn');
@@ -377,7 +418,8 @@ describe('agent runtime acceptance', () => {
       const lateReplyPromise = runtime.submitTurn(firstTurn);
       await Promise.all([firstProbeStarted, coachStarted]);
 
-      const secondTurn = submittedTurn(prepared, 1, 'late-turn-two', 'late-answer-two');
+      const next = await runtime.prefetch(prefetchRequest(prepared, prepared.questions[0].id, 1));
+      const secondTurn = turnForQuestion(prepared, next.question!, 'late-turn-two', 'late-answer-two');
       const secondReply = await runtime.submitTurn(secondTurn);
       expect(secondReply.status).toBe('completed');
       releaseFirstProbe();
@@ -406,6 +448,321 @@ describe('agent runtime acceptance', () => {
     } finally {
       releaseFirstProbe();
       releaseCoach();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('prefetches before submission, reuses one in-flight generation, and inserts a probe before the buffer', async () => {
+    const fixture = createFixtureResponsesAdapter({ prefetchDelayMs: 80 });
+    const requests: ResponsesRequest[] = [];
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        requests.push(input);
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('buffer-interview', 1));
+      const first = prefetchRequest(prepared, prepared.questions[0].id, 1);
+      const parallel = runtime.prefetch(first);
+      const reused = runtime.prefetch(first);
+      const [firstReply, reusedReply] = await Promise.all([parallel, reused]);
+      expect(firstReply.status).toBe('completed');
+      expect(reusedReply).toEqual(firstReply);
+      expect(requests.filter(({ operation }) => operation === 'prepare')).toHaveLength(2);
+
+      const probe = await runtime.submitTurn(submittedTurn(prepared, 0, 'buffer-turn', 'buffer-answer'));
+      expect(probe.followUp).not.toBeNull();
+      const followUp: SubmittedTurn = {
+        ...submittedTurn(prepared, 0, 'buffer-follow-up', 'buffer-follow-up-answer'),
+        question: { id: 'followup-buffer-turn', text: probe.followUp!.text },
+        rubric: [prepared.questions[0].anchors.find(({ id }) => id === probe.followUp!.anchorId)!],
+      };
+      const followUpReply = await runtime.submitTurn(followUp);
+      expect(followUpReply.status).toBe('completed');
+      expect(followUpReply.followUp).toBeNull();
+      const next = turnForQuestion(prepared, firstReply.question!, 'buffer-base-two', 'buffer-base-two-answer');
+      await expect(runtime.submitTurn(next)).resolves.toMatchObject({ status: 'completed' });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refills through the fixed fixture questions and generates unique questions beyond them', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    const responses: ResponsesAdapter = {
+      create: async (input) => input.operation === 'proposeProbe'
+        ? { outputText: JSON.stringify({ followUp: null }), providerVersion: 'fixture-v1' }
+        : fixture.create(input),
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('refill-interview', 1));
+      let current = prepared.questions[0];
+      const generated = [current];
+      for (let sequence = 1; sequence <= 4; sequence += 1) {
+        const reply = await runtime.prefetch(prefetchRequest(prepared, current.id, sequence));
+        expect(reply.status).toBe('completed');
+        expect(reply.rubricVersion).toBe(prepared.rubricVersion);
+        expect(reply.question).not.toBeNull();
+        generated.push(reply.question!);
+        await runtime.submitTurn(turnForQuestion(
+          prepared,
+          current,
+          `refill-turn-${sequence}`,
+          `refill-answer-${sequence}`,
+        ));
+        current = reply.question!;
+      }
+      expect(new Set(generated.map(({ id }) => id)).size).toBe(5);
+      expect(new Set(generated.map(({ text }) => text.trim().toLowerCase())).size).toBe(5);
+      expect(generated[3].id).toBe('extended-question-1');
+      expect(generated[4].id).toBe('extended-question-2');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not append duplicate generated IDs or text and permits a clean retry', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    let duplicates = true;
+    let prepareCalls = 0;
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        const reply = await fixture.create(input);
+        if (input.operation !== 'prepare') return reply;
+        prepareCalls += 1;
+        if (prepareCalls > 1 && duplicates) {
+          duplicates = false;
+          const output = JSON.parse(reply.outputText) as { questions: { id: string; text: string }[] };
+          output.questions[0].id = 'project-led';
+          output.questions[0].text = 'Tell me about a project you led from start to finish.';
+          return { ...reply, outputText: JSON.stringify(output) };
+        }
+        return reply;
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('duplicate-prefetch', 1));
+      const failed = await runtime.prefetch(prefetchRequest(prepared, prepared.questions[0].id, 1));
+      expect(failed.status).toBe('failed');
+      expect(failed.question).toBeNull();
+      const retry = await runtime.prefetch(prefetchRequest(prepared, prepared.questions[0].id, 2));
+      expect(retry.status).toBe('completed');
+      expect(retry.question?.id).toBe('trade-off');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('stales cancelled generation and allows a restarted prefetch without a double append', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const entered = new Promise<void>((resolve) => { started = resolve; });
+    let first = true;
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        if (input.operation === 'prepare'
+          && Array.isArray((JSON.parse(input.input) as { previousQuestions?: unknown[] }).previousQuestions)
+          && (JSON.parse(input.input) as { previousQuestions: unknown[] }).previousQuestions.length
+          && first) {
+          first = false;
+          started();
+          await gate;
+        }
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('cancel-prefetch', 1));
+      const requestOne = prefetchRequest(prepared, prepared.questions[0].id, 1);
+      const pending = runtime.prefetch(requestOne);
+      await entered;
+      expect(runtime.cancelPrefetch({
+        interviewId: prepared.interviewId,
+        bundleRevision: prepared.bundleRevision,
+        evidenceRevision: prepared.evidenceRevision,
+        rubricVersion: prepared.rubricVersion,
+        sequence: 1,
+      })).toEqual({ interviewId: prepared.interviewId, sequence: 1, cancelled: true });
+      release();
+      expect(await pending).toMatchObject({ sequence: 1, status: 'stale', question: null });
+      const restarted = await runtime.prefetch(prefetchRequest(prepared, prepared.questions[0].id, 2));
+      expect(restarted.status).toBe('completed');
+      expect(restarted.question?.id).toBe('trade-off');
+    } finally {
+      release();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('discards in-flight generation when the interview ends', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const entered = new Promise<void>((resolve) => { started = resolve; });
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        if (input.operation === 'prepare'
+          && Array.isArray((JSON.parse(input.input) as { previousQuestions?: unknown[] }).previousQuestions)) {
+          started();
+          await gate;
+        }
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('ended-prefetch', 1));
+      const pending = runtime.prefetch(prefetchRequest(prepared, prepared.questions[0].id, 1));
+      await entered;
+      runtime.closeInterview(prepared.interviewId);
+      release();
+      expect(await pending).toMatchObject({ status: 'stale', question: null });
+      await expect(runtime.prefetch(prefetchRequest(prepared, prepared.questions[0].id, 2)))
+        .resolves.toMatchObject({ status: 'stale', question: null });
+    } finally {
+      release();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('restores exact questions and registers Coach work without another prepare call', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    const operationCounts = new Map<string, number>();
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        operationCounts.set(input.operation, (operationCounts.get(input.operation) ?? 0) + 1);
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('restore-interview', 1));
+      const next = await runtime.prefetch(prefetchRequest(prepared, prepared.questions[0].id, 1));
+      const answered = submittedTurn(prepared, 0, 'restore-turn', 'restore-answer');
+      await runtime.submitTurn(answered);
+      const prepareCount = operationCounts.get('prepare');
+      runtime.closeInterview(prepared.interviewId);
+
+      const restoreRequest = {
+        ...request(prepared.interviewId, 2),
+        restore: {
+          bundleRevision: prepared.bundleRevision,
+          evidenceRevision: prepared.evidenceRevision,
+          rubricVersion: prepared.rubricVersion,
+          questions: [prepared.questions[0], next.question!],
+          answeredTurns: [answered],
+          nextQuestionIndex: 1,
+          roleBrief: prepared.roleBrief,
+          sourceCount: prepared.sourceCount,
+          sourceStatus: prepared.sourceStatus,
+          warnings: prepared.warnings,
+        },
+      };
+      const restored = await runtime.prepare(restoreRequest);
+      expect(restored.questions.map(({ id }) => id)).toEqual([
+        prepared.questions[0].id,
+        next.question!.id,
+      ]);
+      expect(operationCounts.get('prepare')).toBe(prepareCount);
+      expect(runtime.coachDiagnosticsForMain(prepared.interviewId)).toHaveLength(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('coalesces duplicate submit transport retries and rejects conflicting payloads', async () => {
+    const fixture = createFixtureResponsesAdapter({ probeDelayMs: 80 });
+    let probes = 0;
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        if (input.operation === 'proposeProbe') probes += 1;
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('retry-interview', 1));
+      const turn = submittedTurn(prepared, 0, 'retry-turn', 'retry-answer');
+      const [first, second] = await Promise.all([
+        runtime.submitTurn(turn),
+        runtime.submitTurn(turn),
+      ]);
+      expect(second).toEqual(first);
+      expect(probes).toBe(1);
+      await expect(runtime.submitTurn({
+        ...turn,
+        committedAnswer: { ...turn.committedAnswer, text: 'A conflicting answer.' },
+      })).rejects.toThrow('conflicts');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('binds Coach coverage fallback to the accepted turn identity', async () => {
+    const { root, runtime } = await setupRuntime();
+    try {
+      const prepared = await runtime.prepare(request('coverage-fallback', 1));
+      const turn = submittedTurn(prepared, 0, 'coverage-turn', 'coverage-answer');
+      const accepted = await runtime.submitTurn(turn);
+      expect(accepted.status).toBe('completed');
+      expect(() => runtime.validateCoverageTurn(turn)).not.toThrow();
+      await expect(runtime.coachCoverage(turn)).resolves.toEqual(expect.arrayContaining([
+        prepared.questions[0].anchors[0].id,
+        prepared.questions[0].anchors[1].id,
+        prepared.questions[0].anchors[2].id,
+      ]));
+      expect(() => runtime.validateCoverageTurn({
+        ...turn,
+        committedAnswer: { ...turn.committedAnswer, version: 'wrong-version' },
+      })).toThrow('committed turn');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('answers an explicit Coach aside from only the current question and guide', async () => {
+    const requests: ResponsesRequest[] = [];
+    const fixture = createFixtureResponsesAdapter();
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        requests.push(input);
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('coach-aside', 1));
+      const question = prepared.questions[0];
+      const aside = {
+        interviewId: prepared.interviewId,
+        requestId: 'aside-request',
+        bundleRevision: prepared.bundleRevision,
+        evidenceRevision: prepared.evidenceRevision,
+        rubricVersion: prepared.rubricVersion,
+        question: { id: question.id, text: question.text },
+        rubric: question.anchors,
+        message: 'How much context should I give?',
+      };
+      const reply = await runtime.askCoach(aside);
+      expect(reply.text).toContain('short sentence');
+      const modelInput = requests
+        .map(({ input }) => input)
+        .find((text) => text.includes('How much context should I give?'));
+      expect(modelInput).toContain(question.text);
+      expect(modelInput).toContain(question.anchors[0].coveredWhen);
+      expect(modelInput).not.toContain('committedAnswer');
+      expect(modelInput).not.toContain('privateExcerpts');
+      runtime.closeInterview(prepared.interviewId);
+      await expect(runtime.askCoach(aside)).rejects.toThrow('stale');
+    } finally {
       await rm(root, { recursive: true, force: true });
     }
   });

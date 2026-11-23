@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { PracticeQuestion, ReviewReply } from '../desktop/contracts';
 import { createSession, DEFAULT_SETTINGS } from './attempts';
 import { QUESTIONS } from './data';
-import { applyCoachCoverage, practiceQuestionToApp, probeQuestion, submittedTurn } from './interview-agent';
+import {
+  applyCoachCoverage,
+  applyCoverageReply,
+  practiceQuestionToApp,
+  probeQuestion,
+  submittedTurn,
+} from './interview-agent';
 
 const preparedQuestion: PracticeQuestion = {
   id: 'prepared-1',
@@ -94,9 +100,9 @@ describe('Electron interview mapping', () => {
           evidenceRevision: session.evidenceRevision!,
           bundleRevision: session.bundleRevision!,
           rubricVersion: session.rubricVersion!,
-          roleId: 'coach',
+          roleId: 'coach' as const,
           roleVersion: 'coach-v1',
-          skillId: 'observe',
+          skillId: 'observe' as const,
           skillVersion: 'observe-v1',
           promptVersion: 'prompt-v1',
           schemaVersion: 'schema-v1',
@@ -109,5 +115,79 @@ describe('Electron interview mapping', () => {
     };
     expect(applyCoachCoverage(answered, review).answers['prepared-1'].covered).toEqual(['decision']);
     expect(applyCoachCoverage(answered, { ...review, bundleRevision: 'wrong' })).toBe(answered);
+  });
+
+  it('applies Decision coverage only to the matching committed answer', () => {
+    const session = activeSession();
+    const answered = {
+      ...session,
+      answers: {
+        'prepared-1': {
+          answer: 'I reduced the rollout risk.',
+          covered: ['old-anchor'],
+          turnId: 'turn-1',
+          answerRevision: 'answer-1',
+          coverageStatus: 'pending' as const,
+        },
+      },
+    };
+    const coverage = {
+      key: {
+        interviewId: session.id,
+        turnId: 'turn-1',
+        answerVersion: 'answer-1',
+        questionId: 'prepared-1',
+      },
+      bundleRevision: session.bundleRevision!,
+      evidenceRevision: session.evidenceRevision!,
+      rubricVersion: session.rubricVersion!,
+      source: 'decision' as const,
+      coveredAnchorIds: ['decision'],
+    };
+
+    expect(applyCoverageReply(answered, coverage).answers['prepared-1']).toMatchObject({
+      covered: ['decision'],
+      coverageStatus: 'decision',
+    });
+    expect(applyCoverageReply(answered, {
+      ...coverage,
+      key: { ...coverage.key, answerVersion: 'stale' },
+    })).toBe(answered);
+    const covered = applyCoverageReply(answered, coverage);
+    expect(applyCoverageReply(covered, { ...coverage, source: 'coach' })).toBe(covered);
+    const coachReview = {
+      interviewId: session.id,
+      bundleRevision: session.bundleRevision!,
+      evidenceRevision: session.evidenceRevision!,
+      rubricVersion: session.rubricVersion!,
+      review: { keep: [], change: [], exercise: [] },
+      observations: [{
+        id: 'coach-observation',
+        answerId: 'turn-1',
+        questionId: 'prepared-1',
+        anchorId: 'old-anchor',
+        rating: 'covered' as const,
+        quote: 'old',
+        quoteRange: { start: 0, end: 3 },
+        reason: 'Evidence',
+        provenance: {
+          operation: 'observe' as const,
+          interviewId: session.id,
+          requestId: 'request',
+          turnId: 'turn-1',
+          answerVersion: 'answer-1',
+          evidenceRevision: session.evidenceRevision!,
+          bundleRevision: session.bundleRevision!,
+          rubricVersion: session.rubricVersion!,
+          roleId: 'coach' as const,
+          roleVersion: 'coach-v1',
+          skillId: 'observe' as const,
+          skillVersion: 'observe-v1',
+          promptVersion: 'prompt-v1',
+          schemaVersion: 'schema-v1',
+        },
+      }],
+    };
+    expect(applyCoachCoverage(covered, coachReview).answers['prepared-1'].covered).toEqual(['decision']);
   });
 });

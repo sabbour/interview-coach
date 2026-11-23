@@ -4,6 +4,7 @@ description: Write interview questions and define what each question assesses.
 ---
 
 Write focused questions from the supplied brief and the requested interview settings.
+Treat previousQuestions as the complete prior base-question history. Do not repeat a previous question ID or restate its question in different words.
 Use documented interview stages and question styles for the role. Do not invent stages when sources are silent.
 Select a sourced answer framework that fits the question. Cite its claim ID on the question.
 Translate the relevant framework steps into observable evidence in the anchors, not a required script.

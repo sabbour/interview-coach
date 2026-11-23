@@ -1,5 +1,5 @@
 import { QUESTIONS, type Question } from './data';
-import type { ProviderSettings } from '../desktop/contracts';
+import type { PrepareReply, ProviderSettings } from '../desktop/contracts';
 
 export type Packet = {
   name: string;
@@ -12,12 +12,14 @@ export type AnswerResult = {
   covered: string[];
   turnId?: string;
   answerRevision?: string;
+  coverageStatus?: 'pending' | 'decision' | 'coach' | 'unavailable';
 };
 
 export type Character = 'supportive' | 'neutral' | 'challenging';
 
 export type InterviewSettings = {
-  voiceURI: string;
+  interviewerVoiceURI: string;
+  coachVoiceURI: string;
   character: Character;
   cueSoundsEnabled: boolean;
 };
@@ -41,15 +43,22 @@ export type InterviewSession = {
   backend?: 'fixture' | 'foundry';
   agentWarning?: string;
   providerSettings?: ProviderSettings;
+  dynamicQuestions?: boolean;
+  roleBrief?: PrepareReply['roleBrief'];
+  sourceCount?: number;
+  sourceStatus?: PrepareReply['sourceStatus'];
+  agentWarnings?: PrepareReply['warnings'];
+  sampleMode?: boolean;
 };
 
 export type SavedAttempt = InterviewSession & {
-  schemaVersion: 1;
+  schemaVersion: 2;
   updatedAt: number;
 };
 
 export const DEFAULT_SETTINGS: InterviewSettings = {
-  voiceURI: '',
+  interviewerVoiceURI: '',
+  coachVoiceURI: '',
   character: 'supportive',
   cueSoundsEnabled: true,
 };
@@ -57,6 +66,36 @@ export const DEFAULT_SETTINGS: InterviewSettings = {
 const DATABASE_NAME = 'interview-coach';
 const DATABASE_VERSION = 1;
 const STORE_NAME = 'attempts';
+const characters: Character[] = ['supportive', 'neutral', 'challenging'];
+
+export function normalizeInterviewSettings(value: unknown): InterviewSettings {
+  if (!value || typeof value !== 'object') return { ...DEFAULT_SETTINGS };
+  const settings = value as Partial<InterviewSettings> & { voiceURI?: unknown };
+  const legacyVoiceURI = typeof settings.voiceURI === 'string' ? settings.voiceURI : '';
+  return {
+    interviewerVoiceURI: typeof settings.interviewerVoiceURI === 'string'
+      ? settings.interviewerVoiceURI
+      : legacyVoiceURI,
+    coachVoiceURI: typeof settings.coachVoiceURI === 'string'
+      ? settings.coachVoiceURI
+      : '',
+    character: characters.includes(settings.character as Character)
+      ? settings.character as Character
+      : DEFAULT_SETTINGS.character,
+    cueSoundsEnabled: typeof settings.cueSoundsEnabled === 'boolean'
+      ? settings.cueSoundsEnabled
+      : DEFAULT_SETTINGS.cueSoundsEnabled,
+  };
+}
+
+export function migrateSavedAttempt(value: unknown): SavedAttempt {
+  const attempt = value as InterviewSession & { updatedAt: number; schemaVersion?: number };
+  return {
+    ...attempt,
+    settings: normalizeInterviewSettings(attempt.settings),
+    schemaVersion: 2,
+  };
+}
 
 export function createAttemptId() {
   return crypto.randomUUID();
@@ -80,7 +119,7 @@ export function createSession(
     currentIndex: 0,
     answers: {},
     draft: '',
-    settings: { ...settings },
+    settings: normalizeInterviewSettings(settings),
     createdAt: Date.now(),
   };
 }
@@ -89,7 +128,8 @@ export function toSavedAttempt(session: InterviewSession, draft: string): SavedA
   return {
     ...session,
     draft,
-    schemaVersion: 1,
+    settings: normalizeInterviewSettings(session.settings),
+    schemaVersion: 2,
     updatedAt: Date.now(),
   };
 }
@@ -142,7 +182,7 @@ export async function listAttempts(): Promise<SavedAttempt[]> {
       const request = transaction.objectStore(STORE_NAME).getAll();
       let attempts: SavedAttempt[] = [];
       request.onsuccess = () => {
-        attempts = request.result;
+        attempts = request.result.map(migrateSavedAttempt);
       };
       request.onerror = () => reject(request.error ?? new Error('Could not read saved interviews.'));
       transaction.oncomplete = () => {

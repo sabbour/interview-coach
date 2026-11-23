@@ -5,7 +5,7 @@ import type {
   SpeechCaptureSession,
 } from '../desktop/contracts';
 import { appendDictationText } from './dictation';
-import { createDesktopCaptureLifecycle } from './speech-capture';
+import { createDesktopCaptureLifecycle, isCompletedEmptyCapture } from './speech-capture';
 
 function createCaptureStub() {
   const listeners = new Set<(event: SpeechCaptureEvent) => void>();
@@ -18,6 +18,7 @@ function createCaptureStub() {
       { sequence: 0, text: 'first segment' },
       { sequence: 1, text: 'second segment' },
     ],
+    input: { frames: 2, bytes: 4, nonSilentFrames: 1 },
   };
   const session: SpeechCaptureSession = {
     onEvent: (listener) => {
@@ -33,7 +34,12 @@ function createCaptureStub() {
     }),
     cancel: vi.fn(async () => {
       calls.push('cancel');
-      return { status: 'cancelled' as const, text: '', segments: [] };
+      return {
+        status: 'cancelled' as const,
+        text: '',
+        segments: [],
+        input: { frames: 2, bytes: 4, nonSilentFrames: 0 },
+      };
     }),
   };
   return {
@@ -51,6 +57,28 @@ function createCaptureStub() {
 }
 
 describe('Home and call speech capture lifecycle', () => {
+  it('identifies completed captures that contain no speech', () => {
+    expect(isCompletedEmptyCapture({
+      status: 'completed',
+      text: '   ',
+      segments: [],
+      input: { frames: 2, bytes: 4, nonSilentFrames: 0 },
+    })).toBe(true);
+    expect(isCompletedEmptyCapture({
+      status: 'completed',
+      text: 'Captured words',
+      segments: [{ sequence: 0, text: 'Captured words' }],
+      input: { frames: 2, bytes: 4, nonSilentFrames: 2 },
+    })).toBe(false);
+    expect(isCompletedEmptyCapture({
+      status: 'deadline',
+      text: '',
+      segments: [],
+      input: { frames: 2, bytes: 4, nonSilentFrames: 1 },
+    })).toBe(false);
+    expect(isCompletedEmptyCapture(null)).toBe(false);
+  });
+
   it('orders frames, appends final segments to typed text, then drains before finishing', async () => {
     const stub = createCaptureStub();
     let draft = 'Typed before dictation.';
@@ -107,7 +135,7 @@ describe('Home and call speech capture lifecycle', () => {
       onError,
     });
     await expect(lifecycle.start()).rejects.toThrow('device denied');
-    expect(onError).toHaveBeenCalledWith('Speech capture could not start. Type your answer instead.');
+    expect(onError).toHaveBeenCalledWith('The microphone could not start. Check the selected microphone, then retry.');
     expect(lifecycle.isActive()).toBe(false);
   });
 });

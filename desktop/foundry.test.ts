@@ -1,6 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { ResponsesRequest } from '@agent-core';
-import { createFoundryAdapters } from './foundry';
+import {
+  completedOutputText, createFoundryAdapters, normalizeFoundryEndpoint,
+  testFoundryResponsesConnection, unwrapJsonCodeFence,
+} from './foundry';
+import { setupSchema } from './setup-chat';
+import {
+  createSetupFailureLog, SETUP_LOG_MAX_BYTES, setupHttpSummary, setupResponseSummary,
+  type FoundrySetupFailure,
+} from './foundry-setup-log';
 
 const request: ResponsesRequest = {
   operation: 'prepare',
@@ -34,6 +45,330 @@ const request: ResponsesRequest = {
 };
 
 describe('Foundry Responses adapter', () => {
+  it('uses non-empty top-level text, then falls back to nested message text', () => {
+    const reject = vi.fn();
+    expect(completedOutputText({
+      status: 'completed',
+      output_text: ' \n ',
+      output: [{
+        type: 'output_message',
+        content: [{ type: 'text', text: ' nested reply \n' }],
+      }],
+    }, reject)).toBe(' nested reply \n');
+    expect(reject).not.toHaveBeenCalled();
+    expect(completedOutputText({
+      status: 'completed',
+      output_text: ' top-level reply ',
+      output: [],
+    })).toBe(' top-level reply ');
+  });
+
+  it('retries once only after HTTP 200 completed empty output', async () => {
+    let calls = 0;
+    const fetch = vi.fn(async () => {
+      calls += 1;
+      return new Response(JSON.stringify(calls === 1
+        ? { status: 'completed', output: [] }
+        : { status: 'completed', output_text: JSON.stringify({
+          kind: 'question', message: 'What type?', choices: ['Technical'],
+          optional: false, role: '', interviewType: '',
+        }) }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof globalThis.fetch;
+    await expect(createFoundryAdapters({
+      endpoint: 'https://resource.services.ai.azure.com',
+      deployment: 'test-model',
+      apiKey: 'test-key',
+      fetch,
+    }).setup([{ role: 'user', text: 'Engineer' }])).resolves.toMatchObject({ kind: 'question' });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [{ status: 'completed', output: [] }, 'output_empty'],
+    [{ status: 'completed', output: [{ type: 'message', content: [
+      { type: 'output_text', text: ' \n ' },
+    ] }] }, 'empty_output_text'],
+    [{ status: 'completed', output: [{ type: 'reasoning' }] }, 'output_text_missing'],
+  ] as const)('reports empty output as %s', (payload, expected) => {
+    const reject = vi.fn();
+    expect(completedOutputText(payload, reject)).toBeNull();
+    expect(reject).toHaveBeenCalledWith(expected);
+  });
+
+  it('unwraps one complete JSON fence and rejects oversized or surrounded output', () => {
+    expect(unwrapJsonCodeFence('\uFEFF ```json\n {"ok":true} \n``` ')).toBe('{"ok":true}');
+    expect(unwrapJsonCodeFence('{"ok":true}')).toBe('{"ok":true}');
+    expect(() => unwrapJsonCodeFence('```json\n{"ok":true}\n``` trailing')).toThrow();
+    expect(() => unwrapJsonCodeFence('```json\n``` ```json\n```')).toThrow();
+    expect(() => unwrapJsonCodeFence('x'.repeat(32_001))).toThrow();
+  });
+
+  it('tests the connection with a parsed synthetic JSON reply', async () => {
+    let body: Record<string, unknown> | undefined;
+    const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({
+        status: 'completed',
+        output_text: '```json\n{"ok":true}\n```',
+      }), { headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof globalThis.fetch;
+    await testFoundryResponsesConnection({
+      endpoint: 'https://resource.services.ai.azure.com',
+      deployment: 'test-model',
+      apiKey: 'test-key',
+      fetch,
+    });
+    expect(body).toMatchObject({
+      store: false,
+      instructions: expect.stringContaining('{"ok":true}'),
+      input: 'Synthetic connection test.',
+      max_output_tokens: 32,
+    });
+    expect(body?.text).toBeUndefined();
+    await expect(testFoundryResponsesConnection({
+      endpoint: 'https://resource.services.ai.azure.com',
+      deployment: 'test-model',
+      apiKey: 'test-key',
+      fetch: vi.fn(async () => new Response(JSON.stringify({
+        status: 'completed', output: [],
+      }), { headers: { 'content-type': 'application/json' } })) as unknown as typeof globalThis.fetch,
+    })).rejects.toMatchObject({ reason: 'incomplete_output' });
+  });
+
+  it.each([
+    [{ object: 'response', output: [{ type: 'message', status: 'completed', role: 'assistant',
+      content: [{ type: 'output_text', text: 'private-reply', annotations: [] }] }] }, 'output', 'response_status_missing'],
+    [{ status: null, output_text: 'private-reply' }, 'output', 'response_status_null'],
+    [{ status: 'failed', error: { code: 'server_error', message: 'private-provider-detail' },
+      output_text: 'private-reply' }, 'output', 'response_not_completed'],
+    [{ status: 'incomplete', incomplete_details: { reason: 'content_filter' },
+      output_text: 'private-reply' }, 'output', 'response_incomplete'],
+    [{ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+      output_text: 'private-reply' }, 'output', 'token_limit'],
+    [{ status: 'completed', output_text: '', output: [{ type: 'message', status: 'completed',
+      content: [{ type: 'output_text', text: 'private-reply' }] }] }, 'json', 'invalid_json'],
+    [{ status: 'completed' }, 'output', 'output_missing'],
+    [{ status: 'completed', output: [] }, 'output', 'output_empty'],
+    [{ status: 'completed', output: [{ type: 'message', status: 'completed',
+      content: [{ type: 'refusal', refusal: 'private-refusal' }] }] }, 'output', 'refusal'],
+    [{ object: 'response', status: 'completed', output: [{ type: 'output_message', status: 'completed',
+      content: [{ type: 'output_text', text: 'private-reply' }] }] }, 'json', 'invalid_json'],
+    [{ status: 'completed', output_text: 'private-invalid-json' }, 'json', 'invalid_json'],
+    [{ status: 'completed', output_text: '{"kind":"private-invalid-schema"}' }, 'schema', 'invalid_schema'],
+  ])('logs the exact rejected Setup branch without payload text: %s', async (payload, stage, reason) => {
+    const entries: FoundrySetupFailure[] = [];
+    const fetch = vi.fn(async () => new Response(JSON.stringify(payload), {
+      status: 201, headers: { 'content-type': 'application/json', 'apim-request-id': '08949aa7-64eb-47d9-b285-9540b08526ef' },
+    })) as unknown as typeof globalThis.fetch;
+    const adapters = createFoundryAdapters({
+      endpoint: 'https://resource.services.ai.azure.com', deployment: 'private-deployment',
+      apiKey: 'private-key', fetch, setupFailureLog: (entry) => entries.push(entry),
+    });
+    await expect(adapters.setup([{ role: 'user', text: 'private-interview-draft' }])).rejects.toMatchObject({
+      code: 'provider_unavailable',
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      timestamp: expect.any(String), stage, reason,
+      http: { status: 201, requestId: '08949aa7-64eb-47d9-b285-9540b08526ef' },
+    });
+    expect(JSON.stringify(entries)).not.toContain('private');
+    expect(JSON.stringify(entries)).not.toContain('resource.services.ai.azure.com');
+    if (stage === 'schema') expect(entries[0].replyShape).toMatchObject({
+      kind: 'other', missingFields: ['message', 'choices', 'optional', 'role', 'interviewType'],
+    });
+  });
+
+  it('records HTTP errors, decode errors, and transport failures once with safe provider detail', async () => {
+    for (const [response, reason, httpStatus] of [
+      [() => new Response(JSON.stringify({ error: {
+        code: 'invalid_value', param: 'text.format',
+        message: 'Unsupported text.format. private-key https://private.example/private-draft',
+      } }), { status: 400, headers: { 'content-type': 'application/json',
+        'x-request-id': '08949aa7-64eb-47d9-b285-9540b08526ef' } }), 'request_failed', 400],
+      [() => new Response('private-malformed-body', { status: 200,
+        headers: { 'content-type': 'application/json' } }), 'response_decode_failed', 200],
+      [() => { throw new TypeError('private-transport-error'); }, 'transport_failed', null],
+      [() => { throw new DOMException('private-timeout-error', 'AbortError'); }, 'timeout', null],
+    ] as const) {
+      const entries: FoundrySetupFailure[] = [];
+      const fetch = vi.fn(async () => response()) as unknown as typeof globalThis.fetch;
+      const adapters = createFoundryAdapters({
+        endpoint: 'https://resource.services.ai.azure.com', deployment: 'test', apiKey: 'private-key', fetch,
+        setupFailureLog: (entry) => entries.push(entry),
+      });
+      await expect(adapters.setup([{ role: 'user', text: 'private-draft' }])).rejects.toBeInstanceOf(Error);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({ stage: 'request', reason, http: { status: httpStatus } });
+      if (httpStatus === 400) expect(entries[0].http.providerError).toMatchObject({
+        code: 'invalid_value', parameter: 'text.format', detailCategories: ['unsupported_parameter', 'format'],
+        messageLength: expect.any(Number),
+      });
+      if (httpStatus === null) expect(entries[0].transport).toMatchObject({
+        name: reason === 'timeout' ? 'APIConnectionTimeoutError' : 'APIConnectionError',
+      });
+      expect(JSON.stringify(entries)).not.toContain('private');
+    }
+  });
+
+  it('logs multipart structure and redacts a request ID that matches a credential', async () => {
+    const requestId = '08949aa7-64eb-47d9-b285-9540b08526ef';
+    const entries: FoundrySetupFailure[] = [];
+    const fetch = vi.fn(async () => new Response(JSON.stringify({
+      object: 'response', status: 'incomplete', incomplete_details: { reason: 'content_filter' },
+      output: [
+        { type: 'reasoning', status: 'completed' },
+        { type: 'message', role: 'assistant', status: 'incomplete', content: [
+          { type: 'output_text', text: 'private-part-one' },
+          { type: 'output_text', text: 'private-part-two' },
+          { type: 'refusal', refusal: 'private-refusal' },
+        ] },
+      ],
+    }), { headers: { 'content-type': 'application/json', 'x-request-id': requestId } })) as unknown as typeof globalThis.fetch;
+    await expect(createFoundryAdapters({
+      endpoint: 'https://resource.services.ai.azure.com', deployment: 'test', apiKey: requestId, fetch,
+      setupFailureLog: (entry) => entries.push(entry),
+    }).setup([{ role: 'user', text: 'private-draft' }])).rejects.toMatchObject({ reason: 'incomplete_output' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      reason: 'response_incomplete', http: { requestId: null },
+      response: { status: 'incomplete', incompleteReason: 'content_filter', outputCount: 2, outputPresent: true,
+        outputItems: [
+          { type: 'reasoning', status: 'completed' },
+          { type: 'message', status: 'incomplete', contentCount: 3, content: [
+            { type: 'output_text', textLength: 16 },
+            { type: 'output_text', textLength: 16 },
+            { type: 'refusal', refusalLength: 15 },
+          ] },
+        ] },
+    });
+    expect(JSON.stringify(entries)).not.toContain('private');
+    expect(JSON.stringify(entries)).not.toContain(requestId);
+  });
+
+  it('bounds nested summaries and omits unknown fields, states, identifiers, and content', () => {
+    const summary = setupResponseSummary({
+      status: 'private-state', privateField: 'private-data',
+      error: { code: 'private-code', param: 'private-param', message: 'private-message' },
+      output: Array.from({ length: 22 }, () => ({
+        type: 'private-type', status: 'private-state', role: 'private-role', phase: 'private-phase',
+        content: Array.from({ length: 12 }, () => ({ type: 'private-type', text: 'private-reply', refusal: 'private-refusal' })),
+      })),
+    });
+    expect(summary).toMatchObject({
+      status: 'other', outputCount: 22, omittedOutputCount: 2,
+      outputItems: expect.arrayContaining([expect.objectContaining({
+        type: 'other', contentCount: 12, omittedContentCount: 2,
+      })]),
+    });
+    expect(JSON.stringify(summary)).not.toContain('private');
+    expect(setupHttpSummary(400, 'private-request-id')).toMatchObject({ requestId: null, requestIdPresent: true });
+  });
+
+  it('writes bounded local records, rotates before the cap, and preserves errors if logging fails', async () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'interview-coach-setup-log-'));
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const filename = path.join(directory, 'foundry-setup-errors.jsonl');
+      const previous = path.join(directory, 'foundry-setup-errors.previous.jsonl');
+      const log = createSetupFailureLog(directory);
+      const entry: FoundrySetupFailure = {
+        timestamp: '2026-11-22T08:00:00.000Z', stage: 'output', reason: 'response_status_missing',
+        http: setupHttpSummary(200), response: setupResponseSummary({ output_text: 'private-reply' }),
+      };
+      log(entry);
+      expect(JSON.parse(readFileSync(filename, 'utf8'))).toEqual(entry);
+      expect(readFileSync(filename, 'utf8')).not.toContain('private');
+      writeFileSync(filename, ' '.repeat(SETUP_LOG_MAX_BYTES));
+      writeFileSync(previous, 'previous');
+      log(entry);
+      expect(statSync(filename).size).toBeLessThanOrEqual(SETUP_LOG_MAX_BYTES);
+      expect(statSync(previous).size).toBe(SETUP_LOG_MAX_BYTES);
+      log(entry);
+      expect(readFileSync(filename, 'utf8').trim().split('\n')).toHaveLength(2);
+      const blockedLog = createSetupFailureLog(filename);
+      blockedLog(entry);
+      blockedLog(entry);
+      expect(consoleError).toHaveBeenCalledTimes(1);
+      const adapters = createFoundryAdapters({
+        endpoint: 'https://resource.services.ai.azure.com', deployment: 'test', apiKey: 'unused-key',
+        fetch: vi.fn(async () => new Response(JSON.stringify({ status: 'completed', output: [] }), {
+          headers: { 'content-type': 'application/json' },
+        })) as unknown as typeof globalThis.fetch,
+        setupFailureLog: () => { throw new Error('private-log-error'); },
+      });
+      await expect(adapters.setup([{ role: 'user', text: 'Engineer' }])).rejects.toMatchObject({
+        reason: 'incomplete_output', message: 'Foundry returned no setup response.',
+      });
+    } finally {
+      consoleError.mockRestore();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    'https://resource.services.ai.azure.com',
+    'https://resource.services.ai.azure.com/api/projects/interview-coach',
+  ])('sends top-level setup instructions and string input at %s', async (endpoint) => {
+    let body: Record<string, unknown> | undefined;
+    const setupFailureLog = vi.fn();
+    const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(body.instructions).toContain(JSON.stringify(setupSchema));
+      expect(body.input).toBe(JSON.stringify([{ role: 'user', text: 'Engineer https://example.com/job' }]));
+      return new Response(JSON.stringify({
+        status: 'completed',
+        output_text: JSON.stringify({
+          kind: 'question', message: 'What type?', choices: ['Technical'],
+          optional: false, role: '', interviewType: '',
+        }),
+      }), { headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof globalThis.fetch;
+    const adapter = createFoundryAdapters({
+      endpoint,
+      deployment: 'test', apiKey: 'secret-key', fetch, setupFailureLog,
+    });
+    const reply = await adapter.setup([{
+      role: 'user', text: 'Engineer https://example.com/job?token=private',
+    }]);
+    expect(reply.kind).toBe('question');
+    expect(body?.store).toBe(false);
+    expect(body?.tools).toBeUndefined();
+    expect(JSON.stringify(body)).not.toContain('private');
+    expect(JSON.stringify(body)).not.toContain('secret-key');
+    expect(body?.text).toBeUndefined();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(setupFailureLog).not.toHaveBeenCalled();
+  });
+
+  it('normalizes resource, project, and full Responses URLs once', () => {
+    const root = normalizeFoundryEndpoint('https://resource.services.ai.azure.com/');
+    const base = normalizeFoundryEndpoint(
+      'https://resource.services.ai.azure.com/openai/v1',
+    );
+    const project = normalizeFoundryEndpoint(
+      'https://resource.services.ai.azure.com/api/projects/interview-coach',
+    );
+    const full = normalizeFoundryEndpoint(
+      'https://resource.services.ai.azure.com/api/projects/interview-coach/openai/v1/responses',
+    );
+    const duplicated = normalizeFoundryEndpoint(
+      'https://resource.services.ai.azure.com/api/projects/interview-coach/openai/v1/openai/v1/responses',
+    );
+    expect(root.pathname).toBe('/openai/v1/responses');
+    expect(base.pathname).toBe('/openai/v1/responses');
+    expect(project.pathname).toBe('/api/projects/interview-coach/openai/v1/responses');
+    expect(base.href).toBe(root.href);
+    expect(full.href).toBe(project.href);
+    expect(duplicated.href).toBe(project.href);
+  });
+
   it('reinforces exact answer quotes for Coach observations', async () => {
     let body: Record<string, unknown> | undefined;
     const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -42,24 +377,24 @@ describe('Foundry Responses adapter', () => {
         status: 'completed',
         output_text: '{}',
         model: 'test-deployment',
-      }));
+      }), { headers: { 'content-type': 'application/json' } });
     }) as unknown as typeof globalThis.fetch;
     const adapters = createFoundryAdapters({
-      endpoint: 'https://resource.cognitiveservices.azure.com',
-      deployment: 'test-deployment',
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'gpt-6.2-sol',
       apiKey: 'test-key',
       fetch,
     });
 
     await adapters.responses.create({ ...request, operation: 'observe' });
 
-    const input = body?.input as { role: string; content: string }[];
-    expect(input[0].content).toContain('copy a short contiguous quote exactly');
-    expect(input[0].content).toContain('Preserve its original case and punctuation');
-    expect(input[0].content).toContain('set quote to null');
+    expect(body?.input).toBe(request.input);
+    expect(body?.instructions).toContain('copy a short contiguous quote exactly');
+    expect(body?.instructions).toContain('Preserve its original case and punctuation');
+    expect(body?.instructions).toContain('set quote to null');
   });
 
-  it('sends strict, non-stored requests and keeps credentials out of the body', async () => {
+  it('sends string input with schema instructions and keeps credentials out of the body', async () => {
     let sent: { url: string; headers: Headers; body: Record<string, unknown> } | undefined;
     const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       sent = {
@@ -70,28 +405,31 @@ describe('Foundry Responses adapter', () => {
       return new Response(JSON.stringify({
         status: 'completed',
         output_text: '{"questions":[]}',
-        model: 'test-deployment',
-      }));
+        model: 'gpt-6.2-sol',
+      }), { headers: { 'content-type': 'application/json' } });
     }) as unknown as typeof globalThis.fetch;
     const adapters = createFoundryAdapters({
-      endpoint: 'https://resource.cognitiveservices.azure.com',
-      deployment: 'test-deployment',
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'gpt-6.2-sol',
       apiKey: 'test-key',
       fetch,
     });
 
     await expect(adapters.responses.create(request)).resolves.toEqual({
       outputText: '{"questions":[]}',
-      providerVersion: 'test-deployment',
+      providerVersion: 'gpt-6.2-sol',
     });
-    expect(sent?.url).toBe('https://resource.cognitiveservices.azure.com/openai/v1/responses');
-    expect(sent?.headers.get('api-key')).toBe('test-key');
-    expect(sent?.headers.has('authorization')).toBe(false);
+    expect(sent?.url).toBe('https://resource.services.ai.azure.com/openai/v1/responses');
+    expect(sent?.headers.has('api-key')).toBe(false);
+    expect(sent?.headers.get('authorization')).toBe('Bearer test-key');
+    expect(sent?.headers.get('x-stainless-retry-count')).toBe('0');
     expect(sent?.body).toMatchObject({
-      model: 'test-deployment',
+      model: 'gpt-6.2-sol',
       store: false,
-      text: { format: { type: 'json_schema', strict: true } },
+      instructions: expect.stringContaining(JSON.stringify(request.text.format.schema)),
+      input: request.input,
     });
+    expect(sent?.body.text).toBeUndefined();
     expect(JSON.stringify(sent?.body)).not.toContain('test-key');
   });
 
@@ -113,7 +451,7 @@ describe('Foundry Responses adapter', () => {
             ],
           },
         }],
-      }));
+      }), { headers: { 'content-type': 'application/json' } });
     }) as unknown as typeof globalThis.fetch;
     const adapters = createFoundryAdapters({
       endpoint: 'https://resource.cognitiveservices.azure.com/openai/v1',
@@ -142,7 +480,9 @@ describe('Foundry Responses adapter', () => {
       endpoint: 'https://resource.cognitiveservices.azure.com',
       deployment: 'test-deployment',
       apiKey: 'test-key',
-      fetch: vi.fn(async () => new Response(JSON.stringify({ status: 'completed', output: [] }))) as unknown as typeof globalThis.fetch,
+      fetch: vi.fn(async () => new Response(JSON.stringify({ status: 'completed', output: [] }), {
+        headers: { 'content-type': 'application/json' },
+      })) as unknown as typeof globalThis.fetch,
     });
 
     await expect(adapters.discovery!.discover({
@@ -160,7 +500,8 @@ describe('Foundry Responses adapter', () => {
       apiKey,
       fetch: vi.fn(async (_input, init?: RequestInit) => {
         expect(init?.redirect).toBe('error');
-        expect(new Headers(init?.headers).get('api-key')).toBe(apiKey);
+        expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${apiKey}`);
+        expect(new Headers(init?.headers).has('api-key')).toBe(false);
         throw new TypeError('redirect mode is set to error');
       }) as unknown as typeof globalThis.fetch,
     });

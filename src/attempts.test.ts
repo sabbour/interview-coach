@@ -2,13 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { QUESTIONS } from './data';
 import {
   createSession,
+  migrateSavedAttempt,
   toSavedAttempt,
   type InterviewSettings,
   type Packet,
 } from './attempts';
 
 const settings: InterviewSettings = {
-  voiceURI: 'local-en',
+  interviewerVoiceURI: 'local-en',
+  coachVoiceURI: 'local-en-2',
   character: 'neutral',
   cueSoundsEnabled: false,
 };
@@ -32,8 +34,34 @@ describe('saved interview state', () => {
     const secondSave = toSavedAttempt(attempt, 'updated draft');
 
     expect(secondSave.id).toBe(firstSave.id);
-    expect(secondSave.schemaVersion).toBe(1);
+    expect(secondSave.schemaVersion).toBe(2);
     expect(secondSave.draft).toBe('updated draft');
     expect(secondSave.currentIndex).toBe(attempt.currentIndex);
+  });
+
+  it('migrates an old saved voice to the interviewer role', () => {
+    const attempt = toSavedAttempt(
+      createSession('Original brief', 'Product designer', 'Behavioral interview', [], settings),
+      '',
+    );
+    const legacy = {
+      ...attempt,
+      schemaVersion: 1,
+      settings: {
+        voiceURI: 'legacy-local',
+        character: 'neutral',
+        cueSoundsEnabled: false,
+      },
+    };
+
+    expect(migrateSavedAttempt(legacy)).toMatchObject({
+      schemaVersion: 2,
+      settings: {
+        interviewerVoiceURI: 'legacy-local',
+        coachVoiceURI: '',
+        character: 'neutral',
+        cueSoundsEnabled: false,
+      },
+    });
   });
 });

@@ -1,14 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
   assertAgentStatusReply,
+  assertActivityStep,
   assertConnectionKeyRequest,
   assertConnectionKeyResult,
   assertConnectionKeySaveRequest,
   assertConnectionKeyStatusReply,
   assertConnectionTestReply,
   assertConnectionTestRequest,
+  assertCoverageReply,
+  assertCoachAskReply,
+  assertCoachAskRequest,
+  assertCancelPrefetchReply,
+  assertCancelPrefetchRequest,
   assertPrepareReply,
   assertPrepareRequest,
+  assertPrefetchReply,
+  assertPrefetchRequest,
   assertSpeechStatusReply,
   assertSpeechStatusRequest,
   assertSpeechCaptureClientMessage,
@@ -18,7 +26,10 @@ import {
   assertSpeechSynthesizeRequest,
   assertSubmitTurnReply,
   assertSubmitTurnRequest,
+  assertWindowRequest,
+  assertWindowStateReply,
 } from './contracts';
+import { createActivityRecorder } from './activity';
 import type { PrepareRequest } from './agent-runtime';
 
 const request: PrepareRequest = {
@@ -35,10 +46,12 @@ const request: PrepareRequest = {
     responsesDeployment: '',
     decisionEndpoint: '',
     decisionDeployment: 'Decision-1',
+    decisionCoverageEnabled: false,
     speechEndpoint: '',
     speechRegion: '',
     speechLocale: 'en-US',
     speechVoice: 'en-US-Harper:MAI-Voice-2-Preview',
+    speechCoachVoice: 'en-US-Sage:MAI-Voice-2-Preview',
   },
 };
 const anchor = {
@@ -66,6 +79,16 @@ const prepared = {
   sourceStatus: 'general_only',
   warnings: [],
   backend: 'fixture',
+  roleBrief: {
+    roleScope: 'Product manager',
+    seniority: 'Not specified.',
+    competencies: [],
+    employerClaims: [],
+    suppliedClaims: [],
+    generalSuggestions: [],
+    gaps: [],
+    sourceStatus: 'general_only',
+  },
 } as const;
 const turn = {
   interviewId: request.interviewId,
@@ -79,6 +102,24 @@ const turn = {
 };
 
 describe('desktop IPC contracts', () => {
+  it('accepts safe activity steps and rejects unlisted metadata', () => {
+    const recorder = createActivityRecorder({ kind: 'turn', interviewId: 'interview-1', turnId: 'turn-1' });
+    const running = recorder.start('skill', 'interviewer/probe');
+    expect(() => assertActivityStep(recorder.snapshot()[0])).not.toThrow();
+    const completed = running.complete({ followUp: true });
+    expect(() => assertActivityStep(completed)).not.toThrow();
+    expect(() => assertPrepareReply({ ...prepared, activities: recorder.snapshot() }, request)).not.toThrow();
+    expect(() => assertActivityStep({ ...completed, meta: { filename: 'private.txt' } })).toThrow();
+    expect(() => assertActivityStep({ ...completed, bundledSkills: ['other-skill'] })).toThrow();
+  });
+
+  it('accepts explicit local activity steps without skill tags', () => {
+    const recorder = createActivityRecorder({ kind: 'prepare', interviewId: 'interview-1' });
+    const activity = recorder.start('local', 'sample-question').complete();
+    expect(() => assertActivityStep(activity)).not.toThrow();
+    expect(() => assertActivityStep({ ...activity, category: 'skill' })).toThrow();
+  });
+
   it('validates capture status, ordered PCM frames, and bounded event payloads', () => {
     expect(() => assertSpeechCaptureStatusReply({ backend: 'local', ready: false, locale: 'en-US' })).not.toThrow();
     expect(() => assertSpeechCaptureStatusReply({ backend: 'azure', ready: false, locale: 'en-US' })).toThrow();
@@ -108,17 +149,21 @@ describe('desktop IPC contracts', () => {
       status: 'completed',
       text: 'first second',
       segments: [{ sequence: 0, text: 'first' }, { sequence: 1, text: 'second' }],
+      input: { frames: 2, bytes: 8, nonSilentFrames: 2 },
     })).not.toThrow();
     expect(() => assertSpeechCaptureEvent({
       type: 'finished',
       status: 'completed',
       text: 'first second',
       segments: [{ sequence: 1, text: 'first' }, { sequence: 2, text: 'second' }],
+      input: { frames: 2, bytes: 8, nonSilentFrames: 2 },
     })).toThrow();
   });
 
   it('rejects unknown fields and duplicate rubric IDs in preparation input', () => {
     expect(() => assertPrepareRequest(request)).not.toThrow();
+    expect(() => assertPrepareRequest({ ...request, sample: true })).not.toThrow();
+    expect(() => assertPrepareRequest({ ...request, sample: 'yes' })).toThrow();
     expect(() => assertPrepareRequest({ ...request, unexpected: true })).toThrow();
     expect(() => assertPrepareRequest({
       ...request,
@@ -134,6 +179,42 @@ describe('desktop IPC contracts', () => {
     expect(() => assertPrepareReply(prepared, request)).not.toThrow();
     expect(() => assertPrepareReply({ ...prepared, interviewId: 'other' }, request)).toThrow();
     expect(() => assertPrepareReply({ ...prepared, questions: [] }, request)).toThrow();
+  });
+
+  it('binds prefetch and cancellation responses to interview revision and sequence', () => {
+    const identity = {
+      interviewId: request.interviewId,
+      bundleRevision: prepared.bundleRevision,
+      evidenceRevision: prepared.evidenceRevision,
+      rubricVersion: prepared.rubricVersion,
+      afterQuestionId: prepared.questions[0].id,
+      sequence: 3,
+    };
+    expect(() => assertPrefetchRequest(identity)).not.toThrow();
+    expect(() => assertPrefetchReply({
+      ...identity,
+      status: 'completed',
+      question: prepared.questions[0],
+    }, identity)).not.toThrow();
+    expect(() => assertPrefetchReply({
+      ...identity,
+      sequence: 4,
+      status: 'stale',
+      question: null,
+    }, identity)).toThrow();
+    const cancellation = {
+      interviewId: request.interviewId,
+      bundleRevision: prepared.bundleRevision,
+      evidenceRevision: prepared.evidenceRevision,
+      rubricVersion: prepared.rubricVersion,
+      sequence: 3,
+    };
+    expect(() => assertCancelPrefetchRequest(cancellation)).not.toThrow();
+    expect(() => assertCancelPrefetchReply({
+      interviewId: cancellation.interviewId,
+      sequence: cancellation.sequence,
+      cancelled: true,
+    }, cancellation)).not.toThrow();
   });
 
   it('requires the full operation map and validates probe response identity', () => {
@@ -176,6 +257,32 @@ describe('desktop IPC contracts', () => {
       ...probe,
       followUp: { ...probe.followUp, anchorId: 'untrusted-anchor' },
     }, turn)).toThrow();
+    expect(() => assertCoverageReply({
+      key: {
+        interviewId: turn.interviewId,
+        turnId: turn.turnId,
+        answerVersion: turn.committedAnswer.version,
+        questionId: turn.question.id,
+      },
+      bundleRevision: turn.bundleRevision,
+      evidenceRevision: turn.evidenceRevision,
+      rubricVersion: turn.rubricVersion,
+      source: 'decision',
+      coveredAnchorIds: [turn.rubric[0].id],
+    }, turn)).not.toThrow();
+    expect(() => assertCoverageReply({
+      key: {
+        interviewId: turn.interviewId,
+        turnId: turn.turnId,
+        answerVersion: turn.committedAnswer.version,
+        questionId: turn.question.id,
+      },
+      bundleRevision: turn.bundleRevision,
+      evidenceRevision: turn.evidenceRevision,
+      rubricVersion: turn.rubricVersion,
+      source: 'decision',
+      coveredAnchorIds: ['unknown'],
+    }, turn)).toThrow();
   });
 
   it('validates speech configuration and bounded synthesis payloads', () => {
@@ -217,6 +324,49 @@ describe('desktop IPC contracts', () => {
       audio: new Uint8Array([1, 2, 3]),
       mimeType: 'text/plain',
     })).toThrow();
+  });
+
+  it('validates only fixed window state messages', () => {
+    expect(() => assertWindowRequest(undefined)).not.toThrow();
+    expect(() => assertWindowRequest({ command: 'close' })).toThrow();
+    expect(() => assertWindowStateReply({ maximized: true, minimized: false })).not.toThrow();
+    expect(() => assertWindowStateReply({ maximized: true, minimized: false, command: 'close' })).toThrow();
+  });
+
+  it('binds Coach aside requests and replies to the exact question', () => {
+    const aside = {
+      interviewId: request.interviewId,
+      requestId: 'coach-aside-1',
+      bundleRevision: 'a'.repeat(64),
+      evidenceRevision: 'evidence',
+      rubricVersion: 'rubric-v1',
+      question: { id: 'question-1', text: 'Tell me about a project.' },
+      rubric: [anchor],
+      message: 'How much context should I give?',
+    };
+    expect(() => assertCoachAskRequest(aside)).not.toThrow();
+    expect(() => assertCoachAskReply({
+      key: {
+        interviewId: aside.interviewId,
+        requestId: aside.requestId,
+        questionId: aside.question.id,
+      },
+      bundleRevision: aside.bundleRevision,
+      evidenceRevision: aside.evidenceRevision,
+      rubricVersion: aside.rubricVersion,
+      text: 'Use one short sentence for the context.',
+    }, aside)).not.toThrow();
+    expect(() => assertCoachAskReply({
+      key: {
+        interviewId: aside.interviewId,
+        requestId: 'other',
+        questionId: aside.question.id,
+      },
+      bundleRevision: aside.bundleRevision,
+      evidenceRevision: aside.evidenceRevision,
+      rubricVersion: aside.rubricVersion,
+      text: 'Reply',
+    }, aside)).toThrow();
   });
 
   it('bounds API-key IPC drafts and never accepts a key in a reply', () => {

@@ -1,3 +1,5 @@
+import type { PracticeQuestion } from '../desktop/contracts';
+
 export type AnswerPoint = {
   id: string;
   label: string;
@@ -18,6 +20,7 @@ export type Question = {
     coveredWhen: string;
     partialWhen: string;
   }[];
+  agentQuestion?: PracticeQuestion;
 };
 
 export const QUESTIONS: Question[] = [

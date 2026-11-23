@@ -31,6 +31,15 @@ describe('Decision shadow client', () => {
       .toBe('https://resource.cognitiveservices.azure.com/providers/microsoft/v1/systemone');
     expect(normalizeDecisionEndpoint('https://resource.cognitiveservices.azure.com/openai/v1/responses').pathname)
       .toBe('/providers/microsoft/v1/systemone');
+    expect(normalizeDecisionEndpoint(
+      'https://resource.services.ai.azure.com/api/projects/interview-coach',
+    ).pathname).toBe('/api/projects/interview-coach/providers/microsoft/v1/systemone');
+    expect(normalizeDecisionEndpoint(
+      'https://resource.services.ai.azure.com/api/projects/interview-coach/providers/microsoft',
+    ).pathname).toBe('/api/projects/interview-coach/providers/microsoft/v1/systemone');
+    expect(normalizeDecisionEndpoint(
+      'https://resource.services.ai.azure.com/api/projects/interview-coach/providers/microsoft/v1/systemone',
+    ).pathname).toBe('/api/projects/interview-coach/providers/microsoft/v1/systemone');
     expect(() => normalizeDecisionEndpoint('http://resource.cognitiveservices.azure.com')).toThrow('ENDPOINT is invalid');
     expect(() => normalizeDecisionEndpoint('https://resource.cognitiveservices.azure.com?key=secret')).toThrow('ENDPOINT is invalid');
   });
@@ -74,6 +83,7 @@ describe('Decision shadow client', () => {
     expect(sent?.url).toBe('https://resource.cognitiveservices.azure.com/providers/microsoft/v1/systemone');
     expect(sent?.headers.get('api-key')).toBe('secret-key');
     expect(sent?.headers.has('authorization')).toBe(false);
+    expect(sent?.headers.has('x-typesafe-sdk')).toBe(false);
     expect(sent?.body).toMatchObject({
       model: 'Decision-1',
       state: 'Synthetic answer',

@@ -1,4 +1,10 @@
-import type { ProbeReply, PracticeQuestion, ReviewReply, SubmittedTurn } from '../desktop/contracts';
+import type {
+  CoverageReply,
+  ProbeReply,
+  PracticeQuestion,
+  ReviewReply,
+  SubmittedTurn,
+} from '../desktop/contracts';
 import type { InterviewSession } from './attempts';
 import { QUESTIONS, type Question } from './data';
 
@@ -19,6 +25,29 @@ export function practiceQuestionToApp(question: PracticeQuestion, index: number)
     audio: sample?.audio,
     feedbackAudio: sample?.feedbackAudio,
     rubricAnchors: question.anchors,
+    agentQuestion: question,
+  };
+}
+
+export function practiceQuestionFromApp(question: Question): PracticeQuestion {
+  if (question.agentQuestion) {
+    return {
+      ...question.agentQuestion,
+      id: question.id,
+      text: question.text,
+      anchors: question.rubricAnchors ?? question.agentQuestion.anchors,
+    };
+  }
+  if (!question.rubricAnchors) throw new Error('The saved question is missing its frozen guide.');
+  return {
+    id: question.id,
+    text: question.text,
+    competency: 'Saved interview question',
+    difficulty: 'intermediate',
+    claimIds: [],
+    generic: true,
+    followUpIntent: null,
+    anchors: question.rubricAnchors,
   };
 }
 
@@ -55,7 +84,22 @@ export function probeQuestion(reply: ProbeReply, question: Question, turnId: str
     points: [{ ...point, keywords: [...point.keywords] }],
     feedback: FEEDBACK_PROMPT,
     rubricAnchors: [anchor],
+    agentQuestion: question.agentQuestion
+      ? {
+          ...question.agentQuestion,
+          id: `followup-${turnId}`,
+          text: reply.followUp.text,
+          claimIds: [],
+          generic: true,
+          followUpIntent: null,
+          anchors: [anchor],
+        }
+      : undefined,
   };
+}
+
+export function isFollowUpQuestion(question: Question) {
+  return question.id.startsWith('followup-');
 }
 
 export function applyCoachCoverage(session: InterviewSession, reply: ReviewReply): InterviewSession {
@@ -69,7 +113,8 @@ export function applyCoachCoverage(session: InterviewSession, reply: ReviewReply
     const answer = answers[observation.questionId];
     if (!answer
       || answer.turnId !== observation.answerId
-      || answer.answerRevision !== observation.provenance.answerVersion) continue;
+      || answer.answerRevision !== observation.provenance.answerVersion
+      || answer.coverageStatus === 'decision') continue;
     if (observation.rating === 'covered') {
       answers[observation.questionId] = {
         ...answer,
@@ -78,4 +123,30 @@ export function applyCoachCoverage(session: InterviewSession, reply: ReviewReply
     }
   }
   return { ...session, answers };
+}
+
+export function applyCoverageReply(session: InterviewSession, reply: CoverageReply): InterviewSession {
+  if (reply.key.interviewId !== session.id
+    || reply.bundleRevision !== session.bundleRevision
+    || reply.evidenceRevision !== session.evidenceRevision
+    || reply.rubricVersion !== session.rubricVersion) return session;
+  const answer = session.answers[reply.key.questionId];
+  if (!answer
+    || answer.turnId !== reply.key.turnId
+    || answer.answerRevision !== reply.key.answerVersion) return session;
+  const coverageStatus = reply.source;
+  if (reply.source === 'coach' && answer.coverageStatus === 'decision') return session;
+  return {
+    ...session,
+    answers: {
+      ...session.answers,
+      [reply.key.questionId]: {
+        ...answer,
+        covered: reply.source === 'decision'
+          ? [...reply.coveredAnchorIds]
+          : [...new Set([...answer.covered, ...reply.coveredAnchorIds])],
+        coverageStatus,
+      },
+    },
+  };
 }

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   appendDictationText,
   createLocalDictationController,
+  takeFinalDictationText,
   type LocalRecognition,
   type RecognitionConstructor,
   type RecognitionResultEvent,
@@ -39,6 +40,31 @@ function createRecognitionStub(availability = 'available') {
 }
 
 describe('local setup dictation', () => {
+  it('returns only newly finalized speech from cumulative browser results', () => {
+    const first = takeFinalDictationText({
+      results: [
+        { 0: { transcript: 'First final' }, isFinal: true },
+        { 0: { transcript: 'temporary words' }, isFinal: false },
+      ],
+    }, 0);
+    const second = takeFinalDictationText({
+      results: [
+        { 0: { transcript: 'First final' }, isFinal: true },
+        { 0: { transcript: 'Second final' }, isFinal: true },
+      ],
+    }, first.finalCount);
+    const repeated = takeFinalDictationText({
+      results: [
+        { 0: { transcript: 'First final' }, isFinal: true },
+        { 0: { transcript: 'Second final' }, isFinal: true },
+      ],
+    }, second.finalCount);
+
+    expect(first).toEqual({ text: 'First final', finalCount: 1 });
+    expect(second).toEqual({ text: 'Second final', finalCount: 2 });
+    expect(repeated).toEqual({ text: '', finalCount: 2 });
+  });
+
   it('appends only final speech to the latest editable draft', async () => {
     const stub = createRecognitionStub();
     let draft = 'Product manager, behavioral interview';

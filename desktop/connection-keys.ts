@@ -30,8 +30,11 @@ export type ResolvedConnectionKey = {
 
 export type ActiveConnectionSecrets = {
   foundry: (ResolvedConnectionKey & { deployment: string }) | null;
-  decision: (ResolvedConnectionKey & { deployment: string }) | null;
-  speech: (ResolvedConnectionKey & { settings: SpeechSettings }) | null;
+  decision: (ResolvedConnectionKey & {
+    deployment: string;
+    coverageEnabled: boolean;
+  }) | null;
+  speech: (ResolvedConnectionKey & { settings: SpeechSettings; coachVoice: string }) | null;
 };
 
 export function canonicalConnectionEndpoint(service: ConnectionService, endpoint: string) {
@@ -145,7 +148,11 @@ export async function captureInterviewSecrets(
   let decision: ActiveConnectionSecrets['decision'] = null;
   if (settings.decisionEndpoint.trim()) {
     const resolved = await keys.resolve('decision', settings.decisionEndpoint);
-    decision = { ...resolved, deployment: settings.decisionDeployment };
+    decision = {
+      ...resolved,
+      deployment: settings.decisionDeployment,
+      coverageEnabled: settings.decisionCoverageEnabled,
+    };
   }
 
   let speech: ActiveConnectionSecrets['speech'] = null;
@@ -159,6 +166,7 @@ export async function captureInterviewSecrets(
         speechLocale: settings.speechLocale,
         speechVoice: settings.speechVoice,
       },
+      coachVoice: settings.speechCoachVoice,
     };
   }
   return { foundry, decision, speech };

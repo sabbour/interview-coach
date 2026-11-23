@@ -189,6 +189,58 @@ describe('Foundry Local model lifecycle', () => {
 });
 
 describe('Foundry Local PCM session', () => {
+  it('uses completed response text when the SDK emits no final stream segments', async () => {
+    let finishQueue!: () => void;
+    const queue = {
+      finished: false,
+      push: vi.fn(),
+      markFinished: () => {
+        queue.finished = true;
+        finishQueue();
+      },
+      dispose: vi.fn(),
+    };
+    const fakeStream = {
+      response: Promise.resolve({
+        finishReason: 'stop',
+        output: [{
+          type: 'speechResult',
+          text: FOUNDRY_LOCAL_SAMPLE_PHRASE,
+          segments: [{ kind: 'final' }],
+        }],
+      }),
+      async *[Symbol.asyncIterator]() {
+        await new Promise<void>((resolve) => { finishQueue = resolve; });
+      },
+    };
+    const session = {
+      processStreamingRequest: () => fakeStream,
+      dispose: vi.fn(),
+    };
+    const sdk = {
+      audioSession: () => session,
+      itemQueue: () => queue,
+      request: () => ({
+        addItem: vi.fn(function addItem(this: object) { return this; }),
+        setOptions: vi.fn(function setOptions(this: object) { return this; }),
+      }),
+      audioDescriptor: () => ({ type: 'audio' }),
+      bytes: (data: Uint8Array) => ({ type: 'bytes', data }),
+    } as unknown as FoundryLocalAudioSdk;
+    const stream = createFoundryLocalRecognitionStream({} as IModel, sdk);
+    const finals: string[] = [];
+
+    await stream.start({
+      partial: () => {},
+      final: (text) => finals.push(text),
+      error: () => { throw new Error('unexpected recognition error'); },
+    });
+    stream.write(new Uint8Array([0, 128]).buffer);
+    await stream.finish();
+
+    expect(finals).toEqual([FOUNDRY_LOCAL_SAMPLE_PHRASE]);
+  });
+
   it('sends PCM to the streaming queue and returns final segments in order', async () => {
     let finishQueue!: () => void;
     const frameBytes: Uint8Array[] = [];

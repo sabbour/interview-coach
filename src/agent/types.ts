@@ -269,6 +269,7 @@ export interface QuestionPreparationInput {
   level: string | null;
   questionCount: number;
   brief: RoleBrief;
+  previousQuestions?: readonly Readonly<{ id: string; text: string }>[];
 }
 
 export interface PreparedInterview {

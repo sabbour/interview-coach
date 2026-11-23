@@ -45,6 +45,10 @@ const MAX_QUESTIONS = 20;
 const MAX_MODEL_INPUT_CHARACTERS = 60_000;
 const MAX_MODEL_OUTPUT_CHARACTERS = 100_000;
 
+function normalizedQuestionText(text: string) {
+  return text.trim().replace(/\s+/g, " ").toLocaleLowerCase("en-US");
+}
+
 const OUTPUT_LIMITS: Readonly<Record<AgentOperation, number>> = {
   research: 2200,
   prepare: 2200,
@@ -283,6 +287,24 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     }
     const briefIssue = validateBriefShape(input.brief);
     if (briefIssue) return failure("invalid_input", briefIssue);
+    const previousQuestions = input.previousQuestions ?? [];
+    if (
+      !Array.isArray(previousQuestions) ||
+      previousQuestions.length > 200 ||
+      previousQuestions.some((question) =>
+        !asRecord(question) ||
+        !isNonEmptyString(question.id) ||
+        !isNonEmptyString(question.text) ||
+        question.id.length > 128 ||
+        question.text.length > 1200)
+    ) {
+      return failure("invalid_input", "Previous question history is invalid.");
+    }
+    const previousIds = new Set(previousQuestions.map(({ id }) => id));
+    const previousText = new Set(previousQuestions.map(({ text }) => normalizedQuestionText(text)));
+    if (previousIds.size !== previousQuestions.length || previousText.size !== previousQuestions.length) {
+      return failure("invalid_input", "Previous question IDs and text must be unique.");
+    }
     const correlation: OperationCorrelation = {
       operation: "prepare",
       interviewId,
@@ -297,6 +319,9 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       questionCount: input.questionCount,
       evidenceRevision: input.evidenceRevision,
       brief: input.brief,
+      ...(previousQuestions.length > 0
+        ? { previousQuestions: previousQuestions.map(({ id, text }) => ({ id, text })) }
+        : {}),
     };
     const model = await callModel("prepare", modelInput, correlation);
     if (!model.ok) return model;
@@ -313,6 +338,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     ]);
     const competencies = new Set(input.brief.competencies.map((item) => item.name));
     const questionIds = new Set<string>();
+    const questionTexts = new Set<string>();
     const anchorIds = new Set<string>();
     for (const value of questions) {
       const question = asRecord(value);
@@ -320,6 +346,19 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
         return failure("invalid_output", "Question IDs must be unique.");
       }
       questionIds.add(question.id);
+      const questionText = typeof question.text === "string"
+        ? normalizedQuestionText(question.text)
+        : "";
+      if (!questionText || questionTexts.has(questionText)) {
+        return failure("invalid_output", "Question text must be unique.");
+      }
+      questionTexts.add(questionText);
+      if (
+        previousIds.has(question.id) ||
+        previousText.has(questionText)
+      ) {
+        return failure("invalid_output", "Generated questions must not repeat previous questions.");
+      }
       if (!Array.isArray(question.claimIds) || !Array.isArray(question.anchors)) {
         return failure("invalid_output", "Question references or anchors are malformed.");
       }
@@ -568,6 +607,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       level: input.level ?? null,
       questionCount: input.questionCount ?? 5,
       brief: researchResult.value.brief,
+        previousQuestions: [],
     });
     if (!prepared.ok) return prepared;
     return success(

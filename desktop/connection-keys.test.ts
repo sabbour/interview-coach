@@ -32,10 +32,12 @@ const settings: ProviderSettings = {
   responsesDeployment: '',
   decisionEndpoint: '',
   decisionDeployment: 'Decision-1',
+  decisionCoverageEnabled: false,
   speechEndpoint: '',
   speechRegion: '',
   speechLocale: 'en-US',
   speechVoice: 'en-US-Harper:MAI-Voice-2-Preview',
+  speechCoachVoice: 'en-US-Sage:MAI-Voice-2-Preview',
 };
 
 describe('connection key storage', () => {
@@ -97,9 +99,13 @@ describe('connection key storage', () => {
       speechEndpoint: 'https://eastus.tts.speech.microsoft.com',
     }, keys);
     expect(captured.foundry).toMatchObject({ endpoint: canonicalEndpoint, target, key: 'saved-key' });
-    expect(captured.decision).toMatchObject({ key: null });
+    expect(captured.decision).toMatchObject({
+      key: null,
+      coverageEnabled: false,
+    });
     expect(captured.speech).toMatchObject({
       key: null,
+      coachVoice: settings.speechCoachVoice,
       settings: {
         speechEndpoint: 'https://eastus.tts.speech.microsoft.com/cognitiveservices/v1',
         speechRegion: '',

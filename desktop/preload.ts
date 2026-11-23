@@ -1,7 +1,11 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+import { assertSetupResult, assertSetupRequest } from './setup-chat';
 import {
   assertAgentStatusReply,
   assertAgentStatusRequest,
+  assertActivityStep,
+  assertCancelPrefetchReply,
+  assertCancelPrefetchRequest,
   assertCloseReply,
   assertCloseRequest,
   assertConnectionKeyRequest,
@@ -10,10 +14,15 @@ import {
   assertConnectionKeyStatusReply,
   assertConnectionTestReply,
   assertConnectionTestRequest,
+  assertCoverageReply,
+  assertCoachAskReply,
+  assertCoachAskRequest,
   assertFoundryLocalModelStatusReply,
   assertFoundryLocalTestReply,
   assertPrepareReply,
   assertPrepareRequest,
+  assertPrefetchReply,
+  assertPrefetchRequest,
   assertProviderSettings,
   assertReviewReply,
   assertReviewRequest,
@@ -28,6 +37,8 @@ import {
   assertSpeechSynthesizeRequest,
   assertSubmitTurnReply,
   assertSubmitTurnRequest,
+  assertWindowRequest,
+  assertWindowStateReply,
   type InterviewCoachAPI,
   type SpeechCaptureEvent,
   type SpeechCaptureFinished,
@@ -35,7 +46,51 @@ import {
 } from './contracts';
 
 const api: InterviewCoachAPI = {
+  ...(process.platform === 'win32' ? {
+    desktopWindow: {
+      minimize: async () => {
+        assertWindowRequest(undefined);
+        const reply: unknown = await ipcRenderer.invoke('window.minimize');
+        assertWindowStateReply(reply);
+        return reply;
+      },
+      toggleMaximize: async () => {
+        assertWindowRequest(undefined);
+        const reply: unknown = await ipcRenderer.invoke('window.toggleMaximize');
+        assertWindowStateReply(reply);
+        return reply;
+      },
+      close: async () => {
+        assertWindowRequest(undefined);
+        const reply: unknown = await ipcRenderer.invoke('window.close');
+        assertWindowStateReply(reply);
+        return reply;
+      },
+      state: async () => {
+        assertWindowRequest(undefined);
+        const reply: unknown = await ipcRenderer.invoke('window.state');
+        assertWindowStateReply(reply);
+        return reply;
+      },
+      onStateChange: (listener) => {
+        const handler = (_event: IpcRendererEvent, state: unknown) => {
+          assertWindowStateReply(state);
+          listener(state);
+        };
+        ipcRenderer.on('window.stateChanged', handler);
+        return () => ipcRenderer.removeListener('window.stateChanged', handler);
+      },
+    },
+  } : {}),
   agent: {
+    onActivity: (listener) => {
+      const handler = (_event: IpcRendererEvent, step: unknown) => {
+        assertActivityStep(step);
+        listener(step);
+      };
+      ipcRenderer.on('agent.activity', handler);
+      return () => ipcRenderer.removeListener('agent.activity', handler);
+    },
     status: async () => {
       assertAgentStatusRequest(undefined);
       const reply: unknown = await ipcRenderer.invoke('agent.status');
@@ -50,16 +105,46 @@ const api: InterviewCoachAPI = {
     },
   },
   interview: {
+    setup: async (request) => {
+      assertSetupRequest(request);
+      const reply: unknown = await ipcRenderer.invoke('interview.setup', request);
+      assertSetupResult(reply);
+      return reply;
+    },
     prepare: async (request) => {
       assertPrepareRequest(request);
       const reply: unknown = await ipcRenderer.invoke('interview.prepare', request);
       assertPrepareReply(reply, request);
       return reply;
     },
+    prefetch: async (request) => {
+      assertPrefetchRequest(request);
+      const reply: unknown = await ipcRenderer.invoke('interview.prefetch', request);
+      assertPrefetchReply(reply, request);
+      return reply;
+    },
+    cancelPrefetch: async (request) => {
+      assertCancelPrefetchRequest(request);
+      const reply: unknown = await ipcRenderer.invoke('interview.cancelPrefetch', request);
+      assertCancelPrefetchReply(reply, request);
+      return reply;
+    },
     submitTurn: async (request) => {
       assertSubmitTurnRequest(request);
       const reply: unknown = await ipcRenderer.invoke('interview.submitTurn', request);
       assertSubmitTurnReply(reply, request);
+      return reply;
+    },
+    coverage: async (request) => {
+      assertSubmitTurnRequest(request);
+      const reply: unknown = await ipcRenderer.invoke('interview.coverage', request);
+      assertCoverageReply(reply, request);
+      return reply;
+    },
+    askCoach: async (request) => {
+      assertCoachAskRequest(request);
+      const reply: unknown = await ipcRenderer.invoke('interview.askCoach', request);
+      assertCoachAskReply(reply, request);
       return reply;
     },
     review: async (request) => {
@@ -146,8 +231,8 @@ const api: InterviewCoachAPI = {
           return;
         }
         if (data.type === 'finished') {
-          const { status, text, segments } = data;
-          finished = { status, text, segments };
+          const { status, text, segments, input } = data;
+          finished = { status, text, segments, input };
           resolveOperation?.(finished);
           close();
         }

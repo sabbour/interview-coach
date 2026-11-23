@@ -9,6 +9,8 @@ Run the fixture-backed Electron check with `npm run desktop:smoke`. It needs no 
 Run `npm run desktop:slow-probe-smoke` to verify that a five-second fixture probe does not delay Send-to-Next. It also checks that the next base question can be submitted.
 The packaged slow-probe check writes `release/send-to-next-smoke.json`.
 
+Regular desktop interviews start with one base question. The desktop runtime prepares one additional base in the background, keeps one answer-specific probe first, and refills after the next base appears. Saved questions keep their exact text and Answer Guide after restart.
+
 Create the unpacked Windows app with `npm run desktop:package`. This ARM64 build creates `release\win-arm64-unpacked\Interview Coach.exe`.
 
 Run the packaged check in PowerShell:
@@ -20,9 +22,55 @@ Run the packaged check in PowerShell:
 
 ## Cloud connections
 
-The app uses API keys for Foundry Responses, Decision SystemOne, and MAI Voice 2.
+The app uses API keys for Foundry Responses, Decision SystemOne, and MAI Voice 2. Interviewer and Coach share one Speech connection and key.
+
+The Responses client accepts a Foundry resource origin, project endpoint, `/openai/v1` base, or full `/openai/v1/responses` URL. The OpenAI SDK sends the saved key as a bearer credential. The app stores one canonical key identity. If an older endpoint duplicated `/openai/v1`, save the Foundry key again for the corrected URL.
+
+A tailored desktop interview requires a Foundry endpoint, deployment, and saved key. The setup screen points to Settings until all three are ready. **Try a sample interview** uses the local fixture path and does not require a cloud connection.
+
+Activity traces show live Setup, Call, Ask Coach, and Review steps. They show status, bundled skill names, counts, and fixed error codes. Browser sample sessions show local question selection, answer scoring, and review steps.
+
+Sending a setup message sends the conversation text to the configured Foundry Responses endpoint. Link credentials, queries, and fragments are removed from setup requests. Attached packet text is sent when practice starts, not during setup. Review the plan and select **Start practice** to begin; send another message to change it.
+
+The Foundry connection test sends one minimal synthetic request with only the model and sample input. Success confirms the connection, not setup replies. Setup puts its JSON reply contract in the system instructions and omits `text.format`. The app parses the JSON and strictly validates each reply before use. Setup uses 8,192 response tokens, including reasoning tokens, and a 30-second deadline. Failed setup requests keep the message for **Retry**.
+
+Setup input messages include `type: "message"`, as required by the [Foundry Responses REST reference](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/responses#openaieasyinputmessage).
+
+Setup failures write one local record to `%APPDATA%\Interview Coach\logs\foundry-setup-errors.jsonl`. Each record gives the HTTP status, safe request ID, parser stage, rejection reason, and response structure. Provider details use fixed categories and known error fields. Response text, request text, keys, and endpoint URLs stay out of the log. The app keeps up to 256 KiB in this file and one previous file, `foundry-setup-errors.previous.jsonl`.
+
+The opt-in Foundry diagnostic compares raw response metadata with the SDK result from one HTTP request. It runs as a separate headless Electron entry. It uses a temporary profile and leaves the running app and its profile unchanged. The helper reads the saved key through the app's Windows Credential Manager path. The key stays inside the helper.
+
+Build the helper with the installed dependencies:
+
+```powershell
+npm run desktop:foundry-diagnostic:build
+```
+
+Run the synthetic dry run:
+
+```powershell
+npm run desktop:foundry-diagnostic -- --dry-run
+```
+
+The dry run uses a fixture key and transport. It reports raw `output_text` length 2 and SDK `output_text` length 0 for an empty `output` array. This fixture shows the SDK transformation, not the live deployment response.
+
+After explicit approval for one live request, supply the same endpoint and deployment as the app:
+
+```powershell
+npm run desktop:foundry-diagnostic -- --approve-one-foundry-request --endpoint=https://RESOURCE.services.ai.azure.com --deployment=DEPLOYMENT
+```
+
+The live command requires the current Windows user's saved key for that canonical endpoint. It accepts no key argument or key environment variable. It sends only `Synthetic connection test. Reply with ok.`, with `store: false`, 8,192 output tokens, and zero retries. The report contains status, safe request ID, response structure, and text lengths. It omits text and credentials. The helper does not read saved preferences, so the endpoint and deployment arguments must match the app.
+
+Rejected Foundry requests show the HTTP status, safe request ID, and known error code when supplied. Known parameter paths include nested format and input fields. Provider messages and unknown parameter paths stay hidden.
+
+The setup composer grows with typed, pasted, and dictated text. It shrinks when text is deleted. Long drafts scroll within a viewport-based height limit.
 
 Settings stores keys in Windows Credential Manager for the current Windows user. It stores each key under its service and validated endpoint. Preferences store endpoint, deployment, region, locale, and voice values.
+
+Voice settings store a separate choice for Interviewer and Coach. MAI Voice 2 stores an explicit voice ID for each role. Active and saved interviews keep both choices.
+
+Decision-1 coverage is off by default. Turn on **Assess submitted answers** in Settings to send each committed answer and its frozen criteria to the pinned Decision endpoint. The Coach assessment stays the fallback. The request does not delay the next question.
 
 The API key field masks a draft key. **Save** stores the draft and clears the field. **Cancel** clears the draft. **Remove** deletes the key for the current endpoint.
 
@@ -38,7 +86,7 @@ Set `INTERVIEW_COACH_FOUNDRY_API_KEY` and `INTERVIEW_COACH_DECISION_API_KEY` to 
 
 The shadow gate compares eight synthetic cases against the configured GPT deployment and Decision-1. It writes `release/decision-shadow-report.json`. The report contains case IDs, labels, aggregate metrics, and choice-only disagreements. Ambiguous cases score as `missing`.
 
-Set `INTERVIEW_COACH_SPEECH_ENDPOINT` and `INTERVIEW_COACH_SPEECH_API_KEY` to run `npm run desktop:speech-smoke`. You can also set `INTERVIEW_COACH_SPEECH_REGION`, `INTERVIEW_COACH_SPEECH_LOCALE`, and `INTERVIEW_COACH_SPEECH_VOICE`.
+Set `INTERVIEW_COACH_SPEECH_ENDPOINT` and `INTERVIEW_COACH_SPEECH_API_KEY` to run `npm run desktop:speech-smoke`. Set `INTERVIEW_COACH_SPEECH_VOICE` for Interviewer and `INTERVIEW_COACH_SPEECH_COACH_VOICE` for Coach. You can also set `INTERVIEW_COACH_SPEECH_REGION` and `INTERVIEW_COACH_SPEECH_LOCALE`.
 
 Run `npm run desktop:secret-store-smoke-source` to test the source helper. Run `npm run desktop:secret-store-smoke` to build the ARM64 package and test the packaged helper.
 
@@ -46,12 +94,13 @@ Latest live run: 8/8 GPT and Decision label agreement, 8/8 pair agreement, and z
 The shadow p95 measures one standalone scoring request. It does not measure the UI Send target.
 The Send-to-Next rule accepts a probe resolved within 2400 ms. A slower probe must save the answer and enable Next, leaving 600 ms for IPC and rendering within the 3000 ms UI target.
 The latest packaged slow-probe run measured 2422.1 ms for the first Send and 2417.0 ms for the next Send. It reached the next and final base questions.
+Cost-per-interview still needs deployed meter data.
 
 ## Local transcription
 
-The app runs Nemotron Speech Streaming on this PC. It does not send microphone audio to Azure or save raw audio. Settings can download, load, and test the model with synthetic PCM. The SDK keeps the model in its local cache.
+The app runs Nemotron Speech Streaming on this PC. It does not send microphone audio to Azure or save raw audio. Settings can download and load the model, then run a temporary microphone test through the same capture path as an interview. Test text stays in Settings and clears when Settings closes. The SDK keeps the model in its local cache.
 
-The Windows ARM64 package loads `nemotron-speech-streaming-en-0.6b-generic-cpu:3` from its cache and transcribes the bundled CC0 sample `public/audio/transcription-test.wav` as 16 kHz mono 16-bit PCM. The expected transcript is “This sample voice recording is used for testing speech recognition systems.” Two packaged runs matched the expected words and reused the same 730 MB cache without a download.
+Automated model checks keep the bundled CC0 sample `public/audio/transcription-test.wav`. The Windows ARM64 package loads `nemotron-speech-streaming-en-0.6b-generic-cpu:3` from its cache and transcribes the sample as 16 kHz mono 16-bit PCM. The expected transcript is “This sample voice recording is used for testing speech recognition systems.” Two packaged runs matched the expected words and reused the same 730 MB cache without a download.
 
 Packaged model cache: `%APPDATA%\Interview Coach\foundry-local\models`. Development cache: `%APPDATA%\Electron\foundry-local\models`.
 
@@ -61,7 +110,9 @@ If the model is not ready, the app uses browser-local recognition or typing.
 
 Speech settings control voice output. They do not configure transcription.
 
-Set `INTERVIEW_COACH_SPEECH_ENDPOINT` to the HTTPS root endpoint. The default locale is `en-US`. The default voice is `en-US-Harper:MAI-Voice-2-Preview`.
+Set `INTERVIEW_COACH_SPEECH_ENDPOINT` to the HTTPS root endpoint. For regional Speech, use `https://<region>.tts.speech.microsoft.com` and set the matching region. Keep the same region and key from that Speech resource.
+
+New defaults use `en-US-Harper:MAI-Voice-2.1` for Interviewer and `en-US-Sage:MAI-Voice-2.1` for Coach. Saved voice IDs and endpoint settings are not changed automatically.
 
 Without a Speech endpoint and saved key, voice output uses the bundled or local OS voice. Fixture smoke uses local audio and does not access the microphone.
 
@@ -69,7 +120,7 @@ Without a Speech endpoint and saved key, voice output uses the bundled or local 
 
 On Windows, the app keeps editable profiles in `%APPDATA%\Interview Coach\agent-assets`. It copies the packaged defaults there on first launch. Each interview keeps the profile revision that it started with.
 
-New interviews use the app's Simple Technical English and Dehedge finishing skills. Older editable profiles receive missing default finishing files without losing profile edits. Saved interviews keep their pinned skill files.
+New interviews use pinned upstream `sabbour/dehedge` and `AminBlg/SimpleEnglish` finishing skills. The package includes each skill, its MIT license, references, examples, and the Dehedge scanner. The app never runs the scanner automatically. Older editable profiles replace only known legacy finishing defaults and keep unrelated edits. Saved interviews keep their pinned skill files.
 
 The desktop bridge exposes `window.interviewCoach.agent.restoreDefaults()`. Settings does not yet include a restore control.
 

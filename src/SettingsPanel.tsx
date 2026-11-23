@@ -1,7 +1,17 @@
-import { useState, type ReactNode, type RefObject } from 'react';
+import { useId, useState, type ReactNode, type RefObject } from 'react';
 import type { Character, InterviewSettings, SavedAttempt } from './attempts';
 import { answeredCount } from './attempts';
-import { Icon } from './ui';
+import { BrandMark, Icon } from './ui';
+import { WindowControls } from './WindowControls';
+import { keyFieldPresentation } from './connection-key-ui';
+import type { MicrophoneChoice } from './microphones';
+import {
+  MAI_VOICE_URI,
+  setRoleVoiceURI,
+  voiceURIForRole,
+  type LocalVoice,
+  type VoiceRole,
+} from './voice-settings';
 import type {
   FoundryLocalModelStatusReply,
   ConnectionErrorCode,
@@ -12,14 +22,6 @@ import type {
   SpeechCaptureStatusReply,
   SpeechStatusReply,
 } from '../desktop/contracts';
-
-export const MAI_VOICE_URI = 'mai-voice-2';
-
-export type LocalVoice = {
-  voiceURI: string;
-  name: string;
-  lang: string;
-};
 
 type SettingsPanelProps = {
   closeRef: RefObject<HTMLButtonElement | null>;
@@ -32,12 +34,17 @@ type SettingsPanelProps = {
   localModelStatus: FoundryLocalModelStatusReply | null;
   localModelTestMessage: string;
   localModelTestRunning: boolean;
+  localModelTestTranscript: string;
+  microphoneDevices: MicrophoneChoice[];
+  microphoneDeviceId: string;
+  microphoneDeviceMissing: boolean;
+  onMicrophoneDeviceChange: (deviceId: string) => void;
   providerSettings: ProviderSettings;
   connectionTests: Record<'responses' | 'decision' | 'speech', { pending: boolean; message: string; ok: boolean | null }>;
-  speechPreviewMessage: string;
+  speechPreviewMessage: Partial<Record<VoiceRole, string>>;
   onSettingsChange: (settings: InterviewSettings) => void;
   onProviderSettingsChange: (settings: ProviderSettings) => void;
-  onPreview: () => void;
+  onPreview: (role: VoiceRole) => void;
   onDownloadModel: () => void;
   onCancelModelDownload: () => void;
   onRetryModel: () => void;
@@ -71,6 +78,95 @@ const characterHelp: Record<Character, string> = {
   neutral: 'Keeps follow-up questions direct and balanced.',
   challenging: 'Tests your choices with more direct follow-up questions.',
 };
+
+function RoleVoiceControl({
+  role,
+  settings,
+  voices,
+  speechReady,
+  speechStatus,
+  speechPreviewMessage,
+  onSettingsChange,
+  onPreview,
+}: {
+  role: VoiceRole;
+  settings: InterviewSettings;
+  voices: LocalVoice[];
+  speechReady: boolean;
+  speechStatus: SpeechStatusReply | null;
+  speechPreviewMessage: Partial<Record<VoiceRole, string>>;
+  onSettingsChange: (settings: InterviewSettings) => void;
+  onPreview: (role: VoiceRole) => void;
+}) {
+  const voiceURI = voiceURIForRole(settings, role);
+  const title = role === 'interviewer' ? 'Interviewer' : 'Coach';
+  const defaultVoice = voices[role === 'coach' ? 1 : 0] ?? voices[0];
+  const selectedValue = voiceURI === MAI_VOICE_URI && speechReady
+    ? MAI_VOICE_URI
+    : voices.some((voice) => voice.voiceURI === voiceURI)
+      ? voiceURI
+      : '';
+  const noVoice = !voices.length && !speechReady;
+  return (
+    <div className="settings-row settings-row--voice">
+      <div>
+        <h3>Voice</h3>
+        <p>Choose how the {role} sounds.</p>
+        {role === 'interviewer' && speechStatus && (
+          <p className="speech-status" role="status">
+            {speechStatus.backend === 'azure'
+              ? 'MAI Voice 2 is ready'
+              : speechStatus.backend === 'fixture'
+                ? 'Fixture voice'
+                : 'Save a key for this Speech endpoint to use MAI Voice 2.'}
+          </p>
+        )}
+        {role === 'coach' && voices.length === 1 && (
+          <p className="settings-help">Only one local voice is installed. Coach uses this voice as a fallback.</p>
+        )}
+        {speechPreviewMessage[role] && (
+          <p className="speech-status" role="status">{speechPreviewMessage[role]}</p>
+        )}
+      </div>
+      <div className="settings-control-group">
+        <label className="sr-only" htmlFor={`${role}-voice-choice`}>{title} voice</label>
+        <select
+          id={`${role}-voice-choice`}
+          value={selectedValue}
+          disabled={noVoice}
+          onChange={(event) => onSettingsChange(setRoleVoiceURI(settings, role, event.target.value))}
+        >
+          {noVoice && <option value="">No local voice found</option>}
+          {voices.length > 0 && (
+            <option value="">
+              {defaultVoice
+                ? `Default local voice · ${defaultVoice.name}`
+                : 'Default local voice'}
+            </option>
+          )}
+          {speechReady && (
+            <option value={MAI_VOICE_URI}>
+              {speechStatus?.backend === 'fixture' ? 'MAI Voice 2 · fixture' : 'MAI Voice 2'}
+            </option>
+          )}
+          {voices.map((voice) => (
+            <option key={voice.voiceURI} value={voice.voiceURI}>{voice.name} · {voice.lang}</option>
+          ))}
+        </select>
+        <button
+          className="secondary-button preview-button"
+          type="button"
+          aria-label={`Preview ${role} voice`}
+          onClick={() => onPreview(role)}
+          disabled={noVoice}
+        >
+          <Icon name="play" size={16} />
+          Preview
+        </button>
+      </div>
+    </div>
+  );
+}
 
 function connectionErrorCopy(code: ConnectionErrorCode) {
   switch (code) {
@@ -107,7 +203,9 @@ function ConnectionKeyControls({
   const [draftKey, setDraftKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
-  const configured = status.endpoint === endpoint && status.configured;
+  const presentation = keyFieldPresentation(endpoint, status, draftKey);
+  const configured = presentation.configured;
+  const statusId = useId();
   const statusError = status.endpoint === endpoint ? status.error : undefined;
 
   const save = async () => {
@@ -150,6 +248,8 @@ function ConnectionKeyControls({
         <input
           type="password"
           value={draftKey}
+          placeholder={presentation.placeholder}
+          aria-describedby={statusId}
           maxLength={4096}
           autoComplete="new-password"
           spellCheck={false}
@@ -160,11 +260,11 @@ function ConnectionKeyControls({
         />
       </label>
       <div className="connection-key-actions">
-        <span className="connection-key-status" role="status">
-          {configured ? 'Configured for this endpoint' : 'Key not saved'}
+        <span id={statusId} className="connection-key-status" role="status">
+          {presentation.statusText}
         </span>
         <div>
-          <button className="secondary-button" type="button" onClick={save} disabled={busy}>
+          <button className="secondary-button" type="button" onClick={save} disabled={busy || !presentation.canSave}>
             {busy ? 'Saving…' : 'Save'}
           </button>
           <button
@@ -188,7 +288,7 @@ function ConnectionKeyControls({
       <button
         className="secondary-button connection-key-test"
         type="button"
-        onClick={() => onTest(draftKey.trim() ? draftKey : undefined)}
+        onClick={() => onTest(presentation.testDraft)}
         disabled={pending}
       >
         {pending ? 'Testing…' : 'Test'}
@@ -208,6 +308,11 @@ export function SettingsPanel({
   localModelStatus,
   localModelTestMessage,
   localModelTestRunning,
+  localModelTestTranscript,
+  microphoneDevices,
+  microphoneDeviceId,
+  microphoneDeviceMissing,
+  onMicrophoneDeviceChange,
   providerSettings,
   connectionTests,
   speechPreviewMessage,
@@ -236,13 +341,6 @@ export function SettingsPanel({
   onDelete,
 }: SettingsPanelProps) {
   const speechReady = Boolean(desktopApp && speechStatus?.ready);
-  const speechStatusText = speechStatus?.backend === 'azure'
-    ? 'MAI Voice 2 is ready'
-    : speechStatus?.backend === 'fixture'
-      ? 'Fixture voice'
-      : providerSettings.speechEndpoint.trim()
-        ? 'Save a key for this endpoint to use MAI Voice 2.'
-        : 'Set a Speech endpoint to use MAI Voice 2.';
   const captureStatusText = speechCaptureStatus?.backend === 'foundry-local'
     ? 'Foundry Local is ready'
     : speechCaptureStatus?.backend === 'fixture'
@@ -264,8 +362,10 @@ export function SettingsPanel({
       <header className="settings-brand-bar">
         <button ref={closeRef} className="brand" type="button" onClick={onClose}>
           <Icon name="arrow-left" />
-          Interview Coach
+          <BrandMark size={18} />
+          <span>Interview Coach</span>
         </button>
+        <WindowControls />
       </header>
       <div className="settings-content">
         <div className="settings-heading">
@@ -278,42 +378,16 @@ export function SettingsPanel({
             <h2 id="interviewer-settings-title">Interviewer</h2>
             <span>Applies to your next interview</span>
           </div>
-          <div className="settings-row settings-row--voice">
-            <div>
-              <h3>Voice</h3>
-              <p>Choose how the interviewer sounds.</p>
-              {desktopApp && speechStatus && (
-                <p className="speech-status" role="status">{speechStatusText}</p>
-              )}
-              {speechPreviewMessage && <p className="speech-status" role="status">{speechPreviewMessage}</p>}
-            </div>
-            <div className="settings-control-group">
-              <label className="sr-only" htmlFor="voice-choice">Voice</label>
-              <select
-                id="voice-choice"
-                value={speechReady && settings.voiceURI === MAI_VOICE_URI
-                  ? MAI_VOICE_URI
-                  : voices.some((voice) => voice.voiceURI === settings.voiceURI) ? settings.voiceURI : ''}
-                disabled={!voices.length && !speechReady}
-                onChange={(event) => onSettingsChange({ ...settings, voiceURI: event.target.value })}
-              >
-                {!voices.length && !speechReady && <option value="">No local voice found</option>}
-                {voices.length > 0 && <option value="">Default local voice</option>}
-                {speechReady && (
-                  <option value={MAI_VOICE_URI}>
-                    {speechStatus?.backend === 'fixture' ? 'MAI Voice 2 · fixture' : 'MAI Voice 2'}
-                  </option>
-                )}
-                {voices.map((voice) => (
-                  <option key={voice.voiceURI} value={voice.voiceURI}>{voice.name} · {voice.lang}</option>
-                ))}
-              </select>
-              <button className="secondary-button preview-button" type="button" onClick={onPreview} disabled={!voices.length && !speechReady}>
-                <Icon name="play" size={16} />
-                Preview
-              </button>
-            </div>
-          </div>
+          <RoleVoiceControl
+            role="interviewer"
+            settings={settings}
+            voices={voices}
+            speechReady={speechReady}
+            speechStatus={desktopApp ? speechStatus : null}
+            speechPreviewMessage={speechPreviewMessage}
+            onSettingsChange={onSettingsChange}
+            onPreview={onPreview}
+          />
           <div className="settings-row settings-row--character">
             <div>
               <h3>Character</h3>
@@ -334,6 +408,23 @@ export function SettingsPanel({
             </div>
             <p className="settings-help settings-help--right">{characterHelp[settings.character]}</p>
           </div>
+        </section>
+
+        <section className="settings-section" aria-labelledby="coach-settings-title">
+          <div className="settings-section-heading">
+            <h2 id="coach-settings-title">Coach</h2>
+            <span>Applies to your next interview</span>
+          </div>
+          <RoleVoiceControl
+            role="coach"
+            settings={settings}
+            voices={voices}
+            speechReady={speechReady}
+            speechStatus={desktopApp ? speechStatus : null}
+            speechPreviewMessage={speechPreviewMessage}
+            onSettingsChange={onSettingsChange}
+            onPreview={onPreview}
+          />
         </section>
 
         <section className="settings-section" aria-labelledby="audio-settings-title">
@@ -367,7 +458,7 @@ export function SettingsPanel({
               <div className="local-model">
                 <div>
                   <h3>Nemotron Speech Streaming · Foundry Local</h3>
-                  <p>Audio stays in memory. Only final text enters the interview.</p>
+                  <p>Audio stays on this PC. Test text is temporary and is not added to an interview.</p>
                   <p className="speech-status" role="status">
                     {localModelStatus?.message ?? 'Checking local model…'}
                   </p>
@@ -392,15 +483,46 @@ export function SettingsPanel({
                       Retry
                     </button>
                   ) : null}
+                  <label className="microphone-picker" htmlFor="microphone-device">
+                    <span>Microphone</span>
+                    <select
+                      id="microphone-device"
+                      value={microphoneDeviceId}
+                      onChange={(event) => onMicrophoneDeviceChange(event.target.value)}
+                      disabled={localModelTestRunning}
+                    >
+                      <option value="">System default</option>
+                      {microphoneDevices.map((device) => (
+                        <option key={device.deviceId} value={device.deviceId}>{device.label}</option>
+                      ))}
+                      {microphoneDeviceMissing && (
+                        <option value={microphoneDeviceId}>Selected microphone unavailable</option>
+                      )}
+                    </select>
+                  </label>
                   <button
                     className="secondary-button"
                     type="button"
                     onClick={onTestLocalModel}
-                    disabled={!localModelStatus?.ready || localModelTestRunning}
+                    disabled={!localModelStatus?.ready
+                      || !speechCaptureStatus?.ready
+                      || microphoneDeviceMissing}
                   >
-                    {localModelTestRunning ? 'Testing…' : 'Test transcription'}
+                    <Icon name={localModelTestRunning ? 'stop' : 'mic'} size={16} />
+                    {localModelTestRunning ? 'Stop test' : 'Test microphone'}
                   </button>
                 </div>
+                {microphoneDeviceMissing && (
+                  <p className="connection-test is-error" role="status">
+                    The selected microphone is unavailable. Choose another microphone, then retry.
+                  </p>
+                )}
+                {localModelTestTranscript && (
+                  <p className="local-model-transcript" role="status">
+                    <strong>Captured words</strong>
+                    <span>{localModelTestTranscript}</span>
+                  </p>
+                )}
                 {localModelTestMessage && <p className="connection-test" role="status">{localModelTestMessage}</p>}
               </div>
             </section>
@@ -444,10 +566,33 @@ export function SettingsPanel({
                   onRemove={onRemoveConnectionKey}
                 >
                   <div className="connection-row-heading">
-                    <div><h3>Decision shadow</h3><p>Optional. Kept off the live interview path.</p></div>
+                    <div>
+                      <h3>Decision-1 coverage</h3>
+                      <p>When enabled, Decision classifies the criteria in each submitted answer.</p>
+                    </div>
                   </div>
                   <label>SystemOne endpoint<input value={providerSettings.decisionEndpoint} onChange={(event) => updateProvider('decisionEndpoint', event.target.value)} autoComplete="url" /></label>
                   <label>Decision deployment<input value={providerSettings.decisionDeployment} onChange={(event) => updateProvider('decisionDeployment', event.target.value)} /></label>
+                  <div className="settings-row settings-row--decision-coverage">
+                    <div>
+                      <h4>Assess submitted answers</h4>
+                      <p>Each new interview keeps this choice. Coach assessment remains the fallback.</p>
+                    </div>
+                    <button
+                      className="settings-switch"
+                      type="button"
+                      role="switch"
+                      aria-checked={providerSettings.decisionCoverageEnabled}
+                      aria-label="Assess submitted answers with Decision-1"
+                      onClick={() => onProviderSettingsChange({
+                        ...providerSettings,
+                        decisionCoverageEnabled: !providerSettings.decisionCoverageEnabled,
+                      })}
+                    >
+                      <span>{providerSettings.decisionCoverageEnabled ? 'On' : 'Off'}</span>
+                      <span className="switch-track" aria-hidden="true"><span /></span>
+                    </button>
+                  </div>
                 </ConnectionKeyControls>
                 {statusTest('decision')}
               </div>
@@ -467,11 +612,23 @@ export function SettingsPanel({
                     <div><h3>MAI Voice 2</h3><p>Speech output only. No microphone audio is sent to Azure.</p></div>
                   </div>
                   <label>Speech endpoint<input value={providerSettings.speechEndpoint} onChange={(event) => updateProvider('speechEndpoint', event.target.value)} autoComplete="url" /></label>
+                  <p className="connection-note">
+                    Example regional endpoint: <code>https://eastus.tts.speech.microsoft.com</code>.
+                    Use the key and region from the same Speech resource.
+                  </p>
                   <div className="connection-fields">
                     <label>Region<input value={providerSettings.speechRegion} onChange={(event) => updateProvider('speechRegion', event.target.value)} /></label>
                     <label>Locale<input value={providerSettings.speechLocale} onChange={(event) => updateProvider('speechLocale', event.target.value)} /></label>
                   </div>
-                  <label>Voice<input value={providerSettings.speechVoice} onChange={(event) => updateProvider('speechVoice', event.target.value)} /></label>
+                  <div className="connection-fields">
+                    <label>Interviewer voice ID<input value={providerSettings.speechVoice} onChange={(event) => updateProvider('speechVoice', event.target.value)} /></label>
+                    <label>Coach voice ID<input value={providerSettings.speechCoachVoice} onChange={(event) => updateProvider('speechCoachVoice', event.target.value)} /></label>
+                  </div>
+                  <p className="settings-help">
+                    Use an ID like <code>en-US-Harper:MAI-Voice-2.1</code>.
+                    Fresh defaults use Harper for Interviewer and Sage for Coach.
+                    Saved values stay unchanged.
+                  </p>
                 </ConnectionKeyControls>
                 {statusTest('speech')}
               </div>

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MAX_SPEECH_AUDIO_BYTES } from './contracts';
 import {
+  DEFAULT_COACH_SPEECH_VOICE,
   DEFAULT_SPEECH_LOCALE,
   DEFAULT_SPEECH_VOICE,
   SpeechError,
@@ -10,6 +11,11 @@ import {
 } from './speech';
 
 describe('desktop speech adapter', () => {
+  it('uses documented MAI Voice 2.1 IDs for new defaults', () => {
+    expect(DEFAULT_SPEECH_VOICE).toBe('en-US-Harper:MAI-Voice-2.1');
+    expect(DEFAULT_COACH_SPEECH_VOICE).toBe('en-US-Sage:MAI-Voice-2.1');
+  });
+
   it('uses fixtures only when forced and reports an unconfigured endpoint as unavailable', async () => {
     const fixture = createSpeechAdapter({ env: {}, forceFixture: true });
     expect(fixture.status()).toEqual({
@@ -54,47 +60,60 @@ describe('desktop speech adapter', () => {
   });
 
   it('sends bounded SSML with the Speech API key and returns audio bytes', async () => {
-    let sent: { url: string; headers: Headers; body: string } | undefined;
     const audio = new Uint8Array([0x49, 0x44, 0x33, 1, 2]);
-    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      sent = {
-        url: String(input),
-        headers: new Headers(init?.headers),
-        body: String(init?.body),
-      };
-      return new Response(audio, { headers: { 'content-type': 'audio/mpeg' } });
-    }) as unknown as typeof globalThis.fetch;
+    let sdkOptions: {
+      endpoint: string;
+      region: string | null;
+      apiKey: string;
+      voice: string;
+      locale: string;
+      text: string;
+      timeoutMs: number;
+    } | undefined;
+    const synthesize = vi.fn(async (options) => {
+      sdkOptions = options;
+      return audio;
+    });
     const adapter = createSpeechAdapter({
       env: {
         INTERVIEW_COACH_SPEECH_ENDPOINT: 'https://eastus.tts.speech.microsoft.com',
         INTERVIEW_COACH_SPEECH_REGION: 'eastus',
-        INTERVIEW_COACH_SPEECH_VOICE: 'en-US-Harper:MAI-Voice-2-Preview',
+        INTERVIEW_COACH_SPEECH_VOICE: 'en-US-Harper:MAI-Voice-2.1',
         INTERVIEW_COACH_SPEECH_LOCALE: 'en-US',
       },
       apiKey: 'test-key',
-      fetch,
+      synthesize,
     });
 
     await expect(adapter.synthesize('Tell me about a project.')).resolves.toEqual({
       mimeType: 'audio/mpeg',
       audio,
     });
-    expect(sent?.url).toBe('https://eastus.tts.speech.microsoft.com/cognitiveservices/v1');
-    expect(sent?.headers.get('ocp-apim-subscription-key')).toBe('test-key');
-    expect(sent?.headers.has('authorization')).toBe(false);
-    expect(sent?.headers.get('content-type')).toBe('application/ssml+xml');
-    expect(sent?.headers.get('x-microsoft-outputformat')).toBe('audio-24khz-160kbitrate-mono-mp3');
-    expect(sent?.headers.get('ocp-apim-subscription-region')).toBe('eastus');
-    expect(sent?.body).toContain('<voice name="en-US-Harper:MAI-Voice-2-Preview">');
-    expect(sent?.body).not.toContain('test-key');
+    expect(sdkOptions).toEqual({
+      endpoint: 'https://eastus.tts.speech.microsoft.com/cognitiveservices/v1',
+      region: 'eastus',
+      apiKey: 'test-key',
+      voice: 'en-US-Harper:MAI-Voice-2.1',
+      locale: 'en-US',
+      text: 'Tell me about a project.',
+      timeoutMs: 20_000,
+    });
+    expect(buildSpeechSsml(sdkOptions!.text, sdkOptions!.voice, sdkOptions!.locale))
+      .toContain('<voice name="en-US-Harper:MAI-Voice-2.1">');
   });
 
   it('maps auth, throttling, network, and response-size errors without provider details', async () => {
-    for (const [status, code] of [[401, 'credentials'], [429, 'rate_limited'], [503, 'unavailable']] as const) {
+    for (const [status, code] of [
+      [400, 'invalid_request'],
+      [401, 'credentials'],
+      [404, 'not_found'],
+      [429, 'rate_limited'],
+      [503, 'unavailable'],
+    ] as const) {
       const adapter = createSpeechAdapter({
         env: { INTERVIEW_COACH_SPEECH_ENDPOINT: 'https://eastus.tts.speech.microsoft.com' },
         apiKey: 'test-key',
-        fetch: vi.fn(async () => new Response('private response body', { status })) as unknown as typeof globalThis.fetch,
+        synthesize: vi.fn(async () => { throw new SpeechError(code); }),
       });
       await expect(adapter.synthesize('Hello')).rejects.toMatchObject({ code });
     }
@@ -102,47 +121,16 @@ describe('desktop speech adapter', () => {
     const networkFailure = createSpeechAdapter({
       env: { INTERVIEW_COACH_SPEECH_ENDPOINT: 'https://eastus.tts.speech.microsoft.com' },
       apiKey: 'test-key',
-      fetch: vi.fn(async () => { throw new Error('private network detail'); }) as unknown as typeof globalThis.fetch,
+      synthesize: vi.fn(async () => { throw new Error('private network detail'); }),
     });
     await expect(networkFailure.synthesize('Hello')).rejects.toMatchObject({ code: 'unavailable' });
-
-    const redirectFailure = createSpeechAdapter({
-      env: { INTERVIEW_COACH_SPEECH_ENDPOINT: 'https://eastus.tts.speech.microsoft.com' },
-      apiKey: 'do-not-return-this-key',
-      fetch: vi.fn(async (_input, init?: RequestInit) => {
-        expect(init?.redirect).toBe('error');
-        throw new TypeError('redirect mode is set to error');
-      }) as unknown as typeof globalThis.fetch,
-    });
-    await expect(redirectFailure.synthesize('Hello')).rejects.toMatchObject({ code: 'redirect_rejected' });
-    expect(speechErrorMessage(new SpeechError('redirect_rejected'))).not.toContain('do-not-return-this-key');
 
     const oversized = createSpeechAdapter({
       env: { INTERVIEW_COACH_SPEECH_ENDPOINT: 'https://eastus.tts.speech.microsoft.com' },
       apiKey: 'test-key',
-      fetch: vi.fn(async () => new Response(new Uint8Array([1]), {
-        headers: { 'content-type': 'audio/mpeg', 'content-length': String(MAX_SPEECH_AUDIO_BYTES + 1) },
-      })) as unknown as typeof globalThis.fetch,
+      synthesize: vi.fn(async () => new Uint8Array(MAX_SPEECH_AUDIO_BYTES + 1)),
     });
     await expect(oversized.synthesize('Hello')).rejects.toMatchObject({ code: 'response_too_large' });
-
-    const streamedOversize = createSpeechAdapter({
-      env: { INTERVIEW_COACH_SPEECH_ENDPOINT: 'https://eastus.tts.speech.microsoft.com' },
-      apiKey: 'test-key',
-      fetch: vi.fn(async () => new Response(new Uint8Array(MAX_SPEECH_AUDIO_BYTES + 1), {
-        headers: { 'content-type': 'audio/mpeg' },
-      })) as unknown as typeof globalThis.fetch,
-    });
-    await expect(streamedOversize.synthesize('Hello')).rejects.toMatchObject({ code: 'response_too_large' });
-
-    const wrongFormat = createSpeechAdapter({
-      env: { INTERVIEW_COACH_SPEECH_ENDPOINT: 'https://eastus.tts.speech.microsoft.com' },
-      apiKey: 'test-key',
-      fetch: vi.fn(async () => new Response(new Uint8Array([1]), {
-        headers: { 'content-type': 'audio/wav' },
-      })) as unknown as typeof globalThis.fetch,
-    });
-    await expect(wrongFormat.synthesize('Hello')).rejects.toMatchObject({ code: 'unavailable' });
 
     expect(speechErrorMessage(new SpeechError('credentials'))).toBe('Save an API key to use Speech.');
     expect(speechErrorMessage(new Error('private network detail'))).toBe('Speech could not be generated.');

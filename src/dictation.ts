@@ -48,6 +48,17 @@ export function appendDictationText(draft: string, transcript: string) {
   return `${draft} ${text}`;
 }
 
+export function takeFinalDictationText(event: RecognitionResultEvent, previousFinalCount: number) {
+  const finalResults = Array.from(event.results)
+    .filter((result) => result.isFinal)
+    .map((result) => result[0].transcript.trim())
+    .filter(Boolean);
+  return {
+    text: finalResults.slice(previousFinalCount).join(' '),
+    finalCount: finalResults.length,
+  };
+}
+
 export function createLocalDictationController({
   getConstructor,
   onFinalText,
@@ -148,13 +159,9 @@ export function createLocalDictationController({
       recognition = nextRecognition;
       nextRecognition.onresult = (event) => {
         if (request !== generation || recognition !== nextRecognition) return;
-        const finalResults = Array.from(event.results)
-          .filter((result) => result.isFinal)
-          .map((result) => result[0].transcript.trim())
-          .filter(Boolean);
-        const newText = finalResults.slice(finalResultCount).join(' ');
-        finalResultCount = finalResults.length;
-        if (newText) onFinalText(newText);
+        const next = takeFinalDictationText(event, finalResultCount);
+        finalResultCount = next.finalCount;
+        if (next.text) onFinalText(next.text);
       };
       nextRecognition.onerror = (event) => {
         if (request !== generation || recognition !== nextRecognition) return;

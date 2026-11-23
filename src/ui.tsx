@@ -1,5 +1,24 @@
 import type { ReactNode } from 'react';
 
+export function BrandMark({ size = 20 }: { size?: number }) {
+  return (
+    <svg
+      className="brand-mark"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="#a4e5cf"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M4 15v-4m4 7V8m4 13V4m4 14V8m4 7v-4" />
+    </svg>
+  );
+}
+
 export function Icon({
   name,
   size = 18,

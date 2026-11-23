@@ -2,6 +2,10 @@ node_modules
 build/
 dist
 release/
+release-connection-fix/
+release-ready/
+release-key-mask/
+release-sdk-migration/
 *.tsbuildinfo
 .impeccable/live
 .impeccable/hook.cache.json
