@@ -4,6 +4,8 @@ import {
   MAX_PACKET_CHARS,
   MAX_PACKET_FILE_BYTES,
   MAX_PACKET_PAGES,
+  type PdfLoadingTaskLike,
+  type PdfTaskOpener,
 } from './packet-extractor';
 
 function buildMinimalPdf(pages: string[]): Uint8Array {
@@ -124,5 +126,100 @@ describe('packet text extractor', () => {
       name: 'oversized.pdf',
       bytes: new Uint8Array(MAX_PACKET_FILE_BYTES + 1),
     })).toThrow(/10 MB/);
+  });
+
+  it('destroys PDF loadingTask on document-parse timeout and holds the queue until cleanup settles', async () => {
+    let destroyCalls = 0;
+    let rejectDocLoad!: (reason?: unknown) => void;
+    let resolveDestroy!: () => void;
+    let secondStarted = false;
+
+    const slowParseOpener: PdfTaskOpener = async () => ({
+      promise: new Promise((_resolve, reject) => {
+        rejectDocLoad = reject;
+      }),
+      destroy: () => {
+        destroyCalls += 1;
+        return new Promise<void>((resolve) => {
+          resolveDestroy = resolve;
+        });
+      },
+    } as unknown as PdfLoadingTaskLike);
+
+    const secondOpener: PdfTaskOpener = async () => {
+      secondStarted = true;
+      return {
+        promise: Promise.resolve({
+          numPages: 1,
+          getPage: async () => ({
+            getTextContent: async () => ({ items: [{ str: 'Second PDF ready', hasEOL: false }] }),
+            cleanup: () => {},
+          }),
+        }),
+        destroy: async () => {},
+      } as unknown as PdfLoadingTaskLike;
+    };
+
+    const first = extractPacketText(
+      { name: 'slow-parse.pdf', bytes: buildMinimalPdf(['Slow']) },
+      { timeoutMs: 30, cleanupGraceMs: 500, openPdfTask: slowParseOpener },
+    );
+    const second = extractPacketText(
+      { name: 'second.pdf', bytes: buildMinimalPdf(['Second']) },
+      { openPdfTask: secondOpener },
+    );
+
+    await expect(first).rejects.toThrow('Packet extraction timed out.');
+    expect(destroyCalls).toBe(1);
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(secondStarted).toBe(false);
+
+    rejectDocLoad(new Error('cancelled'));
+    resolveDestroy();
+
+    await expect(second).resolves.toEqual({
+      text: 'Second PDF ready',
+      truncated: false,
+      pageCount: 1,
+    });
+    expect(secondStarted).toBe(true);
+    expect(destroyCalls).toBe(1);
+  });
+
+  it('absorbs synchronous destroy throws and releases the extraction queue after cleanupGraceMs', async () => {
+    let destroyCalled = false;
+    let settleHungPage!: () => void;
+
+    const hungOpener: PdfTaskOpener = async () => ({
+      promise: Promise.resolve({
+        numPages: 1,
+        getPage: () => new Promise<never>((_resolve, reject) => {
+          settleHungPage = () => reject(new Error('settled after grace'));
+        }),
+      }),
+      destroy: () => {
+        destroyCalled = true;
+        throw new Error('synchronous destroy failure');
+      },
+    } as unknown as PdfLoadingTaskLike);
+
+    const first = extractPacketText(
+      { name: 'hung.pdf', bytes: buildMinimalPdf(['Hung']) },
+      { timeoutMs: 25, cleanupGraceMs: 35, openPdfTask: hungOpener },
+    );
+    const second = extractPacketText({
+      name: 'next.md',
+      bytes: new TextEncoder().encode('Queue recovered after grace period'),
+    });
+
+    await expect(first).rejects.toThrow('Packet extraction timed out.');
+    expect(destroyCalled).toBe(true);
+    await expect(second).resolves.toEqual({
+      text: 'Queue recovered after grace period',
+      truncated: false,
+    });
+
+    settleHungPage();
   });
 });

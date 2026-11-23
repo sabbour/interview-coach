@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentAssetStore } from './agent-assets';
 import { AgentRuntime } from './agent-runtime';
 import { createActivityRecorder } from './activity';
@@ -680,5 +680,89 @@ describe('CopilotSdkRuntime with real copilot-runtime', () => {
     expect(reviewed?.review.keep[0]?.text).toContain('quorum replication');
 
     agentRuntime.closeInterview('iv-1');
+  }, 30_000);
+
+  it('unregisters sessionId when createSession rejects and clears sessions on close', async () => {
+    const userDataPath = await makeTempDir('ic-sdk-cleanup-');
+    const reader: PublicReaderAdapter = {
+      read: async () => [],
+    };
+    const runtime = new CopilotSdkRuntime({ userDataPath, reader });
+    activeRuntimes.push(runtime);
+
+    await runtime.warmup();
+    const internal = runtime as unknown as {
+      requestHandler: FoundryCopilotRequestHandler;
+      client: { createSession: (config: { sessionId: string }) => Promise<unknown> };
+    };
+
+    const rejectedSessionIds: string[] = [];
+    const spy = vi.spyOn(internal.client, 'createSession').mockImplementation(async (config) => {
+      rejectedSessionIds.push(config.sessionId);
+      expect(internal.requestHandler.getSession(config.sessionId)).toBeDefined();
+      throw new Error('Simulated createSession failure');
+    });
+
+    await expect(runtime.runSetupTurn({
+      conversationId: 'conv-create-fail',
+      messages: [{ role: 'user', text: 'Practice Contoso system design' }],
+      endpoint: 'https://contoso.services.ai.azure.com',
+      deployment: 'gpt-6.2-sol',
+      apiKey: 'secret-foundry-key',
+    })).rejects.toThrow('Simulated createSession failure');
+
+    await expect(runtime.runSetupTurn({
+      messages: [{ role: 'user', text: 'Practice stateless setup turn' }],
+      endpoint: 'https://contoso.services.ai.azure.com',
+      deployment: 'gpt-6.2-sol',
+      apiKey: 'secret-foundry-key',
+    })).rejects.toThrow('Simulated createSession failure');
+
+    expect(rejectedSessionIds).toHaveLength(2);
+    for (const id of rejectedSessionIds) {
+      expect(id).toMatch(/^setup-/);
+      expect(internal.requestHandler.getSession(id)).toBeUndefined();
+    }
+    spy.mockRestore();
+
+    internal.requestHandler.registerSession('lingering-session', {
+      endpoint: 'https://contoso.services.ai.azure.com',
+      deployment: 'gpt-6.2-sol',
+      apiKey: 'secret-foundry-key',
+      minOutputTokens: 1024,
+      deadlineMs: 5_000,
+    });
+    expect(internal.requestHandler.getSession('lingering-session')).toBeDefined();
+
+    let resolvePendingCreate!: (value: unknown) => void;
+    let inFlightSessionId = '';
+    const disconnectSpy = vi.fn(async () => {});
+    vi.spyOn(internal.client, 'createSession').mockImplementationOnce((config) => {
+      inFlightSessionId = config.sessionId;
+      return new Promise((resolve) => {
+        resolvePendingCreate = resolve;
+      });
+    });
+
+    const inFlightTurn = runtime.runSetupTurn({
+      conversationId: 'conv-close-race',
+      messages: [{ role: 'user', text: 'Concurrent close check' }],
+      endpoint: 'https://contoso.services.ai.azure.com',
+      deployment: 'gpt-6.2-sol',
+      apiKey: 'secret-foundry-key',
+    });
+
+    while (!inFlightSessionId) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(internal.requestHandler.getSession(inFlightSessionId)).toBeDefined();
+
+    await runtime.close();
+    expect(internal.requestHandler.getSession('lingering-session')).toBeUndefined();
+
+    resolvePendingCreate({ disconnect: disconnectSpy });
+    await expect(inFlightTurn).rejects.toThrow('Copilot runtime is closed.');
+    expect(disconnectSpy).toHaveBeenCalledTimes(1);
+    expect(internal.requestHandler.getSession(inFlightSessionId)).toBeUndefined();
   }, 30_000);
 });

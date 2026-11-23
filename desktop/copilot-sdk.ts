@@ -15,7 +15,7 @@ import {
   type Tool,
   type ToolResultObject,
 } from '@github/copilot-sdk';
-import { getDomain } from 'tldts';
+import { containedRedirect } from './public-reader';
 import {
   AgentAdapterError,
   recoverCanonicalQuote,
@@ -126,20 +126,6 @@ function matchesApprovedDomain(urlHref: string, approvedDomains: readonly string
       const normalized = domain.toLowerCase().replace(/\.$/, '');
       return host === normalized || host.endsWith(`.${normalized}`);
     });
-  } catch {
-    return false;
-  }
-}
-
-function hasContainedRegistrableDomain(finalHref: string, requestedHref: string): boolean {
-  try {
-    const finalHost = new URL(finalHref).hostname.toLowerCase().replace(/\.$/, '');
-    const requestedHost = new URL(requestedHref).hostname.toLowerCase().replace(/\.$/, '');
-    if (finalHost === requestedHost || finalHost.endsWith(`.${requestedHost}`)) return true;
-    const opts = { allowPrivateDomains: true };
-    const finalDomain = getDomain(finalHost, opts);
-    const requestedDomain = getDomain(requestedHost, opts);
-    return Boolean(finalDomain && requestedDomain && finalDomain === requestedDomain);
   } catch {
     return false;
   }
@@ -529,6 +515,10 @@ export class FoundryCopilotRequestHandler extends CopilotRequestHandler {
 
   getSession(sessionId: string): SessionTransportContext | undefined {
     return this.sessions.get(sessionId);
+  }
+
+  clear() {
+    this.sessions.clear();
   }
 
   protected override async openWebSocket(_ctx: CopilotRequestContext): Promise<CopilotWebSocketHandler> {
@@ -932,11 +922,12 @@ function createPublicReaderTool(tracker: PublicReaderTracker): Tool<{ urls: stri
               continue;
             }
             const cleanFinal = sanitizeHttpsUrl(page.url);
-            if (!cleanFinal) continue;
-            const domainAllowed = tracker.approvedDomains && tracker.approvedDomains.length > 0
-              ? matchesApprovedDomain(cleanFinal, tracker.approvedDomains)
-                || hasContainedRegistrableDomain(cleanFinal, page.requestedUrl)
-              : hasContainedRegistrableDomain(cleanFinal, page.requestedUrl);
+            const cleanRequested = sanitizeHttpsUrl(page.requestedUrl);
+            if (!cleanFinal || !cleanRequested) continue;
+            const finalHost = new URL(cleanFinal).hostname;
+            const requestedHost = new URL(cleanRequested).hostname;
+            const domainAllowed = containedRedirect(finalHost, requestedHost)
+              || Boolean(tracker.approvedDomains?.length && matchesApprovedDomain(cleanFinal, tracker.approvedDomains));
             if (!domainAllowed) continue;
             const clippedText = page.text.slice(0, Math.min(12_000, charsLeft));
             if (!clippedText.trim()) continue;
@@ -1965,19 +1956,29 @@ export class CopilotSdkRuntime {
         fetch: input.fetch,
       };
       this.requestHandler.registerSession(sessionId, sessionCtxInit);
-      const createdSession = await client.createSession(this.buildByokSessionConfig({
-        sessionId,
-        endpoint: input.endpoint,
-        deployment: input.deployment,
-        apiKey: input.apiKey,
-        maxOutputTokens: SETUP_MIN_TOKENS,
-        systemPrompt: this.buildSetupSystemPrompt(hasPackets),
-        tools: this.createSetupTools(
-          () => (conversationId ? this.setupSessions.get(conversationId)?.activeTurn ?? null : oneShotState),
-          hasPackets,
-        ),
-      }));
-      session = createdSession;
+      try {
+        session = await client.createSession(this.buildByokSessionConfig({
+          sessionId,
+          endpoint: input.endpoint,
+          deployment: input.deployment,
+          apiKey: input.apiKey,
+          maxOutputTokens: SETUP_MIN_TOKENS,
+          systemPrompt: this.buildSetupSystemPrompt(hasPackets),
+          tools: this.createSetupTools(
+            () => (conversationId ? this.setupSessions.get(conversationId)?.activeTurn ?? null : oneShotState),
+            hasPackets,
+          ),
+        }));
+      } catch (error) {
+        this.requestHandler.unregisterSession(sessionId);
+        throw error;
+      }
+      if (this.closed) {
+        this.requestHandler.unregisterSession(sessionId);
+        await session.disconnect().catch(() => {});
+        await client.deleteSession(sessionId).catch(() => {});
+        throw new AgentAdapterError('provider_unavailable', 'Copilot runtime is closed.', false);
+      }
       if (conversationId) {
         entry = {
           conversationId,
@@ -1995,6 +1996,11 @@ export class CopilotSdkRuntime {
         };
         this.setupSessions.set(conversationId, entry);
       }
+    }
+
+    if (this.closed) {
+      this.requestHandler.unregisterSession(sessionId);
+      throw new AgentAdapterError('provider_unavailable', 'Copilot runtime is closed.', false);
     }
 
     const { promptUrls: candidatePromptUrls, urlLookup } = buildSanitizedUrlLookup(rawUserUrls);
@@ -2300,6 +2306,9 @@ export class CopilotSdkRuntime {
         systemPrompt,
         tools,
       }));
+      if (this.closed) {
+        throw new AgentAdapterError('provider_unavailable', 'Copilot runtime is closed.', false);
+      }
       const liveBridge = attachActivityBridge(session, options.activities, (name) => {
         if (name === 'public-reader') return { pageCount: readerTracker.lastReadCount };
         return null;
@@ -2472,6 +2481,9 @@ export class CopilotSdkRuntime {
         systemPrompt,
         tools: [submitTool],
       }));
+      if (this.closed) {
+        throw new AgentAdapterError('provider_unavailable', 'Copilot runtime is closed.', false);
+      }
 
       const assistantEvent = await session.sendAndWait(
         { prompt: input.input },
@@ -2560,6 +2572,7 @@ export class CopilotSdkRuntime {
       if (client) {
         await this.stopClientInstance(client);
       }
+      this.requestHandler.clear();
       await fs.rm(this.runtimeDataDir, { recursive: true, force: true }).catch(() => {});
     })();
     return this.closingPromise;
