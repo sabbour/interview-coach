@@ -7,6 +7,7 @@ import {
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import { flushSync } from 'react-dom';
 import { QUESTIONS, parseSetup, scoreAnswer, type Question } from './data';
 import { finishAnswer, freshFeedback, requestFeedback, type FeedbackState } from './feedback';
 import {
@@ -202,6 +203,7 @@ function App() {
   const [microphoneDevices, setMicrophoneDevices] = useState<MicrophoneChoice[]>([]);
   const [microphoneDevicesLoaded, setMicrophoneDevicesLoaded] = useState(false);
   const [microphoneDeviceId, setMicrophoneDeviceId] = useState(loadMicrophoneDeviceId);
+  const microphoneRefreshSeqRef = useRef(0);
   const [speechCapturePending, setSpeechCapturePending] = useState(false);
   const [speechPreviewMessage, setSpeechPreviewMessage] = useState<Partial<Record<VoiceRole, string>>>({});
   const [savedAttempts, setSavedAttempts] = useState<SavedAttempt[]>([]);
@@ -332,6 +334,7 @@ function App() {
   );
 
   const refreshMicrophoneDevices = async () => {
+    const sequence = ++microphoneRefreshSeqRef.current;
     if (!navigator.mediaDevices?.enumerateDevices) {
       setMicrophoneDevices([]);
       setMicrophoneDevicesLoaded(true);
@@ -339,11 +342,15 @@ function App() {
     }
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
+      if (sequence !== microphoneRefreshSeqRef.current) return;
       setMicrophoneDevices(microphoneChoices(devices));
     } catch {
+      if (sequence !== microphoneRefreshSeqRef.current) return;
       setMicrophoneDevices([]);
     } finally {
-      setMicrophoneDevicesLoaded(true);
+      if (sequence === microphoneRefreshSeqRef.current) {
+        setMicrophoneDevicesLoaded(true);
+      }
     }
   };
 
@@ -1313,24 +1320,29 @@ function App() {
     event: ReactKeyboardEvent<HTMLTextAreaElement>,
     onSubmit: () => void,
     onChange: (value: string) => void,
+    canSubmit = true,
   ) => {
     const action = composerEnterAction(event.nativeEvent);
     if (action === 'ignore') return;
     event.preventDefault();
     if (action === 'block') return;
     if (action === 'submit') {
-      onSubmit();
+      if (canSubmit) onSubmit();
       return;
     }
 
     const field = event.currentTarget;
     const next = insertComposerNewline(field.value, field.selectionStart, field.selectionEnd);
-    onChange(next.value);
-    window.requestAnimationFrame(() => field.setSelectionRange(next.caret, next.caret));
+    flushSync(() => onChange(next.value));
+    if (field.isConnected) field.setSelectionRange(next.caret, next.caret);
+    window.requestAnimationFrame(() => {
+      if (field.isConnected) field.setSelectionRange(next.caret, next.caret);
+    });
   };
 
   const sendCoachMessage = async () => {
     if (!session || !currentQuestion || coachRequestPending
+      || speechCapturePending || (listening && !desktopCaptureRef.current)
       || !coachDraftRef.current.trim() || !window.interviewCoach) return;
     if (desktopCaptureRef.current) await finishDesktopCapture();
     else stopRecognition();
@@ -1670,7 +1682,7 @@ function App() {
     } catch {
       if (generation !== setupChatGeneration.current) return;
       setSetupChatFailed(true);
-      setSetupMessage('Setup could not continue. Check your Foundry settings and try again.');
+      setSetupMessage('Setup could not continue. Retry the request.');
     } finally {
       if (generation === setupChatGeneration.current) {
         setupChatPendingRef.current = false;
@@ -2855,6 +2867,8 @@ function App() {
                           setDraft(value);
                           setSetupMessage('');
                         },
+                        !(setupChatPending || (isDesktopApp
+                          && (setupDictationListening || setupDictationPending || speechCapturePending))),
                       );
                     }}
                     onChange={(event) => {
@@ -3176,6 +3190,9 @@ function App() {
                           setCoachReply('');
                           setCoachRequestError('');
                         },
+                        !(coachRequestPending || !coachDraft.trim()
+                          || speechCapturePending
+                          || (listening && !desktopCaptureRef.current)),
                       );
                     }}
                     onChange={(event) => {
@@ -3255,6 +3272,14 @@ function App() {
                         setMicRetrySuggested(false);
                         setSession((current) => current ? { ...current, draft: value } : current);
                       },
+                      !(Boolean(savedAnswer)
+                        || (!answerDraft.trim() && !desktopCaptureRef.current)
+                        || speechCapturePending
+                        || assessmentPending
+                        || questionGenerationPending
+                        || feedbackPlaying
+                        || feedbackPlaybackPending
+                        || (listening && !desktopCaptureRef.current)),
                     );
                   }}
                   onChange={(event) => {

@@ -25,7 +25,9 @@ describe('composer keyboard handling', () => {
     ['Ctrl+Shift+Enter', { ctrlKey: true, shiftKey: true }, 'block'],
     ['Alt+Enter', { altKey: true }, 'ignore'],
     ['IME composition', { isComposing: true }, 'ignore'],
+    ['IME composition with Shift+Enter', { isComposing: true, shiftKey: true }, 'ignore'],
     ['IME key code', { keyCode: 229 }, 'ignore'],
+    ['IME key code with Shift+Enter', { keyCode: 229, shiftKey: true }, 'ignore'],
     ['a repeated key', { repeat: true }, 'block'],
     ['a different key', { key: 'Escape' }, 'ignore'],
   ] as const)('handles %s', (_name, overrides, action) => {

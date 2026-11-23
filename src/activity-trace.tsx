@@ -1,4 +1,12 @@
-import type { ActivityMeta, ActivityName, ActivityStep, ActivityTarget } from '../desktop/activity';
+import { useState } from 'react';
+import type {
+  ActivityCategory,
+  ActivityMeta,
+  ActivityName,
+  ActivityStep,
+  ActivityTarget,
+} from '../desktop/activity';
+import { Icon } from './ui';
 
 const activityLabels: Record<ActivityName, string> = {
   'setup-planner': 'Plan setup',
@@ -14,6 +22,12 @@ const activityLabels: Record<ActivityName, string> = {
   'sample-question': 'Select sample question',
   'local-answer-score': 'Score answer locally',
   'local-review': 'Build local review summary',
+};
+
+const categoryLabels: Record<ActivityCategory, string> = {
+  skill: 'Skill',
+  tool: 'Tool',
+  local: 'Local',
 };
 
 const maxActivitySteps = 300;
@@ -118,6 +132,24 @@ function describeMeta(step: ActivityStep) {
   return details.length ? details.join(' · ') : null;
 }
 
+function summarizeCompletedSteps(steps: readonly ActivityStep[]) {
+  let skills = 0;
+  let tools = 0;
+  let locals = 0;
+  let totalDurationMs = 0;
+  for (const step of steps) {
+    if (step.category === 'skill') skills += 1;
+    else if (step.category === 'tool') tools += 1;
+    else locals += 1;
+    totalDurationMs += step.durationMs ?? 0;
+  }
+  const counts: string[] = [];
+  if (skills > 0) counts.push(`${skills} ${skills === 1 ? 'skill' : 'skills'}`);
+  if (tools > 0) counts.push(`${tools} ${tools === 1 ? 'tool' : 'tools'}`);
+  if (locals > 0) counts.push(`${locals} ${locals === 1 ? 'local step' : 'local steps'}`);
+  return `Used ${counts.join(', ')} · ${formatDuration(totalDurationMs)}`;
+}
+
 export function ActivityTrace({
   steps,
   label = 'Activity trace',
@@ -125,31 +157,49 @@ export function ActivityTrace({
   steps: readonly ActivityStep[];
   label?: string;
 }) {
+  const [override, setOverride] = useState<{ key: string; open: boolean } | null>(null);
   if (steps.length === 0) return null;
-  const hasRunning = steps.some((step) => step.status === 'running');
+
+  const runningStep = [...steps].reverse().find((step) => step.status === 'running');
+  const hasRunning = runningStep !== undefined;
   const hasFailed = steps.some((step) => step.status === 'failed');
+  const autoOpen = hasRunning || hasFailed;
+  const stateKey = `${steps.at(-1)?.scopeId ?? ''}:${hasRunning}:${hasFailed}`;
+  const isOpen = override?.key === stateKey ? override.open : autoOpen;
+  const summaryStatus = runningStep ? 'running' : hasFailed ? 'failed' : 'completed';
+  const summaryText = runningStep
+    ? `Running: ${activityLabels[runningStep.name]}`
+    : hasFailed
+      ? `Failed · ${steps.length} ${steps.length === 1 ? 'step' : 'steps'}`
+      : summarizeCompletedSteps(steps);
 
   return (
     <section className="activity-trace" aria-label={label}>
-      <details className="activity-trace__details" open={hasRunning || hasFailed}>
-        <summary>
-          <span>{label}</span>
-          <span className="activity-trace__summary-status">
-            {hasFailed ? 'Needs attention' : hasRunning ? 'In progress' : 'Complete'}
+      <button
+        type="button"
+        className="activity-trace__summary"
+        aria-expanded={isOpen}
+        onClick={() => setOverride({ key: stateKey, open: !isOpen })}
+      >
+        <span className={`activity-trace__dot activity-trace__dot--${summaryStatus}`} aria-hidden="true" />
+        <span className="activity-trace__summary-text">{summaryText}</span>
+        {hasFailed && (
+          <span className="activity-trace__summary-status activity-trace__summary-status--failed">
+            Needs attention
           </span>
-          <span className="activity-trace__count">
-            {steps.length} {steps.length === 1 ? 'step' : 'steps'}
-          </span>
-        </summary>
+        )}
+        <Icon name="chevron" size={16} />
+      </button>
+      {isOpen && (
         <ol className="activity-trace__steps">
           {steps.map((step) => (
             <li className={`activity-trace__step activity-trace__step--${step.status}`} key={step.id}>
-              <span className="activity-trace__dot" aria-hidden="true" />
+              <span className={`activity-trace__dot activity-trace__dot--${step.status}`} aria-hidden="true" />
               <div className="activity-trace__step-copy">
                 <strong>{activityLabels[step.name]}</strong>
-                <span className="activity-trace__step-kind">{step.category}</span>
+                <span className="activity-trace__step-kind">{categoryLabels[step.category]}</span>
                 {step.bundledSkills.map((skill) => (
-                  <span className="activity-trace__tag" key={skill}>{skill}</span>
+                  <span className="activity-trace__tag" key={skill}>{`+ ${skill}`}</span>
                 ))}
                 {describeMeta(step) && (
                   <span className="activity-trace__meta">{describeMeta(step)}</span>
@@ -165,7 +215,7 @@ export function ActivityTrace({
             </li>
           ))}
         </ol>
-      </details>
+      )}
     </section>
   );
 }

@@ -1331,7 +1331,7 @@ async function runSetupChatSmoke(window: BrowserWindow) {
     field.setSelectionRange(7, 7);
     if (!pressEnter({ ctrlKey: true })) throw new Error('Ctrl+Enter did not insert a newline.');
     await new Promise((resolve) => setTimeout(resolve, 30));
-    if (field.value !== 'Product\n manager' || field.selectionStart !== 8) {
+    if (field.value !== 'Product\\n manager' || field.selectionStart !== 8) {
       throw new Error('Ctrl+Enter did not preserve the newline caret position.');
     }
     fill('Product manager');
@@ -1340,6 +1340,11 @@ async function runSetupChatSmoke(window: BrowserWindow) {
     }
     if (!pressEnter()) throw new Error('Enter did not submit the setup draft.');
     await waitFor(() => button('.setup-form button', 'Retry'), 'failed setup');
+    const failedSummary = document.querySelector('.activity-trace__summary');
+    if (failedSummary?.getAttribute('aria-expanded') !== 'true'
+      || !failedSummary.textContent?.includes('Failed · 1 step')) {
+      throw new Error('Failed setup trace did not auto-expand with failure summary.');
+    }
     if (!document.querySelector('.setup-dictation-status').textContent.includes('response token limit')) {
       throw new Error('The setup token error was hidden.');
     }
@@ -1348,6 +1353,17 @@ async function runSetupChatSmoke(window: BrowserWindow) {
     }
     button('.setup-form button', 'Retry').click();
     await waitFor(() => document.querySelectorAll('.setup-choice').length === 2, 'suggested answers');
+    const settledSummary = document.querySelector('.activity-trace__summary');
+    if (settledSummary?.getAttribute('aria-expanded') !== 'false'
+      || !settledSummary.textContent?.includes('Used 1 skill')) {
+      throw new Error('Settled setup trace did not collapse with Copilot summary.');
+    }
+    settledSummary.click();
+    await waitFor(() => settledSummary.getAttribute('aria-expanded') === 'true'
+      && Boolean(document.querySelector('.activity-trace__steps')), 'manual trace expand');
+    settledSummary.click();
+    await waitFor(() => settledSummary.getAttribute('aria-expanded') === 'false'
+      && !document.querySelector('.activity-trace__steps'), 'manual trace collapse');
     if (document.querySelectorAll('.setup-chat-message--user').length !== 1) {
       throw new Error('Retry duplicated the user message.');
     }
@@ -1718,8 +1734,10 @@ async function runSmoke(window: BrowserWindow) {
     await waitFor(() => document.querySelector('.setup-chat-message--user'), 'setup transcript');
     await waitFor(() => document.querySelector('.setup-choice'), 'setup choices');
     document.querySelector('.setup-choice').click();
-    Array.from(document.querySelectorAll('.setup-picker button'))
-      .find((button) => button.textContent?.trim() === 'Continue').click();
+    const continueSetupButton = () => Array.from(document.querySelectorAll('.setup-picker button'))
+      .find((button) => button.textContent?.trim() === 'Continue');
+    await waitFor(() => continueSetupButton() && !continueSetupButton().disabled, 'selected setup choice');
+    continueSetupButton().click();
     await waitFor(() => document.querySelector('.setup-plan .setup-action'), 'setup plan');
     document.querySelector('.setup-plan .setup-action').click();
     await waitFor(() => document.querySelector('.call-screen'), 'prepared interview');
@@ -1792,15 +1810,8 @@ async function runSmoke(window: BrowserWindow) {
     if (restoredInterviewDraft !== preservedInterviewDraft) {
       throw new Error('Coach routing changed the interview draft.');
     }
-    if (!slowProbeMode) {
-      document.querySelector('.feedback-cue button').click();
-      await waitFor(
-        () => document.querySelector('.feedback-queued')?.textContent?.trim() === 'Feedback queued',
-        'queued Coach feedback',
-      );
-      if (document.querySelector('.feedback-cue button')) {
-        throw new Error('Queued feedback must be passive status, not a disabled action.');
-      }
+    if (!slowProbeMode && document.querySelector('.feedback-cue button')) {
+      throw new Error('Feedback action was visible before the answer was sent.');
     }
     const firstSendButton = document.querySelector('.answer-composer .primary-button');
     const firstSendStartedAt = performance.now();
@@ -1812,6 +1823,9 @@ async function runSmoke(window: BrowserWindow) {
     const firstSendElapsedMs = performance.now() - firstSendStartedAt;
     const answerSaved = Boolean(document.querySelector('.answer-saved'));
     if (!slowProbeMode) {
+      await waitFor(() => document.querySelector('.feedback-cue button'), 'post-answer feedback action');
+      document.querySelector('.feedback-cue button').click();
+      await waitFor(() => document.querySelector('.answer-feedback'), 'Coach answer feedback');
       await waitFor(() => document.querySelector('.coverage-status')?.textContent?.includes('Decision-1'), 'Decision coverage');
       const coveredCount = document.querySelectorAll('.answer-points li.covered').length;
       if (coveredCount < 1) throw new Error('Decision coverage did not update the Answer Guide.');
@@ -1857,6 +1871,10 @@ async function runSmoke(window: BrowserWindow) {
         restoredInterviewDraft,
       };
     }
+    await waitFor(() => {
+      const button = document.querySelector('.answer-composer .primary-button');
+      return button instanceof HTMLButtonElement && !button.disabled;
+    }, 'enabled Next question');
     document.querySelector('.answer-composer .primary-button').click();
     await waitFor(() => document.querySelector('#question-title')?.textContent?.trim() === 'What did you decide, and why?', 'Interviewer probe');
     await waitFor(() => document.querySelector('.portrait-wrap--speaking'), 'next question autoplay');

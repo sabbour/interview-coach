@@ -83,7 +83,7 @@ describe('synthetic cloud connection tests', () => {
       store: false,
       instructions: 'Return only the JSON object {"ok":true}.',
       input: 'Synthetic connection test.',
-      max_output_tokens: 32,
+      max_output_tokens: 1024,
     });
     await expect(createFoundryAdapters({ ...options, apiKey: 'unused-key', fetch })
       .setup([{ role: 'user', text: 'Engineer' }])).resolves.toEqual(plan);
@@ -177,6 +177,32 @@ describe('synthetic cloud connection tests', () => {
     expect(setupFailureMessage(error)).not.toContain('private');
     expect(JSON.stringify(result)).not.toContain('foundry-request-1');
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [{ status: 'incomplete', incomplete_details: { reason: 'other' }, output: [] },
+      'Foundry did not return a completed connection test reply. Retry the request. (HTTP 200; request ID conn-request-1)'],
+    [{ status: 'completed', output_text: 'private-invalid-output' },
+      'Foundry returned an invalid connection test reply. Retry the request. (HTTP 200; request ID conn-request-1)'],
+  ])('uses connection test reply wording when connection tests fail on model output', async (payload, expectedMessage) => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify(payload), {
+      headers: {
+        'content-type': 'application/json',
+        'x-request-id': 'conn-request-1',
+      },
+    })) as unknown as typeof globalThis.fetch;
+    const result = await testResponsesConnection({
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'gpt-6.2-sol',
+    }, 'private-key', fetch);
+    expect(result).toEqual({
+      ok: false,
+      backend: 'foundry',
+      error: 'provider_unavailable',
+      message: expectedMessage,
+    });
+    expect(result.message).not.toContain('setup reply');
+    expect(result.message).not.toContain('private');
   });
 
   it('shows a timeout as a retryable setup error with no hidden retry', async () => {

@@ -5,8 +5,8 @@ type ComposerKeyboardEvent = Pick<
 
 export const composerEnterAction = (event: ComposerKeyboardEvent) => {
   if (event.key !== 'Enter') return 'ignore';
-  if (event.shiftKey) return 'block';
   if (event.isComposing || event.keyCode === 229) return 'ignore';
+  if (event.shiftKey) return 'block';
   if (event.repeat) return 'block';
   if (event.ctrlKey) {
     return event.altKey || event.metaKey ? 'ignore' : 'newline';

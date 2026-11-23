@@ -314,31 +314,57 @@ button:disabled {
   color: var(--muted);
 }
 
-.activity-trace__details > summary {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+.activity-trace__summary {
+  display: flex;
+  width: 100%;
   align-items: center;
-  gap: 12px;
-  min-height: 46px;
-  padding: 10px 14px;
+  gap: 10px;
+  min-height: 44px;
+  padding: 9px 14px;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
   color: var(--text);
   font-size: 14px;
-  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  text-align: left;
   cursor: pointer;
-  list-style: none;
 }
 
-.activity-trace__details > summary::-webkit-details-marker {
-  display: none;
+.activity-trace__summary:hover {
+  background: var(--field);
+}
+
+.activity-trace__summary .icon {
+  flex-shrink: 0;
+  color: var(--muted);
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.activity-trace__summary[aria-expanded="true"] .icon {
+  transform: rotate(180deg);
+}
+
+.activity-trace__summary-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .activity-trace__summary-status,
-.activity-trace__count,
 .activity-trace__step-status {
+  flex-shrink: 0;
   color: var(--muted);
   font-size: 14px;
   font-variant-numeric: tabular-nums;
   font-weight: 500;
+}
+
+.activity-trace__summary-status--failed {
+  color: var(--danger);
 }
 
 .activity-trace__steps {
@@ -359,23 +385,27 @@ button:disabled {
 }
 
 .activity-trace__dot {
+  flex-shrink: 0;
   width: 7px;
   height: 7px;
-  margin-top: 6px;
   border-radius: 50%;
   background: var(--line-strong);
 }
 
-.activity-trace__step--running .activity-trace__dot {
+.activity-trace__step .activity-trace__dot {
+  margin-top: 6px;
+}
+
+.activity-trace__dot--running {
   background: var(--accent);
   animation: activity-pulse 1.4s ease-in-out infinite;
 }
 
-.activity-trace__step--completed .activity-trace__dot {
+.activity-trace__dot--completed {
   background: var(--accent);
 }
 
-.activity-trace__step--failed .activity-trace__dot {
+.activity-trace__dot--failed {
   background: var(--danger);
 }
 
@@ -395,7 +425,6 @@ button:disabled {
 
 .activity-trace__step-kind {
   color: var(--muted);
-  text-transform: capitalize;
 }
 
 .activity-trace__tag {
@@ -426,8 +455,12 @@ button:disabled {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .activity-trace__step--running .activity-trace__dot {
+  .activity-trace__dot--running {
     animation: none;
+  }
+
+  .activity-trace__summary .icon {
+    transition: none;
   }
 }
 

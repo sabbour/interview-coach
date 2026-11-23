@@ -306,6 +306,59 @@ function createFoundryRequest(options: FoundryOptions) {
   };
 }
 
+const MIN_FOUNDRY_RESPONSE_TOKENS = 4_096;
+const CONNECTION_TEST_MAX_OUTPUT_TOKENS = 1_024;
+
+async function requestFoundryText(
+  send: ReturnType<typeof createFoundryRequest>,
+  deployment: string,
+  body: JsonRecord,
+  deadlineMs: number,
+  diagnostic: RequestDiagnostic,
+  onRequest?: () => void,
+  onOutput?: () => void,
+  onRejection?: (reason: SetupFailureReason) => void,
+) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    diagnostic.status = undefined;
+    diagnostic.requestId = undefined;
+    diagnostic.providerError = undefined;
+    diagnostic.transportError = undefined;
+    onRequest?.();
+    const payload = await send<JsonRecord>({
+      model: deployment,
+      store: false,
+      ...body,
+    }, deadlineMs, diagnostic);
+    let reason: SetupFailureReason | undefined;
+    onOutput?.();
+    let outputText: string | null;
+    try {
+      outputText = completedOutputText(payload, (value) => {
+        reason = value;
+        onRejection?.(value);
+      });
+    } catch (error) {
+      if (!(error instanceof FoundryResponseError)) throw error;
+      throw new FoundryResponseError(
+        error.code,
+        error.message,
+        diagnostic.status ?? error.status,
+        error.reason,
+        diagnostic.requestId ?? error.requestId,
+        error.providerCode,
+        error.providerParam,
+      );
+    }
+    if (outputText !== null) return { payload, outputText };
+    if (attempt === 0 && diagnostic.status === 200
+      && isRecord(payload) && payload.status === 'completed'
+      && (reason === 'output_empty' || reason === 'empty_output_text')) continue;
+    return { payload, outputText: null, rejection: reason };
+  }
+  throw new Error('Foundry request retry limit was exceeded.');
+}
+
 export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapters, 'responses' | 'discovery'> & {
   setup: (messages: SetupMessage[]) => Promise<import('./setup-chat').SetupReply>;
 } {
@@ -315,45 +368,14 @@ export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapte
     store: false,
     ...body,
   }, deadlineMs, diagnostic);
-  const requestText = async (
+  const requestText = (
     body: JsonRecord,
     deadlineMs: number,
     diagnostic: RequestDiagnostic,
     onRequest?: () => void,
     onOutput?: () => void,
     onRejection?: (reason: SetupFailureReason) => void,
-  ) => {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      onRequest?.();
-      const payload = await request<JsonRecord>(body, deadlineMs, diagnostic);
-      let reason: SetupFailureReason | undefined;
-      onOutput?.();
-      let outputText: string | null;
-      try {
-        outputText = completedOutputText(payload, (value) => {
-          reason = value;
-          onRejection?.(value);
-        });
-      } catch (error) {
-        if (!(error instanceof FoundryResponseError)) throw error;
-        throw new FoundryResponseError(
-          error.code,
-          error.message,
-          diagnostic.status ?? error.status,
-          error.reason,
-          diagnostic.requestId ?? error.requestId,
-          error.providerCode,
-          error.providerParam,
-        );
-      }
-      if (outputText !== null) return { payload, outputText };
-      if (attempt === 0 && diagnostic.status === 200
-        && isRecord(payload) && payload.status === 'completed'
-        && (reason === 'output_empty' || reason === 'empty_output_text')) continue;
-      return { payload, outputText: null, rejection: reason };
-    }
-    throw new Error('Foundry request retry limit was exceeded.');
-  };
+  ) => requestFoundryText(send, options.deployment, body, deadlineMs, diagnostic, onRequest, onOutput, onRejection);
 
   const responses: AgentAdapters['responses'] = {
     async create(input: ResponsesRequest) {
@@ -366,7 +388,7 @@ export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapte
       const { payload, outputText } = await requestText({
         instructions,
         input: input.input,
-        max_output_tokens: input.maxOutputTokens,
+        max_output_tokens: Math.max(input.maxOutputTokens, MIN_FOUNDRY_RESPONSE_TOKENS),
       }, OPERATION_DEADLINES[input.operation], diagnostic);
       if (outputText === null) {
         throw new FoundryResponseError(
@@ -488,20 +510,25 @@ export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapte
 }
 
 export async function testFoundryResponsesConnection(options: FoundryOptions) {
-  const payload = await createFoundryRequest(options)({
-    model: options.deployment,
-    store: false,
-    instructions: 'Return only the JSON object {"ok":true}.',
-    input: 'Synthetic connection test.',
-    max_output_tokens: 32,
-  }, OPERATION_DEADLINES.prepare);
-  const outputText = completedOutputText(payload);
+  const diagnostic: RequestDiagnostic = {};
+  const { outputText } = await requestFoundryText(
+    createFoundryRequest(options),
+    options.deployment,
+    {
+      instructions: 'Return only the JSON object {"ok":true}.',
+      input: 'Synthetic connection test.',
+      max_output_tokens: CONNECTION_TEST_MAX_OUTPUT_TOKENS,
+    },
+    OPERATION_DEADLINES.prepare,
+    diagnostic,
+  );
   if (outputText === null) {
     throw new FoundryResponseError(
       'provider_unavailable',
       'Foundry returned no completed connection-test output.',
-      200,
+      diagnostic.status ?? 200,
       'incomplete_output',
+      diagnostic.requestId ?? undefined,
     );
   }
   try {
@@ -511,8 +538,9 @@ export async function testFoundryResponsesConnection(options: FoundryOptions) {
     throw new FoundryResponseError(
       'provider_unavailable',
       'Foundry returned an invalid connection-test reply.',
-      200,
+      diagnostic.status ?? 200,
       'invalid_output',
+      diagnostic.requestId ?? undefined,
     );
   }
 }

@@ -32,7 +32,12 @@ import './preload';
 import { ipcRenderer } from 'electron';
 
 it('passes sanitized setup errors through the validated bridge', async () => {
-  const request = { endpoint: '', deployment: '', messages: [{ role: 'user', text: 'Engineer' }] };
+  const request = {
+    requestId: 'setup-1',
+    endpoint: '',
+    deployment: '',
+    messages: [{ role: 'user', text: 'Engineer' }],
+  };
   const error = { kind: 'error', message: 'Foundry setup timed out. Retry the request.' };
   vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce(error);
   await expect(state.api.interview.setup(request)).resolves.toEqual(error);

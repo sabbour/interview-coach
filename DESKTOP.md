@@ -32,7 +32,7 @@ Activity traces show live Setup, Call, Ask Coach, and Review steps. They show st
 
 Sending a setup message sends the conversation text to the configured Foundry Responses endpoint. Link credentials, queries, and fragments are removed from setup requests. Attached packet text is sent when practice starts, not during setup. Review the plan and select **Start practice** to begin; send another message to change it.
 
-The Foundry connection test sends one minimal synthetic request with only the model and sample input. Success confirms the connection, not setup replies. Setup puts its JSON reply contract in the system instructions and omits `text.format`. The app parses the JSON and strictly validates each reply before use. Setup uses 8,192 response tokens, including reasoning tokens, and a 30-second deadline. Failed setup requests keep the message for **Retry**.
+The Foundry connection test sends one synthetic request with a 1,024-token response budget and retries once on an empty completed reply. A passing test confirms endpoint and deployment access. Setup puts its JSON reply contract in the system instructions and omits `text.format`. The app parses the JSON and validates each reply before use. Setup uses 8,192 response tokens, and interview skill requests use at least 4,096 response tokens. Failed setup requests keep the message for **Retry**.
 
 Setup input messages include `type: "message"`, as required by the [Foundry Responses REST reference](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/responses#openaieasyinputmessage).
 

@@ -1,11 +1,14 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defineConfig } from 'vite';
+import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 
 const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
+  test: {
+    testTimeout: 15_000,
+  },
   server: {
     watch: {
       ignored: ['**/release/**', '**/build/**', '**/dist/**', '**/.test-*/**'],

@@ -106,7 +106,7 @@ describe('Foundry Responses adapter', () => {
     expect(() => unwrapJsonCodeFence('x'.repeat(32_001))).toThrow();
   });
 
-  it('tests the connection with a parsed synthetic JSON reply', async () => {
+  it('tests the connection with a parsed synthetic JSON reply, 1024-token budget, retry, and request diagnostics', async () => {
     let body: Record<string, unknown> | undefined;
     const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       body = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -125,17 +125,75 @@ describe('Foundry Responses adapter', () => {
       store: false,
       instructions: expect.stringContaining('{"ok":true}'),
       input: 'Synthetic connection test.',
-      max_output_tokens: 32,
+      max_output_tokens: 1024,
     });
     expect(body?.text).toBeUndefined();
+
+    let retryCalls = 0;
+    const retryFetch = vi.fn(async () => {
+      retryCalls += 1;
+      return new Response(JSON.stringify(retryCalls === 1
+        ? { status: 'completed', output: [] }
+        : { status: 'completed', output_text: '{"ok":true}' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof globalThis.fetch;
+    await testFoundryResponsesConnection({
+      endpoint: 'https://resource.services.ai.azure.com',
+      deployment: 'test-model',
+      apiKey: 'test-key',
+      fetch: retryFetch,
+    });
+    expect(retryFetch).toHaveBeenCalledTimes(2);
+
+    const emptyFetch = vi.fn(async () => new Response(JSON.stringify({
+      status: 'completed', output: [],
+    }), {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'x-request-id': 'conn-req-2' },
+    })) as unknown as typeof globalThis.fetch;
     await expect(testFoundryResponsesConnection({
       endpoint: 'https://resource.services.ai.azure.com',
       deployment: 'test-model',
       apiKey: 'test-key',
-      fetch: vi.fn(async () => new Response(JSON.stringify({
-        status: 'completed', output: [],
-      }), { headers: { 'content-type': 'application/json' } })) as unknown as typeof globalThis.fetch,
-    })).rejects.toMatchObject({ reason: 'incomplete_output' });
+      fetch: emptyFetch,
+    })).rejects.toMatchObject({
+      status: 200,
+      reason: 'incomplete_output',
+      requestId: 'conn-req-2',
+    });
+    expect(emptyFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('clears diagnostics from the first empty-output attempt before retrying', async () => {
+    const entries: FoundrySetupFailure[] = [];
+    let calls = 0;
+    const fetch = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ status: 'completed', output: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'x-request-id': 'stale-req-1' },
+        });
+      }
+      throw new TypeError('second-attempt-transport-failure');
+    }) as unknown as typeof globalThis.fetch;
+    const adapters = createFoundryAdapters({
+      endpoint: 'https://resource.services.ai.azure.com',
+      deployment: 'test-model',
+      apiKey: 'test-key',
+      fetch,
+      setupFailureLog: (entry) => entries.push(entry),
+    });
+    await expect(adapters.setup([{ role: 'user', text: 'Engineer' }])).rejects.toBeInstanceOf(Error);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      stage: 'request',
+      reason: 'transport_failed',
+      http: { status: null, requestId: null },
+    });
   });
 
   it.each([
@@ -428,9 +486,13 @@ describe('Foundry Responses adapter', () => {
       store: false,
       instructions: expect.stringContaining(JSON.stringify(request.text.format.schema)),
       input: request.input,
+      max_output_tokens: 4096,
     });
     expect(sent?.body.text).toBeUndefined();
     expect(JSON.stringify(sent?.body)).not.toContain('test-key');
+
+    await adapters.responses.create({ ...request, maxOutputTokens: 8192 });
+    expect(sent?.body.max_output_tokens).toBe(8192);
   });
 
   it('requires a completed web search and returns only approved HTTPS source URLs', async () => {

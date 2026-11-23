@@ -125,7 +125,11 @@ function foundryDiagnostic(error: FoundryResponseError) {
   return ` (${details.join('; ')})`;
 }
 
-function failure(backend: ConnectionTestReply['backend'], error: unknown): ConnectionTestReply {
+function failure(
+  backend: ConnectionTestReply['backend'],
+  error: unknown,
+  replyLabel: 'connection test reply' | 'setup reply' = 'connection test reply',
+): ConnectionTestReply {
   const code = safeConnectionError(error);
   if (backend === 'foundry' && error instanceof FoundryResponseError) {
     if (error.reason === 'max_output_tokens') {
@@ -142,8 +146,8 @@ function failure(backend: ConnectionTestReply['backend'], error: unknown): Conne
         backend,
         error: 'provider_unavailable',
         message: error.reason === 'invalid_output'
-          ? `Foundry returned an invalid setup reply. Retry the request.${foundryDiagnostic(error)}`
-          : `Foundry did not return a completed setup reply. Retry the request.${foundryDiagnostic(error)}`,
+          ? `Foundry returned an invalid ${replyLabel}. Retry the request.${foundryDiagnostic(error)}`
+          : `Foundry did not return a completed ${replyLabel}. Retry the request.${foundryDiagnostic(error)}`,
       };
     }
     if (error.reason === 'not_found') {
@@ -190,7 +194,7 @@ export function connectionFailureReply(
 }
 
 export function setupFailureMessage(error: unknown): string {
-  const result = failure('foundry', error);
+  const result = failure('foundry', error, 'setup reply');
   if (result.error === 'timeout') return 'Foundry setup timed out. Retry the request.';
   if (result.message === connectionErrorMessage('provider_unavailable')) {
     return `Foundry could not complete setup. Retry the request.${error instanceof FoundryResponseError
