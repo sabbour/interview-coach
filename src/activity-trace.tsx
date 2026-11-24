@@ -133,22 +133,30 @@ export function recordLocalActivity<T>(
 function toolPresentation(step: ActivityStep) {
   const toolName = step.meta?.toolName;
   const meta = step.meta;
+  const hideWebDetails = step.target.kind === 'prepare' || step.target.kind === 'prefetch';
   if (toolName === 'skill' || step.name === 'skill-invocation') {
     return { label: `Invoking skill '${meta?.skillName ?? 'skill'}'`, icon: 'wrench' as const };
   }
   switch (toolName) {
     case 'web_fetch':
-      return { label: `Fetching ${meta?.url ?? 'URL'}`, icon: 'globe' as const };
+      return { label: hideWebDetails ? 'Read public page' : `Fetching ${meta?.url ?? 'URL'}`, icon: 'globe' as const };
     case 'web_search':
-      return { label: `Searching "${meta?.query ?? ''}"`, icon: 'globe' as const };
+      return { label: hideWebDetails ? 'Search stage details' : `Searching "${meta?.query ?? ''}"`, icon: 'globe' as const };
     case 'view': {
       const fileName = meta?.fileName?.split(/[\\/]/).pop() || 'file';
       return { label: `Reading ${fileName}`, icon: 'file' as const };
     }
     case 'rg':
     case 'grep':
+      return {
+        label: hideWebDetails ? 'Searching packets' : `Searching packets for "${meta?.pattern ?? ''}"`,
+        icon: 'search' as const,
+      };
     case 'glob':
-      return { label: `Searching packets for "${meta?.pattern ?? ''}"`, icon: 'search' as const };
+      return {
+        label: hideWebDetails ? 'Finding packet files' : `Searching packets for "${meta?.pattern ?? ''}"`,
+        icon: 'search' as const,
+      };
     case 'decider':
       return { label: 'Assessing rubric coverage with decider', icon: 'wrench' as const };
     default:

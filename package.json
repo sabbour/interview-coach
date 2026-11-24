@@ -20,6 +20,7 @@
     "desktop:secret-store-smoke": "npm run desktop:package && node scripts/run-packaged-secret-store-smoke.mjs",
     "desktop:speech-smoke": "npm run desktop:build && electron build/desktop/main.mjs --speech-smoke",
     "desktop:package": "npm run desktop:build && electron-builder --win --arm64 --dir",
+    "desktop:dist": "npm run desktop:build && electron-builder --win --arm64 --dir",
     "desktop:foundry-smoke": "npm run desktop:build && electron build/desktop/main.mjs --foundry-smoke",
     "desktop:foundry-diagnostic:build": "esbuild desktop/foundry-diagnostic-main.ts --bundle --platform=node --format=esm --external:electron --external:@azure/identity --external:@github/copilot-sdk --external:foundry-local-sdk --external:microsoft-cognitiveservices-speech-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/diagnostics/foundry-diagnostic.mjs",
     "desktop:foundry-diagnostic": "electron build/diagnostics/foundry-diagnostic.mjs",

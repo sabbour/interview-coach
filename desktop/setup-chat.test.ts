@@ -4,6 +4,8 @@ import {
   assertSetupRequest,
   assertSetupResult,
   extractSetupUrls,
+  groupSetupExcerpts,
+  MAX_SETUP_PACKETS,
   sanitizeSetupUrlDisplay,
   setupMessagesForProvider,
 } from './setup-chat';
@@ -46,8 +48,27 @@ describe('setup chat contracts', () => {
 
   it('rejects invalid plans and malformed picker data', () => {
     expect(() => assertSetupReply(plan)).not.toThrow();
+    expect(() => assertSetupReply({
+      ...plan,
+      message: 'x'.repeat(1000),
+      role: 'r'.repeat(200),
+      interviewType: 't'.repeat(80),
+    })).not.toThrow();
+    const boundedQuestion = {
+      kind: 'question' as const,
+      message: 'x'.repeat(1000),
+      choices: ['c'.repeat(100)],
+      optional: true,
+      role: '',
+      interviewType: '',
+    };
+    expect(() => assertSetupReply(boundedQuestion)).not.toThrow();
     expect(() => assertSetupReply({ ...plan, role: '  ' })).toThrow();
-    expect(() => assertSetupReply({ ...plan, choices: ['Extra'] })).toThrow();
+    expect(() => assertSetupReply({ ...plan, message: 'x'.repeat(1001) })).toThrow();
+    expect(() => assertSetupReply({ ...plan, role: 'r'.repeat(201) })).toThrow();
+    expect(() => assertSetupReply({ ...plan, interviewType: 't'.repeat(81) })).toThrow();
+    expect(() => assertSetupReply({ ...boundedQuestion, choices: Array.from({ length: 7 }, () => 'stage') })).toThrow();
+    expect(() => assertSetupReply({ ...boundedQuestion, choices: ['c'.repeat(101)] })).toThrow();
     expect(() => assertSetupReply({
       ...plan, kind: 'question', role: '', interviewType: '', choices: ['Same', 'Same'],
     })).toThrow();
@@ -125,5 +146,58 @@ describe('setup chat contracts', () => {
       .toBe('careers.example.com/jobs/42');
     expect(sanitizeSetupUrlDisplay('https://careers.example.com/jobs/42/?token=secret', true))
       .toBe('careers.example.com');
+  });
+
+  it('counts logical packets, groups chunks in order, and joins their text without separators', () => {
+    const excerpts = Array.from({ length: MAX_SETUP_PACKETS }, (_, packetIndex) => {
+      const base = `packet-${packetIndex + 1}`;
+      return [
+        { id: `${base}-part-2`, name: `Packet ${packetIndex + 1}.txt`, text: 'second' },
+        { id: base, name: `Packet ${packetIndex + 1}.txt`, text: 'first' },
+      ];
+    }).flat();
+    expect(() => assertSetupRequest({
+      requestId: 'setup-packets',
+      endpoint: '',
+      deployment: '',
+      messages: [{ role: 'user', text: 'Prepare me.' }],
+      excerpts,
+    })).not.toThrow();
+    expect(groupSetupExcerpts(excerpts)[0]).toEqual({
+      id: 'packet-1',
+      name: 'Packet 1.txt',
+      text: 'firstsecond',
+    });
+
+    expect(() => assertSetupRequest({
+      requestId: 'setup-packets-over-limit',
+      endpoint: '',
+      deployment: '',
+      messages: [{ role: 'user', text: 'Prepare me.' }],
+      excerpts: [
+        ...excerpts,
+        { id: 'packet-11', name: 'Packet 11.txt', text: 'extra' },
+      ],
+    })).toThrow();
+  });
+
+  it('accepts whitespace-only chunks when the logical packet contains text', () => {
+    const request = {
+      requestId: 'setup-raw-chunks',
+      endpoint: '',
+      deployment: '',
+      messages: [{ role: 'user' as const, text: 'Prepare me.' }],
+      excerpts: [
+        { id: 'packet-1', name: 'Role notes.txt', text: ' '.repeat(12_000) },
+        { id: 'packet-1-part-2', name: 'Role notes.txt', text: 'Role details.' },
+      ],
+    };
+    expect(() => assertSetupRequest(request)).not.toThrow();
+    expect(groupSetupExcerpts(request.excerpts)[0].text)
+      .toBe(`${' '.repeat(12_000)}Role details.`);
+    expect(() => assertSetupRequest({
+      ...request,
+      excerpts: [{ id: 'packet-1', name: 'Role notes.txt', text: ' '.repeat(12_000) }],
+    })).toThrow();
   });
 });

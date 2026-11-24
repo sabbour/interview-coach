@@ -33,6 +33,39 @@ export type DictationController = {
   dispose: () => void;
 };
 
+export function stopLocalRecognition(recognition: LocalRecognition, timeoutMs = 750) {
+  return new Promise<void>((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+    const onEnd = recognition.onend;
+    const onError = recognition.onerror;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      if (recognition.onend === handleEnd) recognition.onend = onEnd;
+      if (recognition.onerror === handleError) recognition.onerror = onError;
+      resolve();
+    };
+    const handleEnd = () => {
+      onEnd?.();
+      settle();
+    };
+    const handleError = (event: { error: string }) => {
+      onError?.(event);
+      settle();
+    };
+    recognition.onend = handleEnd;
+    recognition.onerror = handleError;
+    timer = setTimeout(settle, timeoutMs);
+    try {
+      recognition.stop();
+    } catch {
+      settle();
+    }
+  });
+}
+
 export function recognitionConstructor(): RecognitionConstructor | null {
   const speechWindow = window as typeof window & {
     SpeechRecognition?: RecognitionConstructor;

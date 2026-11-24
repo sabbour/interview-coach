@@ -361,6 +361,21 @@ describe('desktop IPC contracts', () => {
       message: 'How much context should I give?',
     };
     expect(() => assertCoachAskRequest(aside)).not.toThrow();
+    expect(() => assertCoachAskRequest({
+      ...aside,
+      history: [
+        { role: 'user', text: 'How much detail?' },
+        { role: 'coach', text: 'Use one relevant example.' },
+      ],
+    })).not.toThrow();
+    expect(() => assertCoachAskRequest({
+      ...aside,
+      history: Array.from({ length: 7 }, () => ({ role: 'user', text: 'More context.' })),
+    })).toThrow();
+    expect(() => assertCoachAskRequest({
+      ...aside,
+      history: [{ role: 'assistant', text: 'Unsupported role.' }],
+    })).toThrow();
     expect(() => assertCoachAskReply({
       key: {
         interviewId: aside.interviewId,

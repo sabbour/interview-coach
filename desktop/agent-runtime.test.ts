@@ -111,6 +111,50 @@ async function setupRuntime(options: {
 }
 
 describe('agent runtime acceptance', () => {
+  it('prewarms setup research, reuses it for prepare, and invalidates by fingerprint or clear', async () => {
+    const root = path.resolve('desktop', `.test-setup-research-cache-${randomUUID()}`);
+    const store = new AgentAssetStore(defaultRoot, path.join(root, 'profile'));
+    await store.initialize();
+    const fixture = createFixtureResponsesAdapter();
+    let researchCalls = 0;
+    const responses: ResponsesAdapter = {
+      create: async (input: ResponsesRequest) => {
+        if (input.operation === 'research') researchCalls += 1;
+        return fixture.create(input);
+      },
+    };
+    const adapters = { ...createFixtureAgentAdapters(), responses };
+    const runtime = new AgentRuntime(store, adapters, 'fixture');
+    const preparedRequest = {
+      ...request('interview-reuse'),
+      setupConversationId: 'setup-research',
+      publicLinks: [{ url: 'https://careers.example.com/role' }],
+      privateExcerpts: [
+        { id: 'packet-1', label: 'Role notes', locator: 'Role notes', text: 'Platform Engineer role notes. ' },
+        { id: 'packet-1-part-2', label: 'Role notes', locator: 'Role notes', text: 'Second packet chunk.' },
+      ],
+    };
+
+    try {
+      await runtime.prewarmSetupResearch(preparedRequest, adapters);
+      expect(researchCalls).toBe(1);
+      await runtime.prepare(preparedRequest);
+      expect(researchCalls).toBe(1);
+
+      await runtime.prewarmSetupResearch({
+        ...preparedRequest,
+        publicContext: { ...preparedRequest.publicContext, role: 'Platform engineer' },
+      }, adapters);
+      expect(researchCalls).toBe(2);
+
+      runtime.clearSetupResearch('setup-research');
+      await runtime.prewarmSetupResearch(preparedRequest, adapters);
+      expect(researchCalls).toBe(3);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('routes each later operation through its current activity recorder', async () => {
     const root = path.resolve('desktop', `.test-operation-activities-${randomUUID()}`);
     const store = new AgentAssetStore(defaultRoot, path.join(root, 'profile'));
@@ -826,6 +870,10 @@ describe('agent runtime acceptance', () => {
         question: { id: question.id, text: question.text },
         rubric: question.anchors,
         message: 'How much context should I give?',
+        history: Array.from({ length: 6 }, (_, index) => ({
+          role: index % 2 === 0 ? 'user' as const : 'coach' as const,
+          text: `History turn ${index + 1}`,
+        })),
       };
       const reply = await runtime.askCoach(aside);
       expect(reply.text).toContain('short sentence');
@@ -837,6 +885,11 @@ describe('agent runtime acceptance', () => {
       expect(modelInput).not.toContain('committedAnswer');
       expect(modelInput).not.toContain('privateExcerpts');
       const asideRequest = requests.find(({ input }) => input.includes('How much context should I give?'));
+      expect(JSON.parse(asideRequest?.input ?? '{}')).toMatchObject({
+        message: 'How much context should I give?',
+        history: aside.history,
+      });
+      expect(asideRequest?.input).not.toContain('privateExcerpts');
       expect(asideRequest?.instructions).toContain(
         'Format your answer in concise Markdown. Put numbered or bulleted items on separate lines and use bold for key terms. Do not use HTML.',
       );

@@ -12,47 +12,24 @@ export type ActivePrefetchIdentity = {
   sequence: number;
 };
 
-export type CallPaneAttributes = {
-  tabListLabel: string | null;
-  interviewPanel: {
-    id?: string;
-    role?: 'tabpanel';
-    'aria-labelledby'?: string;
-    'aria-label'?: string;
-    'data-mode'?: 'interviewer';
-    tabIndex?: 0;
-  };
-  coachPanel: {
-    id: string;
-    role: 'tabpanel';
-    'aria-labelledby': string;
-    'data-mode': 'coach';
-    tabIndex: 0;
-  } | null;
-};
-
-export function callPaneAttributes(isDesktopApp: boolean): CallPaneAttributes {
-  return {
-    tabListLabel: isDesktopApp ? 'Practice view' : null,
-    interviewPanel: isDesktopApp
-      ? {
-          id: 'pane-panel-interview',
-          role: 'tabpanel',
-          'aria-labelledby': 'pane-tab-interview',
-          'data-mode': 'interviewer',
-          tabIndex: 0,
-        }
-      : { 'aria-label': 'Answer guide and response' },
-    coachPanel: isDesktopApp
-      ? {
-          id: 'pane-panel-coach',
-          role: 'tabpanel',
-          'aria-labelledby': 'pane-tab-coach',
-          'data-mode': 'coach',
-          tabIndex: 0,
-        }
-      : null,
-  };
+export function shouldBlockNextQuestion(state: {
+  turnSubmissionFailed: boolean;
+  questionGenerationPending: boolean;
+  coachRequestPending: boolean;
+  assessmentPending: boolean;
+  feedbackPlaying: boolean;
+  feedbackPlaybackPending: boolean;
+  speechCapturePending: boolean;
+  capturing: boolean;
+}): boolean {
+  return state.turnSubmissionFailed
+    || state.questionGenerationPending
+    || state.coachRequestPending
+    || state.assessmentPending
+    || state.feedbackPlaying
+    || state.feedbackPlaybackPending
+    || state.speechCapturePending
+    || state.capturing;
 }
 
 export function activityTraceRevision(steps: readonly ActivityStep[]): string {
@@ -98,19 +75,6 @@ export function selectCallActivitySteps(
   });
 }
 
-export type PaneMode = 'interviewer' | 'coach';
-
-export function paneModeAfterKey(
-  current: PaneMode,
-  key: string,
-  coachDisabled = false,
-): PaneMode | null {
-  if (key === 'Home') return 'interviewer';
-  if (key === 'End') return coachDisabled ? 'interviewer' : 'coach';
-  if (coachDisabled || (key !== 'ArrowLeft' && key !== 'ArrowRight')) return null;
-  return current === 'interviewer' ? 'coach' : 'interviewer';
-}
-
 export function isNearBottom(
   scrollTop: number,
   clientHeight: number,
@@ -118,4 +82,10 @@ export function isNearBottom(
   threshold = 80,
 ): boolean {
   return scrollHeight - clientHeight - scrollTop <= threshold;
+}
+
+export function recipientSwitchMicNote(wasCapturing: boolean) {
+  return wasCapturing
+    ? 'Microphone stopped. Your previous draft is ready to edit.'
+    : null;
 }

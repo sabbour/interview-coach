@@ -35,6 +35,7 @@ export type PrepareRequest = {
   publicLinks: { url: string }[];
   privateExcerpts: { id: string; label: string; locator: string; text: string }[];
   providerSettings: ProviderSettings;
+  setupConversationId?: string;
   sample?: boolean;
   restore?: {
     bundleRevision: string;
@@ -189,6 +190,45 @@ type CoachTask = {
   resolve: () => void;
 };
 
+type CachedSetupResearch = {
+  result: ResearchResult;
+  warnings: AgentIssue[];
+};
+
+type SetupResearchEntry = {
+  fingerprint: string;
+  promise: Promise<CachedSetupResearch>;
+};
+
+function normalizedResearchInput(request: PrepareRequest) {
+  const normalize = (value: string) => value.trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US');
+  const publicLinks = request.publicLinks.map(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      parsed.hash = '';
+      return parsed.href;
+    } catch {
+      return url.trim();
+    }
+  }).sort();
+  return {
+    company: normalize(request.publicContext.company),
+    role: normalize(request.publicContext.role),
+    interviewType: normalize(request.interviewType),
+    publicLinks,
+    privateExcerpts: request.privateExcerpts.map(({ id, label, locator, text }) => ({
+      id,
+      label: normalize(label),
+      locator: normalize(locator),
+      textHash: createHash('sha256').update(text).digest('hex'),
+    })),
+  };
+}
+
+function setupResearchFingerprint(request: PrepareRequest) {
+  return createHash('sha256').update(JSON.stringify(normalizedResearchInput(request))).digest('hex');
+}
+
 const MAX_FOLLOW_UPS_PER_QUESTION = 1;
 const MAX_COACH_QUEUE = 4;
 const REVIEW_COACH_WAIT_MS = OPERATION_DEADLINES.observe;
@@ -232,6 +272,12 @@ function immutable<T>(value: T): T {
   };
   freeze(copy);
   return copy;
+}
+
+function finishingSkillSuffix(instructions: string) {
+  const marker = '\n\nDehedge:\n';
+  const start = instructions.indexOf(marker);
+  return start < 0 ? '' : instructions.slice(start + 2);
 }
 
 function timeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
@@ -363,6 +409,7 @@ function validateQuestionSequence(questions: readonly PracticeQuestion[]) {
 export class AgentRuntime {
   private readonly active = new Map<string, ActiveInterview>();
   private readonly coachQueue: CoachTask[] = [];
+  private readonly setupResearch = new Map<string, SetupResearchEntry>();
   private coachInFlight = false;
   private readonly adapterSource: AgentAdapterSource;
 
@@ -382,6 +429,84 @@ export class AgentRuntime {
   private operationAdapters(session: ActiveInterview, activities?: ActivityRecorder): AgentAdapters {
     if (typeof this.adapterSource !== 'function') return session.adapters;
     return this.adapterSource(session.request, activities).adapters;
+  }
+
+  private async performResearch(
+    request: PrepareRequest,
+    adapters: AgentAdapters,
+    agent: InterviewAgent,
+    activities?: ActivityRecorder,
+  ): Promise<CachedSetupResearch> {
+    if (request.publicLinks.length === 0 && !adapters.researchWithTools) {
+      return { result: localRoleBrief(request), warnings: [] };
+    }
+    const outcome = await runActivity(activities, 'interviewer/research', async () => {
+      const result = await timeout(agent.interviewer.research({
+        publicContext: request.publicContext,
+        evidenceRevision: initialEvidenceRevision(request),
+        interviewType: request.interviewType,
+        questionCount: request.questionCount,
+        publicLinks: request.publicLinks,
+        privateExcerpts: request.privateExcerpts,
+        interviewId: request.interviewId,
+        requestId: `${request.interviewId}:research:${randomUUID()}`,
+      }), OPERATION_DEADLINES.research, 'Research');
+      if (!result.ok) throw issueError(result.error);
+      return result;
+    }, { meta: { sourceCount: request.publicLinks.length } });
+    return { result: outcome.value, warnings: [...outcome.warnings] };
+  }
+
+  private async researchForRequest(
+    request: PrepareRequest,
+    adapters: AgentAdapters,
+    agent: InterviewAgent,
+    activities?: ActivityRecorder,
+  ) {
+    const fingerprint = setupResearchFingerprint(request);
+    const conversationId = request.setupConversationId;
+    let entry = conversationId ? this.setupResearch.get(conversationId) : undefined;
+    if (entry && entry.fingerprint !== fingerprint) {
+      this.setupResearch.delete(conversationId!);
+      entry = undefined;
+    }
+    if (!entry) {
+      const promise = this.performResearch(request, adapters, agent, activities);
+      entry = { fingerprint, promise };
+      if (conversationId) this.setupResearch.set(conversationId, entry);
+    }
+    try {
+      const cached = await entry.promise;
+      return {
+        result: {
+          ...cached.result,
+          evidence: {
+            ...cached.result.evidence,
+            revision: initialEvidenceRevision(request),
+          },
+        },
+        warnings: [...cached.warnings],
+      };
+    } catch (error) {
+      if (conversationId && this.setupResearch.get(conversationId) === entry) {
+        this.setupResearch.delete(conversationId);
+      }
+      throw error;
+    }
+  }
+
+  async prewarmSetupResearch(
+    request: PrepareRequest,
+    adapters: AgentAdapters,
+    activities?: ActivityRecorder,
+  ): Promise<void> {
+    if (!request.setupConversationId || !request.publicContext.role.trim()) return;
+    const bundle = await this.assets.pin(await this.assets.loadCurrent());
+    await this.researchForRequest(request, adapters, createAgent(adapters, bundle), activities);
+  }
+
+  clearSetupResearch(conversationId: string): void {
+    this.setupResearch.delete(conversationId);
   }
 
   async status(): Promise<AgentStatusReply> {
@@ -404,28 +529,14 @@ export class AgentRuntime {
     const agent = createAgent(resolved.adapters, bundle);
     const scopedAgent = agent;
     const initialRevision = initialEvidenceRevision(request);
-    let research: ResearchResult;
-    let warnings: AgentIssue[] = [];
-    if (request.publicLinks.length > 0 || Boolean(resolved.adapters.researchWithTools)) {
-      const outcome = await runActivity(activities, 'interviewer/research', async () => {
-        const result = await timeout(scopedAgent.interviewer.research({
-          publicContext: request.publicContext,
-          evidenceRevision: initialRevision,
-          interviewType: request.interviewType,
-          questionCount: request.questionCount,
-          publicLinks: request.publicLinks,
-          privateExcerpts: request.privateExcerpts,
-          interviewId: request.interviewId,
-          requestId: `${request.interviewId}:research:${randomUUID()}`,
-        }), OPERATION_DEADLINES.research, 'Research');
-        if (!result.ok) throw issueError(result.error);
-        return result;
-      }, { meta: { sourceCount: request.publicLinks.length } });
-      research = outcome.value;
-      warnings = [...outcome.warnings];
-    } else {
-      research = localRoleBrief(request);
-    }
+    const researched = await this.researchForRequest(
+      request,
+      resolved.adapters,
+      scopedAgent,
+      activities,
+    );
+    const research = researched.result;
+    const warnings = researched.warnings;
     const prepared = await runActivity(activities, 'interviewer/prepare', async () =>
       unwrap(await timeout(scopedAgent.interviewer.prepare({
         interviewId: request.interviewId,
@@ -903,15 +1014,29 @@ export class AgentRuntime {
         bundleRevision: session.bundle.revision,
         evidenceRevision: session.evidenceRevision,
       },
-      instructions: `${session.bundle.roles.coach.instructions}\n\n${session.bundle.skills.review.instructions}\n\nThis is a private coaching question. Format your answer in concise Markdown. Put numbered or bulleted items on separate lines and use bold for key terms. Do not use HTML. Use only the supplied question and frozen guide. Do not score an answer, invent evidence, or include the interview draft.`,
+      instructions: [
+        session.bundle.roles.coach.instructions,
+        finishingSkillSuffix(session.bundle.skills.review.instructions),
+        'This is a private coaching conversation during practice. Examine the supplied role context, role brief, question, frozen guide, saved notes, and conversation history before you ask the candidate for context. Format your answer in concise Markdown. Put numbered or bulleted items on separate lines and use bold for key terms. Do not use HTML. Skip performative praise. Answer direct questions about format, timing, or rubric criteria plainly. When the candidate asks about answer strategy or content, state your candid take first and end with at most one open-ended question. Give a structure example when asked, never a scripted answer to recite. Do not score an answer, invent evidence, or include the interview draft. Return only the "text" field. Do not use keep, change, exercise, or observationIds.',
+      ].filter(Boolean).join('\n\n'),
       input: JSON.stringify({
         message: input.message,
+        role: session.request.publicContext,
+        interviewType: session.request.interviewType,
+        roleBrief: {
+          employerClaims: session.roleBrief.employerClaims.map(({ id, text }) => ({ id, text })),
+          suppliedClaims: session.roleBrief.suppliedClaims.map(({ id, text }) => ({ id, text })),
+        },
         question: { id: question.id, text: question.text },
         guide: question.anchors.map(({ id, label, coveredWhen }) => ({
           id,
           label,
           criterion: coveredWhen,
         })),
+        savedNotes: [...session.observations.values()].flat()
+          .filter(({ questionId }) => questionId === question.id)
+          .map(({ anchorId, rating, reason }) => ({ anchorId, rating, note: reason })),
+        history: (input.history ?? []).slice(-6),
       }),
       text: {
         format: {

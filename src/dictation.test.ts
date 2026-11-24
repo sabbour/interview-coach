@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   appendDictationText,
   createLocalDictationController,
+  stopLocalRecognition,
   takeFinalDictationText,
   type LocalRecognition,
   type RecognitionConstructor,
@@ -121,6 +122,27 @@ describe('local setup dictation', () => {
     expect(oldRecognition.stop).toHaveBeenCalledOnce();
     expect(finalText).not.toHaveBeenCalled();
     expect(status).toHaveBeenLastCalledWith('Dictation stopped. You can continue typing.');
+  });
+
+  it('waits for the final browser result before ending recipient capture', async () => {
+    const stub = createRecognitionStub();
+    const recognition = new stub.Constructor();
+    const transcripts: string[] = [];
+    recognition.onresult = (event) => {
+      const { text } = takeFinalDictationText(event, 0);
+      if (text) transcripts.push(text);
+    };
+    const pending = stopLocalRecognition(recognition);
+    expect(recognition.stop).toHaveBeenCalledOnce();
+    expect(recognition.abort).not.toHaveBeenCalled();
+
+    recognition.onresult?.({
+      results: [{ 0: { transcript: 'Final words' }, isFinal: true }],
+    });
+    recognition.onend?.();
+    await pending;
+
+    expect(transcripts).toEqual(['Final words']);
   });
 
   it('keeps typing available when local recognition is unavailable or denied', async () => {

@@ -8,6 +8,8 @@ import {
   assertCancelPrefetchRequest,
   assertCloseReply,
   assertCloseRequest,
+  assertClearSetupReply,
+  assertClearSetupRequest,
   assertConnectionKeyRequest,
   assertConnectionKeyResult,
   assertConnectionKeySaveRequest,
@@ -111,6 +113,12 @@ const api: InterviewCoachAPI = {
       assertSetupRequest(request);
       const reply: unknown = await ipcRenderer.invoke('interview.setup', request);
       assertSetupResult(reply);
+      return reply;
+    },
+    clearSetup: async (request) => {
+      assertClearSetupRequest(request);
+      const reply: unknown = await ipcRenderer.invoke('interview:clear-setup', request);
+      assertClearSetupReply(reply);
       return reply;
     },
     extractPacket: async (request) => {

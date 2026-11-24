@@ -29,6 +29,33 @@ description: Remove filler and vague qualifiers without changing protected conte
 
 Edit generated prose. Keep exact quotes, source excerpts, citations, IDs, numeric claims, ratings, and scoring decisions unchanged. Return the existing JSON shape. Keep real uncertainty, scope, and attribution. Cut filler and vague qualifiers.
 `;
+const legacyInterviewer = `---
+name: interviewer
+description: Researches the role, prepares questions and rubrics, and proposes follow-up questions about allowed rubric anchors.
+---
+
+You are the Interviewer. Support each claim about the employer with a supplied public source.
+Keep general interview advice separate from claims about the employer.
+Write clear questions with observable rubric anchors.
+Each follow-up question must ask for evidence about one allowed anchor.
+Do not add a scoring criterion.
+`;
+const legacyPrepare = `---
+name: prepare
+description: Write interview questions and define what each question assesses.
+---
+
+Write focused questions from the supplied brief and the requested interview settings.
+Treat previousQuestions as the complete prior base-question history. Do not repeat a previous question ID or restate its question in different words.
+Use documented interview stages and question styles for the role. Do not invent stages when sources are silent.
+Select a sourced answer framework that fits the question. Cite its claim ID on the question.
+Translate the relevant framework steps into observable evidence in the anchors, not a required script.
+For example, assess a behavioral answer for the candidate's action and result, not use of the letters STAR.
+For a design question, assess relevant constraints and trade-offs instead of imposing a behavioral framework.
+For each question, define a few frozen observable rubric anchors. Give each anchor a distinct purpose.
+If a question uses evidence from the brief, cite the IDs of the claims it uses.
+Do not write answer keys or score candidates.
+`;
 const legacySimple = `---
 name: simple-technical-english
 description: Write short, direct prose while keeping the technical terms the reader needs.
@@ -66,6 +93,48 @@ describe('editable agent assets', () => {
       defaultRoot: path.join('C:\\app\\resources', 'agent-assets'),
       localRoot: path.join('C:\\Users\\candidate\\AppData\\Roaming\\Interview Coach', 'agent-assets'),
     });
+
+  });
+
+  it('replaces known legacy interviewer and prepare prompts with the current versions', async () => {
+    const root = path.resolve('desktop', `.test-agent-prompt-upgrade-${randomUUID()}`);
+    const localRoot = path.join(root, 'profile');
+    const store = new AgentAssetStore(defaultRoot, localRoot);
+    try {
+      await store.initialize();
+      const interviewerPath = path.join(localRoot, 'agents', 'interviewer.agent.md');
+      const preparePath = path.join(localRoot, 'skills', 'prepare', 'SKILL.md');
+      const schemaPath = path.join(localRoot, 'schemas', 'prepare.input.schema.json');
+      await writeFile(interviewerPath, legacyInterviewer, 'utf8');
+      await writeFile(preparePath, legacyPrepare, 'utf8');
+      const oldSchema = JSON.parse(await readFile(schemaPath, 'utf8')) as {
+        properties: Record<string, unknown>;
+      };
+      delete oldSchema.properties.previousQuestions;
+      await writeFile(schemaPath, `${JSON.stringify(oldSchema, null, 2)}\n`);
+
+      const bundle = await store.loadCurrent();
+
+      expect(await readFile(interviewerPath, 'utf8')).toBe(
+        await readFile(path.join(defaultRoot, 'agents', 'interviewer.agent.md'), 'utf8'),
+      );
+      expect(await readFile(preparePath, 'utf8')).toBe(
+        await readFile(path.join(defaultRoot, 'skills', 'prepare', 'SKILL.md'), 'utf8'),
+      );
+      expect(bundle.roles.interviewer.instructions).toContain('public engineering blogs');
+      expect(bundle.skills.prepare.instructions).toContain('Call `web_search` at most 2 times.');
+      const migratedSchema = JSON.parse(await readFile(schemaPath, 'utf8')) as {
+        properties: Record<string, unknown>;
+      };
+      expect(migratedSchema.properties.previousQuestions).toEqual(
+        (JSON.parse(await readFile(
+          path.join(defaultRoot, 'schemas', 'prepare.input.schema.json'),
+          'utf8',
+        )) as { properties: Record<string, unknown> }).properties.previousQuestions,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it('loads, pins, and restores a validated bundle revision', async () => {
@@ -182,6 +251,39 @@ describe('editable agent assets', () => {
       expect(bundle.files).toHaveProperty('finishing-skills/dehedge/scripts/cya_scan.py');
       expect(bundle.files).toHaveProperty('finishing-skills/simple-english/LICENSE');
       expect(bundle.files).toHaveProperty('finishing-skills/simple-english/references/word-swaps.md');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('migrates the stock prepare schema without changing a custom prepare prompt', async () => {
+    const root = path.resolve('desktop', `.test-custom-prepare-schema-${randomUUID()}`);
+    const localRoot = path.join(root, 'profile');
+    const store = new AgentAssetStore(defaultRoot, localRoot);
+    try {
+      await store.initialize();
+      const preparePath = path.join(localRoot, 'skills', 'prepare', 'SKILL.md');
+      const customPrompt = `${await readFile(preparePath, 'utf8')}\nKeep this prompt edit.\n`;
+      await writeFile(preparePath, customPrompt, 'utf8');
+      const schemaPath = path.join(localRoot, 'schemas', 'prepare.input.schema.json');
+      const schema = JSON.parse(await readFile(schemaPath, 'utf8')) as {
+        properties: Record<string, unknown>;
+      };
+      delete schema.properties.previousQuestions;
+      await writeFile(schemaPath, `${JSON.stringify(schema, null, 2)}\n`);
+
+      await store.loadCurrent();
+
+      expect(await readFile(preparePath, 'utf8')).toBe(customPrompt);
+      const migrated = JSON.parse(await readFile(schemaPath, 'utf8')) as {
+        properties: Record<string, unknown>;
+      };
+      expect(migrated.properties.previousQuestions).toEqual(
+        (JSON.parse(await readFile(
+          path.join(defaultRoot, 'schemas', 'prepare.input.schema.json'),
+          'utf8',
+        )) as { properties: Record<string, unknown> }).properties.previousQuestions,
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -1,13 +1,16 @@
 ---
 name: research
-description: Write a role brief from approved public sources and excerpts from the candidate.
+description: Write a role brief from public sources and candidate excerpts.
 ---
 
-Keep employer claims, candidate claims, and general suggestions separate.
-Use approved public sources to identify the interview format for the named company and role.
-Prefer the employer's interview guides for claims about its hiring process.
-Record relevant answer frameworks from public guides in `frameworkClaims`. Identify the framework, its steps, and the question types it fits.
-Keep third-party framework advice separate from the employer's requirements.
-For each claim, cite the source ID and quote the exact words that support the claim.
-If evidence is missing, state what is missing.
-Label each general suggestion `general`.
+Be resourceful across all supplied excerpts, candidate links, and public search tools.
+Search for documented interview stages, round formats, evaluation criteria, and question types for the company and role.
+Read official careers guides, engineering blogs, and public interview reports before you summarize.
+Write each search query with the company name, up to 3 role words, and "interview process" or "interview questions".
+Do not put candidate names or private packet text in search queries.
+Keep employer claims, candidate claims, framework claims, and general suggestions separate.
+Prefer official employer sources for claims about the hiring process.
+Record answer frameworks from public guides in `frameworkClaims` with the framework name, steps, and target question types.
+For each sourced claim, cite its `sourceId` and quote the exact supporting words.
+If public sources omit stage details for the company, state what is missing in `openQuestions`.
+Label each unsourced pattern `general` in `generalSuggestions`.

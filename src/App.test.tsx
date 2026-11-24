@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   activityTraceRevision,
-  callPaneAttributes,
   isNearBottom,
-  paneModeAfterKey,
+  recipientSwitchMicNote,
   selectCallActivitySteps,
+  shouldBlockNextQuestion,
 } from './call-activity';
 import type { ActivityStep } from '../desktop/activity';
 
@@ -93,41 +93,32 @@ describe('call pane keyboard and scroll helpers', () => {
     expect(activityTraceRevision([completed])).not.toBe(activityTraceRevision([pending]));
   });
 
-  it('does not expose Coach tabs or orphan tabpanel references in the browser sample', () => {
-    expect(callPaneAttributes(false)).toEqual({
-      tabListLabel: null,
-      interviewPanel: { 'aria-label': 'Answer guide and response' },
-      coachPanel: null,
-    });
-    expect(callPaneAttributes(true)).toEqual({
-      tabListLabel: 'Practice view',
-      interviewPanel: {
-        id: 'pane-panel-interview',
-        role: 'tabpanel',
-        'aria-labelledby': 'pane-tab-interview',
-        'data-mode': 'interviewer',
-        tabIndex: 0,
-      },
-      coachPanel: {
-        id: 'pane-panel-coach',
-        role: 'tabpanel',
-        'aria-labelledby': 'pane-tab-coach',
-        'data-mode': 'coach',
-        tabIndex: 0,
-      },
-    });
-  });
-
-  it('moves focus between tabs and keeps a disabled Coach tab out of the sequence', () => {
-    expect(paneModeAfterKey('interviewer', 'ArrowRight')).toBe('coach');
-    expect(paneModeAfterKey('coach', 'ArrowLeft')).toBe('interviewer');
-    expect(paneModeAfterKey('coach', 'End', true)).toBe('interviewer');
-    expect(paneModeAfterKey('interviewer', 'Home')).toBe('interviewer');
-    expect(paneModeAfterKey('interviewer', 'End')).toBe('coach');
-  });
-
   it('treats a distance of 80 pixels as near the bottom', () => {
     expect(isNearBottom(520, 400, 1000)).toBe(true);
     expect(isNearBottom(519, 400, 1000)).toBe(false);
+  });
+
+  it('does not replace the microphone note when capture was already off', () => {
+    expect(recipientSwitchMicNote(false)).toBeNull();
+    expect(recipientSwitchMicNote(true)).toBe(
+      'Microphone stopped. Your previous draft is ready to edit.',
+    );
+  });
+
+  it('blocks Next during feedback, coach requests, and speech capture', () => {
+    const idle = {
+      turnSubmissionFailed: false,
+      questionGenerationPending: false,
+      coachRequestPending: false,
+      assessmentPending: false,
+      feedbackPlaying: false,
+      feedbackPlaybackPending: false,
+      speechCapturePending: false,
+      capturing: false,
+    };
+    expect(shouldBlockNextQuestion(idle)).toBe(false);
+    for (const key of Object.keys(idle) as (keyof typeof idle)[]) {
+      expect(shouldBlockNextQuestion({ ...idle, [key]: true })).toBe(true);
+    }
   });
 });

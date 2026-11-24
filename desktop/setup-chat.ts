@@ -7,6 +7,15 @@ export type SetupExcerpt = {
   name: string;
   text: string;
 };
+export const MAX_SETUP_PACKETS = 10;
+export const MAX_SETUP_PACKET_CHUNKS = 20;
+
+export class SetupContractError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SetupContractError';
+  }
+}
 export type SetupSourceSummary = {
   readUrls: string[];
   unreadableUrls: string[];
@@ -23,6 +32,7 @@ export type SetupReply = {
 export type SetupRequest = {
   requestId: string;
   conversationId?: string;
+  company?: string;
   messages: SetupMessage[];
   endpoint: string;
   deployment: string;
@@ -42,23 +52,57 @@ const text = (value: unknown, max: number): value is string =>
 
 function validSetupExcerpts(value: unknown): value is readonly SetupExcerpt[] {
   if (value === undefined) return true;
-  if (!Array.isArray(value) || value.length > 10) return false;
+  if (!Array.isArray(value) || value.length > MAX_SETUP_PACKET_CHUNKS) return false;
   const ids = new Set<string>();
   let totalChars = 0;
+  const packetNames = new Map<string, string>();
+  const packetContent = new Set<string>();
   for (const item of value) {
     if (!record(item)
       || !exact(item, ['id', 'name', 'text'])
       || !text(item.id, 128)
       || ids.has(item.id)
       || !text(item.name, 300)
-      || !text(item.text, 12_000)) {
+      || typeof item.text !== 'string'
+      || item.text.length === 0
+      || item.text.length > 12_000) {
       return false;
     }
     ids.add(item.id);
+    const packetId = item.id.replace(/-part-\d+$/, '');
+    const priorName = packetNames.get(packetId);
+    if (priorName !== undefined && priorName !== item.name) return false;
+    packetNames.set(packetId, item.name);
+    if (item.text.trim()) packetContent.add(packetId);
     totalChars += item.text.length;
     if (totalChars > 24_000) return false;
   }
-  return true;
+  return packetNames.size <= MAX_SETUP_PACKETS && packetContent.size === packetNames.size;
+}
+
+export function groupSetupExcerpts(excerpts: readonly SetupExcerpt[]): SetupExcerpt[] {
+  const groups = new Map<string, { order: number; chunks: { part: number; text: string }[]; name: string }>();
+  excerpts.forEach((excerpt, order) => {
+    const match = excerpt.id.match(/^(.*)-part-(\d+)$/);
+    const packetId = match?.[1] ?? excerpt.id;
+    const part = Number(match?.[2] ?? 1);
+    const group = groups.get(packetId) ?? { order, chunks: [], name: excerpt.name };
+    group.chunks.push({ part, text: excerpt.text });
+    groups.set(packetId, group);
+  });
+  return [...groups.entries()]
+    .sort(([leftId, left], [rightId, right]) => {
+      const leftNumber = leftId.match(/^packet-(\d+)$/)?.[1];
+      const rightNumber = rightId.match(/^packet-(\d+)$/)?.[1];
+      if (leftNumber && rightNumber) return Number(leftNumber) - Number(rightNumber);
+      return left.order - right.order;
+    })
+    .map(([id, group]) => ({
+      id,
+      name: group.name,
+      text: group.chunks.sort((left, right) => left.part - right.part)
+        .map(({ text: chunk }) => chunk).join(''),
+    }));
 }
 
 function validSetupSourceList(value: unknown, requireCleanDisplay = false): value is string[] {
@@ -83,13 +127,14 @@ function validSetupSources(value: unknown): value is SetupSourceSummary {
 
 export function assertSetupRequest(value: unknown): asserts value is SetupRequest {
   const requiredKeys = ['requestId', 'messages', 'endpoint', 'deployment'];
-  const allowedKeys = [...requiredKeys, 'excerpts', 'conversationId'];
+  const allowedKeys = [...requiredKeys, 'excerpts', 'conversationId', 'company'];
   if (!record(value)
     || !requiredKeys.every((key) => Object.hasOwn(value, key))
     || !Object.keys(value).every((key) => allowedKeys.includes(key))
     || !text(value.requestId, 128)
     || (value.conversationId !== undefined
       && (!text(value.conversationId, 128) || !/^[A-Za-z0-9:_-]+$/.test(value.conversationId)))
+    || (value.company !== undefined && !text(value.company, 200))
     || typeof value.endpoint !== 'string' || value.endpoint.length > 2048
     || typeof value.deployment !== 'string' || value.deployment.length > 128
     || !Array.isArray(value.messages) || value.messages.length < 1 || value.messages.length > 40
@@ -105,20 +150,36 @@ export function assertSetupRequest(value: unknown): asserts value is SetupReques
 }
 
 export function assertSetupReply(value: unknown): asserts value is SetupReply {
-  if (!record(value)
-    || !optionalFields(value, ['kind', 'message', 'choices', 'optional', 'role', 'interviewType'], ['activities'])
-    || (value.kind !== 'question' && value.kind !== 'plan')
-    || !text(value.message, 1000)
-    || !Array.isArray(value.choices) || value.choices.length > 6
+  if (!record(value)) throw new SetupContractError('The setup reply must be an object.');
+  if (!optionalFields(value, ['kind', 'message', 'choices', 'optional', 'role', 'interviewType'], ['activities'])) {
+    throw new SetupContractError('The setup reply has missing or unsupported fields.');
+  }
+  if (value.kind !== 'question' && value.kind !== 'plan') {
+    throw new SetupContractError('The setup reply kind must be question or plan.');
+  }
+  if (!text(value.message, 1000)) {
+    throw new SetupContractError('The setup reply message must contain 1 to 1000 characters.');
+  }
+  if (!Array.isArray(value.choices) || value.choices.length > 6
     || !value.choices.every((choice: unknown) => text(choice, 100))
-    || new Set(value.choices).size !== value.choices.length
-    || typeof value.optional !== 'boolean'
-    || typeof value.role !== 'string' || value.role.length > 200
-    || typeof value.interviewType !== 'string' || value.interviewType.length > 80
-    || (value.kind === 'question' && (value.role !== '' || value.interviewType !== ''))
-    || (value.kind === 'plan' && (!text(value.role, 200) || !text(value.interviewType, 80)
-      || value.choices.length !== 0 || value.optional))) {
-    throw new Error('Invalid setup response.');
+    || new Set(value.choices).size !== value.choices.length) {
+    throw new SetupContractError('The setup reply must contain at most six unique choices of 100 characters each.');
+  }
+  if (typeof value.optional !== 'boolean') {
+    throw new SetupContractError('The setup reply optional field must be a boolean.');
+  }
+  if (typeof value.role !== 'string' || value.role.length > 200) {
+    throw new SetupContractError('The setup reply role must be 200 characters or fewer.');
+  }
+  if (typeof value.interviewType !== 'string' || value.interviewType.length > 80) {
+    throw new SetupContractError('The setup reply interview type must be 80 characters or fewer.');
+  }
+  if (value.kind === 'question' && (value.role !== '' || value.interviewType !== '')) {
+    throw new SetupContractError('A question reply must use an empty role and interview type.');
+  }
+  if (value.kind === 'plan' && (!text(value.role, 200) || !text(value.interviewType, 80)
+    || value.choices.length !== 0 || value.optional)) {
+    throw new SetupContractError('A plan reply needs a role and interview type, with no choices or optional skip.');
   }
 }
 
@@ -150,11 +211,11 @@ export const setupSchema = {
   additionalProperties: false,
   properties: {
     kind: { type: 'string', enum: ['question', 'plan'] },
-    message: { type: 'string' },
-    choices: { type: 'array', items: { type: 'string' } },
+    message: { type: 'string', maxLength: 1000 },
+    choices: { type: 'array', maxItems: 6, items: { type: 'string', maxLength: 100 } },
     optional: { type: 'boolean' },
-    role: { type: 'string' },
-    interviewType: { type: 'string' },
+    role: { type: 'string', maxLength: 200 },
+    interviewType: { type: 'string', maxLength: 80 },
   },
   required: ['kind', 'message', 'choices', 'optional', 'role', 'interviewType'],
 };

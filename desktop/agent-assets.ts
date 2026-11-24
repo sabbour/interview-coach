@@ -43,6 +43,44 @@ const LEGACY_DEHEDGE_SKILL_HASH = '80f249ece7bc3252be81ff99124ce145655e20d951159
 const LEGACY_V2_DEHEDGE_SKILL_HASH = '7c5e554373d7f00e8c94d10c719e3c45e1afcea9eff906e5d1cb5eb32dd04e48';
 const LEGACY_SIMPLE_SKILL_HASH = '987b5d957ad978bfb07be837600bba7ed6e6dd69171d08e1c339f14a00bb488a';
 const LEGACY_SIMPLE_SKILL = 'finishing-skills/simple-technical-english/SKILL.md';
+const LEGACY_AGENT_ASSET_HASHES: Record<string, readonly string[]> = {
+  'agents/interviewer.agent.md': [
+    'eb8083efd38945f542809b73e02f7d196dd6e14b8ea3bbcdbacd56a15929a544',
+    '7d6bfa77a935bd8b99a6c0cc45a59b6131ad337a607793f8f3d75dcf4ef951db',
+    'a3fc5bd707b19c5650179a6d779eb680ace19169846452fd26c2e9013c40fb40',
+  ],
+  'agents/coach.agent.md': [
+    '656ddfbda68c4a5ebc45ba6671b012b0ad08c532a5bbf374433332ee4269fdb9',
+    'f43a7263632680f0c9884fd6cbc968c38ec80a67676e7519a7fbbc48c61e4d23',
+  ],
+  'skills/research/SKILL.md': [
+    'e8f0b4061f8b8e3c9a6c4732d68b10d85e99db8ee70d0de656d40e8a896f67b6',
+    '5e1a825d8dabd5eb0228ef17752d7b77447b8ec9568794954eb9f1e46a80db14',
+  ],
+  'skills/prepare/SKILL.md': [
+    '07edd515ce18fa3ba15ddf5fa4c0e1ba62b4c4c0c38969948afc46e2d6f89011',
+    'ef8aada485dbc1af4693cc3522ad3f3f8fd445ee71f946c0cf1de48f7e642405',
+    'e48a607222adc2d8be9ae36008cebd7d35586939739130ca5a2cb7f9c7cca97c',
+    '2841844eff0ea3a61f78b390d174bb37e27ca6fb0a2cc82f5aac0ae20d9e1194',
+  ],
+  'skills/probe/SKILL.md': [
+    'ce137b65b83d9c08cd6bf5bfeb7d4f43eb5cb4ab1db322d95485c6fb88e0061f',
+    '6737ccfb937db472271458db63092856cc68f8c6fe3881a48764ab0fad253aef',
+  ],
+  'skills/observe/SKILL.md': [
+    '8b8c72d77c8b9a301db462db225fb49c4642c80936064e931415dbe44a0650b0',
+    'afd7817f2dde2fba6fb8c9fc2f947e3a5c7b765e16fa8fd93af309936cd8f7e3',
+  ],
+  'skills/review/SKILL.md': [
+    'fa37008d40db1b619bd50030151ba9b5087ef9c35609fa2b801c9d7f722f20be',
+    '8cc9b5c20ea5dc71bf7246ef46e009ea428ddea6c9212d0c8c34367c8c0911f8',
+  ],
+};
+const LEGACY_PREVIOUS_QUESTIONS_SKILL_HASHES = new Set([
+  '07edd515ce18fa3ba15ddf5fa4c0e1ba62b4c4c0c38969948afc46e2d6f89011',
+  'ef8aada485dbc1af4693cc3522ad3f3f8fd445ee71f946c0cf1de48f7e642405',
+  'e48a607222adc2d8be9ae36008cebd7d35586939739130ca5a2cb7f9c7cca97c',
+]);
 
 export const OPERATION_DEADLINES: Record<AgentOperation, number> = {
   research: 90_000,
@@ -278,6 +316,29 @@ async function migrateFinishingAssets(localRoot: string, defaultRoot: string) {
   }
 }
 
+async function replaceKnownAgentAssets(localRoot: string, defaultRoot: string) {
+  for (const [relativePath, knownHashes] of Object.entries(LEGACY_AGENT_ASSET_HASHES)) {
+    const destination = path.join(localRoot, ...relativePath.split('/'));
+    let current: string;
+    try {
+      current = await readFile(destination, 'utf8');
+    } catch (error) {
+      if (!isRecord(error) || error.code !== 'ENOENT') throw error;
+      continue;
+    }
+    if (!knownHashes.includes(hash(current.replace(/\r\n/g, '\n')))) continue;
+    await mkdir(path.dirname(destination), { recursive: true });
+    await copyFile(path.join(defaultRoot, ...relativePath.split('/')), destination);
+  }
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (!isRecord(value)) return JSON.stringify(value);
+  return `{${Object.keys(value).sort().map((key) =>
+    `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
+}
+
 async function migrateQuestionBufferAssets(localRoot: string, defaultRoot: string) {
   const schemaPath = path.join(localRoot, 'schemas', 'prepare.input.schema.json');
   const skillPath = path.join(localRoot, 'skills', 'prepare', 'SKILL.md');
@@ -287,6 +348,8 @@ async function migrateQuestionBufferAssets(localRoot: string, defaultRoot: strin
     readFile(defaultSchemaPath, 'utf8'),
     readFile(skillPath, 'utf8'),
   ]);
+  const skillHash = hash(skillText.replace(/\r\n/g, '\n'));
+  const isLegacySkill = LEGACY_PREVIOUS_QUESTIONS_SKILL_HASHES.has(skillHash);
   const schema = JSON.parse(schemaText) as Record<string, unknown>;
   const defaultSchema = JSON.parse(defaultSchemaText) as Record<string, unknown>;
   const properties = isRecord(schema.properties) ? schema.properties : {};
@@ -294,11 +357,26 @@ async function migrateQuestionBufferAssets(localRoot: string, defaultRoot: strin
     ? defaultSchema.properties
     : {};
   if (!properties.previousQuestions && defaultProperties.previousQuestions) {
-    await writeFile(schemaPath, `${JSON.stringify({
+    const legacySchema = {
       ...schema,
-      properties: { ...properties, previousQuestions: defaultProperties.previousQuestions },
-    }, null, 2)}\n`);
+      properties: Object.fromEntries(
+        Object.entries(properties).filter(([key]) => key !== 'previousQuestions'),
+      ),
+    };
+    const expectedLegacySchema = {
+      ...defaultSchema,
+      properties: Object.fromEntries(
+        Object.entries(defaultProperties).filter(([key]) => key !== 'previousQuestions'),
+      ),
+    };
+    if (canonicalJson(legacySchema) === canonicalJson(expectedLegacySchema)) {
+      await writeFile(schemaPath, `${JSON.stringify({
+        ...schema,
+        properties: { ...properties, previousQuestions: defaultProperties.previousQuestions },
+      }, null, 2)}\n`);
+    }
   }
+  if (!isLegacySkill) return;
   const instruction = 'Use previousQuestions as history. Generate a new question that covers new ground. Do not repeat a previous ID or topic.';
   if (!skillText.includes(instruction)) {
     await writeFile(skillPath, `${skillText.trimEnd()}\n\n${instruction}\n`);
@@ -323,6 +401,7 @@ export class AgentAssetStore {
 
   async loadCurrent() {
     await migrateFinishingAssets(this.localRoot, this.defaultRoot);
+    await replaceKnownAgentAssets(this.localRoot, this.defaultRoot);
     for (const relativePath of [
       FINISHING_MANIFEST,
       ...Object.values(FINISHING_SKILLS),

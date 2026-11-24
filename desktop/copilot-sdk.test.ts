@@ -17,10 +17,13 @@ import {
   attachActivityBridge,
   containsPrivatePacketChunk,
   convertResponsesJsonToSseStream,
+  isAllowedPrepareSearch,
+  isAllowedSetupSearch,
   limitResearchSources,
   parseReasoningSummary,
   resolveCopilotRuntimeCliPath,
   sanitizeUrlForPrompt,
+  uniquePacketNames,
 } from './copilot-sdk';
 
 describe('Copilot SDK helpers and transport invariants', () => {
@@ -30,6 +33,120 @@ describe('Copilot SDK helpers and transport invariants', () => {
     ];
     expect(containsPrivatePacketChunk('Contoso Senior Engineer system design interview', privateTexts, 4)).toBe(false);
     expect(containsPrivatePacketChunk('distributed billing ledger across', privateTexts, 4)).toBe(true);
+    expect(isAllowedPrepareSearch(
+      'Contoso Senior Engineer system design',
+      'Contoso',
+      'Senior Engineer',
+      'System design',
+    )).toBe(true);
+    expect(isAllowedPrepareSearch(
+      'Contoso Senior Engineer system design billing ledger',
+      'Contoso',
+      'Senior Engineer',
+      'System design',
+    )).toBe(false);
+  });
+
+  it('limits generic Setup searches to company and role words from the public messages', () => {
+    const publicText = ['Prepare me for a Platform Engineer interview at Acme.'];
+    expect(isAllowedSetupSearch(
+      'Acme Platform Engineer interview process',
+      'Acme',
+      publicText,
+    )).toBe(true);
+    expect(isAllowedSetupSearch(
+      'Acme Jane Mary Smith interview questions',
+      'Acme',
+      publicText,
+    )).toBe(false);
+    expect(containsPrivatePacketChunk(
+      'Acme Jane Mary Smith interview questions',
+      ['Acme Jane Mary Smith interview questions'],
+      5,
+    )).toBe(true);
+  });
+
+  it('exposes web_search only during prepare and caps each turn at two calls', async () => {
+    const userDataPath = path.resolve('desktop', `.test-prepare-search-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const internals = runtime as unknown as {
+      ensureClient: () => Promise<unknown>;
+      runStructuredOperation: (input: never, options: never) => Promise<unknown>;
+    };
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ output: [] }), { status: 200 }));
+    let sessionConfig: SessionConfig | undefined;
+    const client = {
+      createSession: vi.fn(async (config: SessionConfig) => {
+        sessionConfig = config;
+        throw new Error('Session creation stopped after capturing tools.');
+      }),
+      deleteSession: vi.fn(async () => []),
+    };
+    internals.ensureClient = async () => client;
+    const options = {
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'model',
+      apiKey: 'key',
+      fetch,
+      searchContext: {
+        company: 'Acme',
+        role: 'Platform Engineer',
+        interviewType: 'System design',
+      },
+      privateExcerpts: [{
+        id: 'packet-1',
+        label: 'role.txt',
+        text: 'Acme Platform Engineer System design proprietary candidate details.',
+      }],
+    };
+    const run = async (operation: 'prepare' | 'proposeProbe' | 'observe') => {
+      await expect(internals.runStructuredOperation({
+        operation,
+        roleId: operation === 'prepare' || operation === 'proposeProbe' ? 'interviewer' : 'coach',
+        skillId: operation === 'prepare' ? 'prepare' : operation === 'proposeProbe' ? 'probe' : 'observe',
+        bundleRevision: 'a'.repeat(64),
+        instructions: '',
+        input: JSON.stringify({ publicContext: options.searchContext }),
+        maxOutputTokens: 900,
+        text: { format: { schema: { type: 'object', properties: {}, required: [] } } },
+      } as never, options as never)).rejects.toThrow('Session creation stopped');
+      return sessionConfig;
+    };
+
+    try {
+      const prepared = await run('prepare');
+      const searchTool = prepared?.tools?.find(({ name }) => name === 'web_search');
+      expect(searchTool).toBeDefined();
+      expect(JSON.stringify(prepared?.systemMessage)).toContain('Call `web_search` at most twice.');
+      const invoke = searchTool?.handler;
+      if (!invoke) throw new Error('Prepare did not register web_search.');
+      const args = { query: 'Acme Platform Engineer System design' };
+      await invoke(args, { signal: new AbortController().signal } as never);
+      await invoke(args, { signal: new AbortController().signal } as never);
+      const capped = await invoke(args, { signal: new AbortController().signal } as never);
+      expect(capped).toMatchObject({
+        resultType: 'failure',
+        error: 'search_limit_reached',
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      expect((await run('proposeProbe'))?.tools?.some(({ name }) => name === 'web_search')).toBe(false);
+      expect((await run('observe'))?.tools?.some(({ name }) => name === 'web_search')).toBe(false);
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('assigns stable unique names to duplicate packets', () => {
+    expect(uniquePacketNames([
+      { id: 'packet-1', name: 'resume.txt', text: 'first' },
+      { id: 'packet-2', name: 'resume.txt', text: 'second' },
+      { id: 'packet-3', name: 'resume (2).txt', text: 'third' },
+    ]).map(({ name }) => name)).toEqual([
+      'resume.txt',
+      'resume (2).txt',
+      'resume (2) (2).txt',
+    ]);
   });
 
   it('keeps functional URL queries and clips public evidence to the shared budget', () => {
@@ -53,6 +170,61 @@ describe('Copilot SDK helpers and transport invariants', () => {
     expect(retained.reduce((total, source) => total + source.text.length, 0) + 5).toBe(24_000);
     for (const source of retained) {
       expect(source.contentHash).toBe(createHash('sha256').update(source.text).digest('hex'));
+    }
+  });
+
+  it('uses the materialized filename in the research packet manifest', async () => {
+    const userDataPath = path.resolve('desktop', `.test-research-packet-path-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const internals = runtime as unknown as {
+      ensureClient: () => Promise<unknown>;
+      runResearchWithTools: (request: never, options: never) => Promise<unknown>;
+    };
+    let packetText = '';
+    let packetPath = '';
+    const session = {
+      on: () => () => {},
+      disconnect: vi.fn(async () => {}),
+      sendAndWait: vi.fn(async ({ prompt }: { prompt: string }) => {
+        const input = JSON.parse(prompt) as {
+          candidatePackets: { path: string }[];
+        };
+        packetPath = input.candidatePackets[0].path;
+        packetText = await fs.readFile(packetPath, 'utf8');
+        return { data: { content: '' } };
+      }),
+    };
+    const client = {
+      createSession: vi.fn(async () => session),
+      deleteSession: vi.fn(async () => []),
+    };
+    internals.ensureClient = async () => client;
+
+    try {
+      await expect(internals.runResearchWithTools({
+        instructions: '',
+        publicContext: { company: 'Acme', role: 'Platform Engineer' },
+        interviewType: 'System design',
+        privateExcerpts: [{
+          id: 'packet-1',
+          label: 'Resume.pdf',
+          locator: 'Resume.pdf',
+          text: 'Private packet contents.',
+        }],
+        publicLinks: [],
+        outputSchema: { type: 'object', properties: {} },
+        evidenceRevision: 'revision-1',
+      } as never, {
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'model',
+        apiKey: 'key',
+      } as never)).rejects.toThrow('Foundry returned no completed research output.');
+
+      expect(path.basename(packetPath)).toBe('1-Resume.pdf.txt');
+      expect(packetText).toBe('Private packet contents.');
+      await expect(fs.access(path.dirname(packetPath))).rejects.toThrow();
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
     }
   });
 
@@ -196,6 +368,39 @@ describe('Copilot SDK helpers and transport invariants', () => {
     ]);
   });
 
+  it('does not record packet-search patterns during preparation', () => {
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+    } as unknown as CopilotSession;
+    const recorder = createActivityRecorder({ kind: 'prepare', interviewId: 'interview-1' });
+    const bridge = attachActivityBridge(
+      session,
+      recorder,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      true,
+    );
+
+    listeners[0]({
+      type: 'tool.execution_start',
+      data: {
+        toolName: 'rg',
+        toolCallId: 'private-search',
+        arguments: { pattern: 'Jane Smith private resume text' },
+      },
+    } as unknown as SessionEvent);
+
+    expect(recorder.snapshot()[0].meta).not.toHaveProperty('pattern');
+    bridge.dispose();
+  });
+
   it('uses successful web fetches for Setup source status', async () => {
     const userDataPath = path.resolve('desktop', `.test-setup-sources-${randomUUID()}`);
     const runtime = new CopilotSdkRuntime({ userDataPath });
@@ -317,8 +522,13 @@ describe('Copilot SDK helpers and transport invariants', () => {
         buildSetupSystemPrompt: () => string;
       }).buildSetupSystemPrompt();
       expect(setupPrompt).toContain(
-        'When `availablePackets` is nonempty, use `view` to read every listed path before calling `submit_setup_reply`.',
+        '- On the first turn, or when `availablePackets` changes, read every listed packet file with `view`.',
       );
+      expect(setupPrompt).toContain(
+        'In a `plan` message, confirm only the company, role, and interview stage. Tell the user to start practice or change the stage.',
+      );
+      expect(setupPrompt).toContain('Never reveal future questions, scenarios, rubric areas, competencies, or focus topics.');
+      expect(setupPrompt).not.toContain('question focus');
       await runtime.runSetupTurn({
         conversationId: 'setup-conversation',
         messages: [userMessage],
@@ -343,6 +553,275 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(client.deleteSession).toHaveBeenCalledTimes(1);
       expect(internals.setupSessions.has('setup-conversation')).toBe(false);
       await expect(fs.access(packetDirectory)).rejects.toThrow();
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('returns setup contract errors to the model for correction', async () => {
+    const userDataPath = path.resolve('desktop', `.test-setup-contract-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const internals = runtime as unknown as {
+      ensureClient: () => Promise<unknown>;
+    };
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    const activities = createActivityRecorder({
+      kind: 'setup',
+      requestId: 'setup-contract',
+      turnIndex: 0,
+    });
+
+    let sessionConfig: SessionConfig | undefined;
+    let feedback: unknown;
+    let searchLimitResult: unknown;
+    const query = 'Acme Platform Engineer interview process';
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ output: [] }), { status: 200 }));
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+      disconnect: vi.fn(async () => {}),
+      sendAndWait: vi.fn(async () => {
+        const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
+        if (!search?.handler) throw new Error('Missing setup search tool.');
+        const blocked = await search.handler({ query: 'Acme Jane Mary Smith interview questions' }, {
+          sessionId: 'setup-session',
+          toolCallId: 'private-search',
+          toolName: 'web_search',
+          signal: new AbortController().signal,
+        } as never);
+        expect(blocked).toMatchObject({
+          resultType: 'failure',
+          error: 'private_packet_leak_blocked',
+        });
+        for (let index = 0; index < 2; index += 1) {
+          const toolCallId = `search-${index}`;
+          listeners.forEach((listener) => listener({
+            type: 'tool.execution_start',
+            data: { toolName: 'web_search', toolCallId, arguments: { query } },
+          } as unknown as SessionEvent));
+          await search.handler({ query }, {
+            sessionId: 'setup-session',
+            toolCallId,
+            toolName: 'web_search',
+            signal: new AbortController().signal,
+          } as never);
+          listeners.forEach((listener) => listener({
+            type: 'tool.execution_complete',
+            data: { toolCallId, success: true },
+          } as unknown as SessionEvent));
+        }
+        searchLimitResult = await search.handler({ query }, {
+          sessionId: 'setup-session',
+          toolCallId: 'search-limit',
+          toolName: 'web_search',
+          signal: new AbortController().signal,
+        } as never);
+
+        const submit = sessionConfig?.tools?.find(({ name }) => name === 'submit_setup_reply');
+        if (!submit?.handler) throw new Error('Missing setup submission tool.');
+        const invalid = {
+          kind: 'plan',
+          message: 'A plan without a role.',
+          choices: [],
+          optional: false,
+          role: '',
+          interviewType: 'Technical',
+        };
+        feedback = await submit.handler(invalid, {
+          sessionId: 'setup-session',
+          toolCallId: 'invalid-plan',
+          toolName: 'submit_setup_reply',
+        } as never);
+        const valid = {
+          kind: 'question',
+          message: 'Which role do you want to practice?',
+          choices: [],
+          optional: false,
+          role: '',
+          interviewType: '',
+        };
+        await submit.handler(valid, {
+          sessionId: 'setup-session',
+          toolCallId: 'valid-question',
+          toolName: 'submit_setup_reply',
+        } as never);
+        return { data: { content: '' } };
+      }),
+    };
+    const client = {
+      createSession: vi.fn(async (config: SessionConfig) => {
+        sessionConfig = config;
+        return session as unknown as CopilotSession;
+      }),
+      deleteSession: vi.fn(async () => []),
+    };
+    internals.ensureClient = async () => client;
+
+    try {
+      const result = await runtime.runSetupTurn({
+        conversationId: 'setup-contract',
+        messages: [{ role: 'user', text: 'Help me prepare for a Platform Engineer interview at Acme.' }],
+        company: 'Acme',
+        excerpts: [{
+          id: 'packet-1',
+          name: 'Private notes',
+          text: 'Acme Jane Mary Smith interview questions',
+        }],
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'model',
+        apiKey: 'key',
+        fetch,
+        activities,
+      });
+      expect(feedback).toMatchObject({
+        resultType: 'failure',
+        error: 'invalid_setup_reply',
+      });
+      expect(feedback).toMatchObject({ textResultForLlm: 'A plan reply needs a role and interview type, with no choices or optional skip.' });
+      expect(searchLimitResult).toMatchObject({
+        resultType: 'failure',
+        error: 'search_limit_reached',
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(activities.snapshot().some(({ meta }) => meta?.query === query)).toBe(true);
+      expect(result.reply).toMatchObject({
+        kind: 'question',
+        role: '',
+        interviewType: '',
+      });
+    } finally {
+      await runtime.clearSetupConversation('setup-contract');
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('discards a Setup session that finishes creation after the conversation is cleared', async () => {
+    const userDataPath = path.resolve('desktop', `.test-setup-clear-race-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const internals = runtime as unknown as {
+      ensureClient: () => Promise<unknown>;
+      setupSessions: Map<string, unknown>;
+    };
+    let finishCreate!: (session: CopilotSession) => void;
+    let announceCreate!: () => void;
+    const creationStarted = new Promise<void>((resolve) => { announceCreate = resolve; });
+    const session = {
+      on: () => () => {},
+      disconnect: vi.fn(async () => {}),
+    } as unknown as CopilotSession;
+    const client = {
+      createSession: vi.fn(async () => new Promise<CopilotSession>((resolve) => {
+        finishCreate = resolve;
+        announceCreate();
+      })),
+      deleteSession: vi.fn(async () => []),
+    };
+    internals.ensureClient = async () => client;
+
+    try {
+      const turn = runtime.runSetupTurn({
+        conversationId: 'setup-clear-race',
+        messages: [{ role: 'user', text: 'Help me prepare.' }],
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'model',
+        apiKey: 'key',
+      });
+      await creationStarted;
+      await runtime.clearSetupConversation('setup-clear-race');
+      finishCreate(session);
+
+      await expect(turn).rejects.toThrow('cleared');
+      expect(internals.setupSessions.has('setup-clear-race')).toBe(false);
+      expect(session.disconnect).toHaveBeenCalledOnce();
+      expect(client.deleteSession).toHaveBeenCalledOnce();
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps packet text private across Setup turns and removes it when cleared', async () => {
+    const userDataPath = path.resolve('desktop', `.test-setup-private-text-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const internals = runtime as unknown as {
+      ensureClient: () => Promise<unknown>;
+      privateSetupTexts: Map<string, Set<string>>;
+    };
+    const privateText = 'The candidate secretly worked on orbital payments platform for six years.';
+    const privateQuery = 'secretly worked on orbital payments platform for six years';
+    const blockedQueries: unknown[] = [];
+    let sessionConfig: SessionConfig | undefined;
+    const session = {
+      on: () => () => {},
+      disconnect: vi.fn(async () => {}),
+      sendAndWait: vi.fn(async () => {
+        const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
+        const submit = sessionConfig?.tools?.find(({ name }) => name === 'submit_setup_reply');
+        if (!search?.handler || !submit?.handler) throw new Error('Missing Setup tools.');
+        blockedQueries.push(await search.handler({ query: privateQuery }, {
+          sessionId: 'setup-private-text',
+          toolCallId: `search-${blockedQueries.length}`,
+          toolName: 'web_search',
+          signal: new AbortController().signal,
+        } as never));
+        await submit.handler({
+          kind: 'question',
+          message: 'Which role do you want to practice?',
+          choices: [],
+          optional: false,
+          role: '',
+          interviewType: '',
+        }, {
+          sessionId: 'setup-private-text',
+          toolCallId: `reply-${blockedQueries.length}`,
+          toolName: 'submit_setup_reply',
+        } as never);
+        return { data: { content: '' } };
+      }),
+    };
+    const client = {
+      createSession: vi.fn(async (config: SessionConfig) => {
+        sessionConfig = config;
+        return session as unknown as CopilotSession;
+      }),
+      deleteSession: vi.fn(async () => []),
+    };
+    internals.ensureClient = async () => client;
+    const firstMessage = { role: 'user' as const, text: 'Help me prepare.' };
+
+    try {
+      await runtime.runSetupTurn({
+        conversationId: 'setup-private-text',
+        messages: [firstMessage],
+        company: 'Acme',
+        excerpts: [{ id: 'packet-1', name: 'resume.txt', text: privateText }],
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'model',
+        apiKey: 'key',
+      });
+      await runtime.runSetupTurn({
+        conversationId: 'setup-private-text',
+        messages: [
+          firstMessage,
+          { role: 'assistant', text: 'Which role do you want to practice?' },
+          { role: 'user', text: 'I want to practice for the Platform Engineer role.' },
+        ],
+        company: 'Acme',
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'model',
+        apiKey: 'key',
+      });
+
+      expect(blockedQueries).toHaveLength(2);
+      expect(blockedQueries).toEqual([
+        expect.objectContaining({ resultType: 'failure', error: 'private_packet_leak_blocked' }),
+        expect.objectContaining({ resultType: 'failure', error: 'private_packet_leak_blocked' }),
+      ]);
+      expect(internals.privateSetupTexts.get('setup-private-text')).toContain(privateText);
+
+      await runtime.clearSetupConversation('setup-private-text');
+      expect(internals.privateSetupTexts.has('setup-private-text')).toBe(false);
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }
@@ -399,6 +878,58 @@ describe('Copilot SDK helpers and transport invariants', () => {
       { category: 'tool', name: 'skill-invocation', meta: { toolName: 'skill', skillName: 'coach/observe' } },
       { category: 'tool', name: 'web-fetch', meta: { toolName: 'web_fetch', url: 'https://example.com' } },
     ]);
+    bridge.dispose();
+  });
+
+  it('keeps spoiler text and public search details out of prepare activity', () => {
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+    } as unknown as CopilotSession;
+    const recorder = createActivityRecorder({ kind: 'prepare', interviewId: 'interview-1' });
+    const sessionContext: { onReasoning?: (id: string, text: string, complete: boolean) => void } = {};
+    const bridge = attachActivityBridge(
+      session,
+      recorder,
+      undefined,
+      sessionContext as never,
+      undefined,
+      undefined,
+      true,
+      true,
+    );
+
+    sessionContext.onReasoning?.(
+      'reasoning-1',
+      '**Question draft**\nDescribe the confidential system design problem.',
+      true,
+    );
+    listeners[0]({
+      type: 'tool.execution_start',
+      data: {
+        toolName: 'web_search',
+        toolCallId: 'search-1',
+        arguments: { query: 'Acme Platform Engineer system design' },
+      },
+    } as unknown as SessionEvent);
+    listeners[0]({
+      type: 'tool.execution_start',
+      data: {
+        toolName: 'web_fetch',
+        toolCallId: 'fetch-1',
+        arguments: { url: 'https://acme.example.com/interview' },
+      },
+    } as unknown as SessionEvent);
+
+    const steps = recorder.snapshot();
+    expect(steps[0].meta).toEqual({ heading: 'Reasoning' });
+    expect(JSON.stringify(steps)).not.toContain('confidential system design problem');
+    expect(JSON.stringify(steps)).not.toContain('Acme Platform Engineer');
+    expect(JSON.stringify(steps)).not.toContain('acme.example.com');
+    expect(steps.map(({ name }) => name)).toEqual(['thinking', 'web-search', 'web-fetch']);
     bridge.dispose();
   });
 
@@ -1028,6 +1559,25 @@ describe('Copilot SDK helpers and transport invariants', () => {
         path.join(snapshotRoot, 'finishing-skills'),
       ]);
       expect(sessionConfig?.skillDirectories).not.toContain(path.join(assetRoot, 'skills'));
+
+      await expect(internals.runStructuredOperation({
+        operation: 'review',
+        roleId: 'coach',
+        skillId: 'review',
+        schemaVersion: 'coach-aside-v1',
+        bundleRevision: revision,
+        instructions: '',
+        input: '{}',
+        maxOutputTokens: 4096,
+        text: { format: { schema: { type: 'object', properties: {} } } },
+      } as never, {
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'test-deployment',
+        apiKey: 'test-key',
+      } as never)).rejects.toThrow('Session creation failed.');
+      expect(sessionConfig?.skillDirectories).toEqual([
+        path.join(snapshotRoot, 'finishing-skills'),
+      ]);
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }

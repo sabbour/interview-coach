@@ -17,6 +17,7 @@ import {
   createSpeechAdapter,
   SpeechError,
 } from './speech';
+import { SetupContractError } from './setup-chat';
 
 type Environment = Record<string, string | undefined>;
 
@@ -194,6 +195,9 @@ export function connectionFailureReply(
 }
 
 export function setupFailureMessage(error: unknown): string {
+  if (error instanceof SetupContractError) {
+    return `Setup reply failed local contract validation: ${error.message}`;
+  }
   const result = failure('foundry', error, 'setup reply');
   if (result.error === 'timeout') return 'Foundry setup timed out. Retry the request.';
   if (result.message === connectionErrorMessage('provider_unavailable')) {

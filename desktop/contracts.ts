@@ -106,6 +106,7 @@ export type PrepareRequest = {
   publicLinks: { url: string }[];
   privateExcerpts: { id: string; label: string; locator: string; text: string }[];
   providerSettings: ProviderSettings;
+  setupConversationId?: string;
   sample?: boolean;
   restore?: {
     bundleRevision: string;
@@ -163,6 +164,7 @@ export type CoachAskRequest = {
   question: { id: string; text: string };
   rubric: readonly RubricAnchor[];
   message: string;
+  history?: readonly { role: 'user' | 'coach'; text: string }[];
 };
 export type CoachAskReply = {
   key: {
@@ -314,6 +316,8 @@ export type SpeechCaptureSession = {
 };
 export type CloseRequest = { interviewId: string };
 export type CloseReply = { closed: true };
+export type ClearSetupRequest = { conversationId: string };
+export type ClearSetupReply = { cleared: true };
 export type WindowStateReply = { maximized: boolean; minimized: boolean };
 
 export type InterviewCoachAPI = {
@@ -331,6 +335,7 @@ export type InterviewCoachAPI = {
   };
   interview: {
     setup: (request: SetupRequest) => Promise<SetupResult>;
+    clearSetup: (request: ClearSetupRequest) => Promise<ClearSetupReply>;
     extractPacket: (request: PacketExtractRequest) => Promise<PacketExtractReply>;
     prepare: (request: PrepareRequest) => Promise<PrepareReply>;
     prefetch: (request: PrefetchRequest) => Promise<PrefetchReply>;
@@ -830,21 +835,10 @@ function isSpeechCaptureClientMessage(value: unknown): value is SpeechCaptureCli
 
 function isPrepareRequest(value: unknown): value is PrepareRequest {
   if (!isRecord(value)
-    || !(
-      exact(value, [
+    || !exactOptional(value, [
       'interviewId', 'publicContext', 'interviewType',
       'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings',
-      ]) || exact(value, [
-      'interviewId', 'publicContext', 'interviewType',
-      'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings', 'restore',
-      ]) || exact(value, [
-      'interviewId', 'publicContext', 'interviewType',
-      'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings', 'sample',
-      ]) || exact(value, [
-      'interviewId', 'publicContext', 'interviewType',
-      'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings', 'restore', 'sample',
-      ])
-    )
+    ], ['restore', 'sample', 'setupConversationId'])
     || !string(value.interviewId, 1, 128)
     || !isRecord(value.publicContext)
     || !exact(value.publicContext, ['company', 'role'])
@@ -862,6 +856,9 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
       && string(link.url, 1, 2048))
     || !Array.isArray(value.privateExcerpts)
     || value.privateExcerpts.length > 30) return false;
+  if (value.setupConversationId !== undefined
+    && (!string(value.setupConversationId, 1, 128)
+      || !/^[A-Za-z0-9:_-]+$/.test(value.setupConversationId))) return false;
   if (!isProviderSettings(value.providerSettings)) return false;
   if (value.sample !== undefined && typeof value.sample !== 'boolean') return false;
   if (value.restore !== undefined && !isRestoreState(value.restore)) return false;
@@ -1125,10 +1122,10 @@ function isSubmittedTurn(value: unknown): value is SubmittedTurn {
 
 function isCoachAskRequest(value: unknown): value is CoachAskRequest {
   if (!isRecord(value)
-    || !exact(value, [
+    || !exactOptional(value, [
       'interviewId', 'requestId', 'bundleRevision', 'evidenceRevision',
       'rubricVersion', 'question', 'rubric', 'message',
-    ])
+    ], ['history'])
     || !string(value.interviewId, 1, 128)
     || !string(value.requestId, 1, 128)
     || typeof value.bundleRevision !== 'string'
@@ -1142,7 +1139,14 @@ function isCoachAskRequest(value: unknown): value is CoachAskRequest {
     || !Array.isArray(value.rubric)
     || value.rubric.length < 1
     || value.rubric.length > 10
-    || !string(value.message, 1, 4_000)) return false;
+    || !string(value.message, 1, 4_000)
+    || (value.history !== undefined
+      && (!Array.isArray(value.history) || value.history.length > 6
+        || !value.history.every((turn: unknown) =>
+          isRecord(turn)
+          && exact(turn, ['role', 'text'])
+          && (turn.role === 'user' || turn.role === 'coach')
+          && string(turn.text, 1, 4_000))))) return false;
   const ids = new Set<string>();
   return value.rubric.every((anchor: unknown) => {
     if (!isRecord(anchor)
@@ -1317,6 +1321,17 @@ function isCloseRequest(value: unknown): value is CloseRequest {
 
 function isCloseReply(value: unknown): value is CloseReply {
   return isRecord(value) && exact(value, ['closed']) && value.closed === true;
+}
+
+function isClearSetupRequest(value: unknown): value is ClearSetupRequest {
+  return isRecord(value)
+    && exact(value, ['conversationId'])
+    && string(value.conversationId, 1, 128)
+    && /^[A-Za-z0-9:_-]+$/.test(value.conversationId);
+}
+
+function isClearSetupReply(value: unknown): value is ClearSetupReply {
+  return isRecord(value) && exact(value, ['cleared']) && value.cleared === true;
 }
 
 function isPacketExtractRequest(value: unknown): value is PacketExtractRequest {
@@ -1496,4 +1511,12 @@ export function assertCloseRequest(value: unknown): asserts value is CloseReques
 
 export function assertCloseReply(value: unknown): asserts value is CloseReply {
   if (!isCloseReply(value)) throw new TypeError('Invalid interview close response.');
+}
+
+export function assertClearSetupRequest(value: unknown): asserts value is ClearSetupRequest {
+  if (!isClearSetupRequest(value)) throw new TypeError('Invalid setup clear request.');
+}
+
+export function assertClearSetupReply(value: unknown): asserts value is ClearSetupReply {
+  if (!isClearSetupReply(value)) throw new TypeError('Invalid setup clear response.');
 }

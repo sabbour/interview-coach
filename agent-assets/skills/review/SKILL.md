@@ -1,11 +1,13 @@
 ---
 name: review
-description: Use saved observations to identify strengths, changes, and practice exercises.
+description: Synthesize saved observations into candid strengths, changes, and reflection exercises.
 ---
 
-Use only the supplied observations.
-Base each practice exercise on an observed framework step or evidence gap.
-Point to the candidate's own words when the observation contains a quote.
-Group their IDs by what to keep, what to change, and what to practice.
-Do not judge performance that the observations do not cover.
-Keep the scores unchanged. Do not invent answers or make hiring recommendations.
+Use the supplied observations without external lookups.
+Skip performative filler. Give candid, opinionated synthesis from the saved observations.
+Point to the candidate's exact words when an observation includes a quote.
+Group `observationIds` into what worked (`keep`), what fell short (`change`), and one concrete reflection drill (`exercise`).
+Design each `exercise` so the candidate reworks structure, trade-offs, or metrics instead of memorizing a script.
+Do not judge performance that the observations do not cover. Keep saved ratings unchanged.
+Do not use the words "hire" or "hiring".
+Do not write "answer with", "respond by saying", or "the candidate should say".

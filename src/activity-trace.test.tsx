@@ -156,6 +156,49 @@ describe('activity trace', () => {
     expect(markup).not.toContain('chevron');
   });
 
+  it('uses neutral labels and plain reasoning rows for preparation activity', () => {
+    const markup = renderToStaticMarkup(
+      <ActivityTrace steps={[
+        activity('completed', {
+          target: { kind: 'prepare', interviewId: 'interview-1' },
+          category: 'reasoning',
+          name: 'thinking',
+          meta: { heading: 'Reasoning' },
+        }),
+        activity('completed', {
+          id: 'prepare-search',
+          target: { kind: 'prepare', interviewId: 'interview-1' },
+          category: 'tool',
+          name: 'web-search',
+          meta: { toolName: 'web_search', query: 'Acme Platform Engineer system design' },
+        }),
+        activity('completed', {
+          id: 'prepare-fetch',
+          target: { kind: 'prefetch', interviewId: 'interview-1', sequence: 2 },
+          category: 'tool',
+          name: 'web-fetch',
+          meta: { toolName: 'web_fetch', url: 'https://acme.example.com/interview' },
+        }),
+        activity('completed', {
+          id: 'prepare-grep',
+          target: { kind: 'prepare', interviewId: 'interview-1' },
+          category: 'tool',
+          name: 'search-files',
+          meta: { toolName: 'rg', pattern: 'Jane Smith private resume text' },
+        }),
+      ]} />,
+    );
+
+    expect(markup).toContain('Search stage details');
+    expect(markup).toContain('Read public page');
+    expect(markup).toContain('Searching packets');
+    expect(markup).not.toContain('Acme Platform Engineer');
+    expect(markup).not.toContain('acme.example.com');
+    expect(markup).not.toContain('Jane Smith private resume text');
+    expect(markup).toContain('Reasoning');
+    expect(markup).not.toContain('activity-trace__reasoning-toggle');
+  });
+
   it('auto-expands the active reasoning section and shows the active tool label', () => {
     const markup = renderToStaticMarkup(
       <ActivityTrace steps={[
