@@ -1175,7 +1175,7 @@ async function runVerificationScreenshots(window: BrowserWindow) {
   await Promise.all(existingOutputs.map((name) =>
     fs.rm(path.join(outputDirectory, name), { recursive: true, force: true })));
 
-  window.setSize(1440, 900);
+  window.setContentSize(1440, 900);
   window.center();
   window.show();
   await window.webContents.executeJavaScript(`(async () => {
@@ -1206,10 +1206,14 @@ async function runVerificationScreenshots(window: BrowserWindow) {
   })()`, true);
 
   await new Promise((resolve) => setTimeout(resolve, 150));
-  const interviewImage = await window.webContents.capturePage();
+  const interviewImage = (await window.webContents.capturePage()).resize({
+    width: 1440,
+    height: 900,
+    quality: 'best',
+  });
   await fs.writeFile(path.join(outputDirectory, outputNames[0]), interviewImage.toPNG());
 
-  window.setSize(1440, 1200);
+  window.setContentSize(1440, 1200);
   window.center();
   await window.webContents.executeJavaScript(`(async () => {
     const waitFor = async (predicate, label) => {
@@ -1239,10 +1243,14 @@ async function runVerificationScreenshots(window: BrowserWindow) {
     }
   })()`, true);
   await new Promise((resolve) => setTimeout(resolve, 150));
-  const tallCoachImage = await window.webContents.capturePage();
+  const tallCoachImage = (await window.webContents.capturePage()).resize({
+    width: 1440,
+    height: 1200,
+    quality: 'best',
+  });
   await fs.writeFile(path.join(outputDirectory, outputNames[1]), tallCoachImage.toPNG());
 
-  window.setSize(390, 844);
+  window.setContentSize(390, 844);
   window.center();
   await window.webContents.executeJavaScript(`(async () => {
     const waitFor = async (predicate, label) => {
@@ -1258,9 +1266,14 @@ async function runVerificationScreenshots(window: BrowserWindow) {
     coachTab.click();
     await waitFor(() => document.querySelector('.coach-reply .markdown-body ol'), 'mobile Coach reply');
     if (window.innerWidth > 760) throw new Error('The mobile screenshot viewport is too wide.');
+    document.querySelector('.answer-pane')?.scrollIntoView({ block: 'start' });
   })()`, true);
   await new Promise((resolve) => setTimeout(resolve, 150));
-  const mobileCoachImage = await window.webContents.capturePage();
+  const mobileCoachImage = (await window.webContents.capturePage()).resize({
+    width: 390,
+    height: 844,
+    quality: 'best',
+  });
   await fs.writeFile(path.join(outputDirectory, outputNames[2]), mobileCoachImage.toPNG());
 }
 
