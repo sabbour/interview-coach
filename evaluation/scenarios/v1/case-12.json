@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "interview-coach-scenario/v1",
+  "id": "case-12",
+  "company": null,
+  "role": "Data analyst",
+  "level": "senior",
+  "stage": "Single-question practice",
+  "mode": "single",
+  "questionCount": 1,
+  "responsePaths": ["complete"],
+  "synthetic": true
+}

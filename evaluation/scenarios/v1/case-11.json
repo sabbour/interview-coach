@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "interview-coach-scenario/v1",
+  "id": "case-11",
+  "company": "Unknown company",
+  "role": "Platform engineer",
+  "level": "principal",
+  "stage": "Technical SME",
+  "mode": "full",
+  "questionCount": 3,
+  "responsePaths": ["complete", "incomplete", "irrelevant"],
+  "synthetic": true
+}

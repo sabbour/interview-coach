@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "interview-coach-scenario/v1",
+  "id": "case-16",
+  "company": "Anthropic",
+  "role": "Member of technical staff",
+  "level": "senior",
+  "stage": "Technical SME",
+  "mode": "full",
+  "questionCount": 3,
+  "responsePaths": ["complete", "incomplete", "irrelevant"],
+  "synthetic": true
+}

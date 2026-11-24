@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://interview-coach.local/schemas/engine-result-v1.schema.json",
+  "title": "Interview Coach engine result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "scenarioId", "backend", "status", "company", "role", "roleSentToEngine", "level", "actualLevelInput", "stage", "mode", "questionBudget", "responsePathPlan", "bundleRevision", "evidenceRevision", "sourceStatus", "sourceCount", "roleBrief", "sources", "questions", "questionLedger", "questionJudgments", "turns", "review", "coachDiagnostics", "activities", "timings", "failures", "judgment", "pendingRequestId", "updatedAt"],
+  "properties": {
+    "schemaVersion": { "const": "interview-coach-engine-result/v1" },
+    "scenarioId": { "type": "string" },
+    "backend": { "const": "foundry" },
+    "status": { "enum": ["pending", "running", "awaiting_copilot", "completed", "failed"] },
+    "company": { "type": ["string", "null"] },
+    "role": { "type": "string" },
+    "roleSentToEngine": { "type": "string" },
+    "level": { "type": ["string", "null"] },
+    "actualLevelInput": { "const": null },
+    "stage": { "type": "string" },
+    "mode": { "enum": ["full", "single"] },
+    "questionBudget": { "type": "integer", "minimum": 1 },
+    "responsePathPlan": {
+      "type": "array",
+      "items": { "enum": ["complete", "incomplete", "vague", "irrelevant"] }
+    },
+    "bundleRevision": { "type": ["string", "null"] },
+    "evidenceRevision": { "type": ["string", "null"] },
+    "sourceStatus": { "type": ["string", "null"] },
+    "sourceCount": { "type": "integer", "minimum": 0 },
+    "roleBrief": { "type": ["object", "null"] },
+    "sources": { "type": "array" },
+    "questions": { "type": "array" },
+    "questionLedger": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["questionId", "type", "baseQuestionId", "baseIndex", "completedAnswer", "turnId"],
+        "properties": {
+          "questionId": { "type": "string" },
+          "type": { "enum": ["base", "followup"] },
+          "baseQuestionId": { "type": "string" },
+          "baseIndex": { "type": "integer", "minimum": 0 },
+          "completedAnswer": { "type": ["string", "null"] },
+          "turnId": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "questionJudgments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["questionId", "baseQuestionId", "type", "judgment"],
+        "properties": {
+          "questionId": { "type": "string" },
+          "baseQuestionId": { "type": "string" },
+          "type": { "enum": ["base", "followup"] },
+          "judgment": {
+            "allOf": [
+              { "$ref": "judge-response-v1.json" },
+              { "type": "object", "properties": { "phase": { "const": "question" } } }
+            ]
+          }
+        }
+      }
+    },
+    "turns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["submittedTurn", "responsePath", "probe", "coveredAnchorIds", "coachObservationStatus", "coachObservations"],
+        "properties": {
+          "responsePath": { "enum": ["complete", "incomplete", "vague", "irrelevant"] },
+          "coachObservationStatus": { "enum": ["completed", "timeout", "unavailable"] },
+          "coachObservations": { "type": "array" }
+        }
+      }
+    },
+    "review": { "type": ["object", "null"] },
+    "coachDiagnostics": { "type": "array" },
+    "activities": { "type": "array" },
+    "timings": { "type": "array" },
+    "failures": { "type": "array" },
+    "judgment": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "allOf": [
+            { "$ref": "judge-response-v1.json" },
+            { "type": "object", "properties": { "phase": { "const": "transcript" } } }
+          ]
+        }
+      ]
+    },
+    "pendingRequestId": { "type": ["string", "null"] },
+    "updatedAt": { "type": "string", "format": "date-time" }
+  }
+}

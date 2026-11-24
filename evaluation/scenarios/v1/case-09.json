@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "interview-coach-scenario/v1",
+  "id": "case-09",
+  "company": "NVIDIA",
+  "role": "Engineering manager",
+  "level": null,
+  "stage": "Hiring manager",
+  "mode": "full",
+  "questionCount": 3,
+  "responsePaths": ["complete", "incomplete", "irrelevant"],
+  "synthetic": true
+}

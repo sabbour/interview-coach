@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "interview-coach-scenario/v1",
+  "id": "case-04",
+  "company": "GitHub",
+  "role": "Software engineer",
+  "level": "senior",
+  "stage": "Technical SME",
+  "mode": "full",
+  "questionCount": 3,
+  "responsePaths": ["complete", "vague", "irrelevant"],
+  "synthetic": true
+}

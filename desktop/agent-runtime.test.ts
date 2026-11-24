@@ -768,6 +768,12 @@ describe('agent runtime acceptance', () => {
       const next = await runtime.prefetch(prefetchRequest(prepared, prepared.questions[0].id, 1));
       const answered = submittedTurn(prepared, 0, 'restore-turn', 'restore-answer');
       await runtime.submitTurn(answered);
+      await runtime.coachCoverage(answered);
+      const savedEvidence = runtime.evaluationObservations(prepared.interviewId)
+        .find(({ turnId }) => turnId === answered.turnId);
+      expect(savedEvidence?.status).toBe('completed');
+      expect(savedEvidence?.observations.length).toBeGreaterThan(0);
+      const observeCount = operationCounts.get('observe');
       const prepareCount = operationCounts.get('prepare');
       runtime.closeInterview(prepared.interviewId);
 
@@ -784,6 +790,12 @@ describe('agent runtime acceptance', () => {
           sourceCount: prepared.sourceCount,
           sourceStatus: prepared.sourceStatus,
           warnings: prepared.warnings,
+          evaluationObservationsByTurnId: {
+            [answered.turnId]: {
+              status: 'completed' as const,
+              observations: savedEvidence!.observations,
+            },
+          },
         },
       };
       const restored = await runtime.prepare(restoreRequest);
@@ -792,6 +804,11 @@ describe('agent runtime acceptance', () => {
         next.question!.id,
       ]);
       expect(operationCounts.get('prepare')).toBe(prepareCount);
+      expect(operationCounts.get('observe')).toBe(observeCount);
+      const restoredEvidence = runtime.evaluationObservations(prepared.interviewId);
+      expect(restoredEvidence).toEqual([savedEvidence]);
+      expect(Object.isFrozen(restoredEvidence)).toBe(true);
+      expect(Object.isFrozen(restoredEvidence[0].observations[0])).toBe(true);
       expect(runtime.coachDiagnosticsForMain(prepared.interviewId)).toHaveLength(1);
     } finally {
       await rm(root, { recursive: true, force: true });

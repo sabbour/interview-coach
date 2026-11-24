@@ -26,7 +26,12 @@
     "desktop:foundry-diagnostic": "electron build/diagnostics/foundry-diagnostic.mjs",
     "desktop:foundry-local-smoke": "npm run desktop:build && electron build/desktop/main.mjs --foundry-local-smoke",
     "desktop:decision-shadow": "esbuild desktop/decision-shadow.ts --bundle --platform=node --format=esm --external:@azure/identity --external:@github/copilot-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/desktop/decision-shadow.mjs && node build/desktop/decision-shadow.mjs",
-    "desktop:slow-probe-smoke": "npm run desktop:build && electron build/desktop/main.mjs --smoke --slow-probe"
+    "desktop:slow-probe-smoke": "npm run desktop:build && electron build/desktop/main.mjs --smoke --slow-probe",
+    "evaluation:build": "esbuild desktop/evaluation-main.ts --bundle --platform=node --format=esm --external:electron --external:@azure/identity --external:@github/copilot-sdk --external:foundry-local-sdk --external:microsoft-cognitiveservices-speech-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/evaluation/main.mjs",
+    "evaluation:preflight": "npm run evaluation:build && node build/evaluation/main.mjs preflight",
+    "evaluation:run": "npm run evaluation:build && node build/evaluation/main.mjs run",
+    "evaluation:compare": "npm run evaluation:build && node build/evaluation/main.mjs compare",
+    "evaluation:test": "vitest run desktop/evaluation.test.ts"
   },
   "dependencies": {
     "@azure/identity": "^4.10.2",

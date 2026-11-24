@@ -10,3 +10,5 @@ release-sdk-migration/
 .impeccable/live
 .impeccable/hook.cache.json
 *.log
+evaluation/results/
+evaluation/copilot/

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "interview-coach-scenario/v1",
+  "id": "case-05",
+  "company": "Amazon",
+  "role": "Software engineer",
+  "level": "staff",
+  "stage": "System design",
+  "mode": "full",
+  "questionCount": 3,
+  "responsePaths": ["complete", "incomplete", "irrelevant"],
+  "synthetic": true
+}

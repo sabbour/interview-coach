@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://interview-coach.local/schemas/report-v1.schema.json",
+  "title": "Interview Coach evaluation report v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "runId", "variant", "status", "startedAt", "updatedAt", "scenarioRevision", "engineCommit", "engineSourceHash", "assetSourceHash", "engineEndpointHash", "decisionEndpointHash", "decisionDeployment", "maxTurns", "protocolDirectory", "configuredEngineModelId", "judgeModelIds", "executionMode", "decisionEnabled", "liveSearchRequired", "concurrency", "scenarioResults", "usage"],
+  "properties": {
+    "schemaVersion": { "const": "interview-coach-report/v1" },
+    "runId": { "type": "string", "format": "uuid" },
+    "variant": { "enum": ["baseline", "candidate"] },
+    "status": { "enum": ["running", "awaiting_copilot", "completed", "completed_with_failures"] },
+    "startedAt": { "type": "string", "format": "date-time" },
+    "updatedAt": { "type": "string", "format": "date-time" },
+    "scenarioRevision": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "engineCommit": { "type": ["string", "null"] },
+    "engineSourceHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "assetSourceHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "engineEndpointHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "decisionEndpointHash": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$" },
+    "decisionDeployment": { "type": ["string", "null"] },
+    "maxTurns": { "type": "integer", "minimum": 1, "maximum": 4 },
+    "protocolDirectory": { "type": "string", "minLength": 1 },
+    "configuredEngineModelId": { "type": "string" },
+    "judgeModelIds": { "type": "array", "items": { "type": "string" } },
+    "executionMode": { "const": "live" },
+    "decisionEnabled": { "type": "boolean" },
+    "liveSearchRequired": { "const": true },
+    "concurrency": { "type": "integer", "minimum": 1, "maximum": 18 },
+    "scenarioResults": {
+      "type": "array",
+      "items": { "$ref": "engine-result-v1.schema.json" }
+    },
+    "usage": { "const": null }
+  }
+}

@@ -119,6 +119,10 @@ export type PrepareRequest = {
     sourceCount: number;
     sourceStatus: SourceStatus;
     warnings: readonly AgentIssue[];
+    evaluationObservationsByTurnId?: Record<string, {
+      status: 'completed' | 'timeout' | 'unavailable';
+      observations: readonly Observation[];
+    }>;
   };
 };
 export type PrepareReply = {
@@ -965,6 +969,7 @@ function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['re
     || !exact(value, [
       'bundleRevision', 'evidenceRevision', 'rubricVersion', 'questions', 'answeredTurns',
       'nextQuestionIndex', 'roleBrief', 'sourceCount', 'sourceStatus', 'warnings',
+      ...(value.evaluationObservationsByTurnId === undefined ? [] : ['evaluationObservationsByTurnId']),
     ])
     || typeof value.bundleRevision !== 'string'
     || !/^[a-f0-9]{64}$/.test(value.bundleRevision)
@@ -988,6 +993,24 @@ function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['re
     || !Array.isArray(value.warnings)
     || value.warnings.length > 20
     || !value.warnings.every(isAgentIssue)) return false;
+  if (value.evaluationObservationsByTurnId !== undefined) {
+    if (!isRecord(value.evaluationObservationsByTurnId)
+      || Object.keys(value.evaluationObservationsByTurnId).length > 200) return false;
+    const turns = new Map((value.answeredTurns as SubmittedTurn[]).map((turn) => [turn.turnId, turn]));
+    if (Object.entries(value.evaluationObservationsByTurnId).some(([turnId, saved]) =>
+      !turns.has(turnId)
+      || !isRecord(saved)
+      || !exact(saved, ['status', 'observations'])
+      || !['completed', 'timeout', 'unavailable'].includes(String(saved.status))
+      || !Array.isArray(saved.observations)
+      || saved.observations.length > 200
+      || !saved.observations.every((observation: unknown) =>
+        isObservation(observation)
+        && observation.provenance.turnId === turnId
+        && observation.provenance.answerVersion === turns.get(turnId)!.committedAnswer.version
+        && observation.questionId === turns.get(turnId)!.question.id
+        && turns.get(turnId)!.rubric.some(({ id }) => id === observation.anchorId)))) return false;
+  }
   const ids = new Set(value.questions.map(({ id }) => id));
   const text = new Set(value.questions.map(({ text }) =>
     text.trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US')));

@@ -15,6 +15,7 @@ import {
   type ResearchResult,
   type ResponsesRequest,
   type RoleBrief,
+  type SourceExcerpt,
   type SubmittedTurn,
 } from '@agent-core';
 import { QUESTIONS } from '../src/data';
@@ -47,7 +48,12 @@ export type PrepareRequest = {
     roleBrief: RoleBrief;
     sourceCount: number;
     sourceStatus: ResearchResult['sourceStatus'];
+    sources?: readonly SourceExcerpt[];
     warnings: readonly AgentIssue[];
+    evaluationObservationsByTurnId?: Record<string, {
+      status: 'completed' | 'timeout' | 'unavailable';
+      observations: readonly Observation[];
+    }>;
   };
 };
 
@@ -137,6 +143,11 @@ export type CoachOperationDiagnostic = {
   errorCode: AgentErrorCode | null;
   reason: string | null;
 };
+export type EvaluationObservationSnapshot = Readonly<{
+  turnId: string;
+  status: CoachOperationDiagnostic['status'];
+  observations: readonly Observation[];
+}>;
 export type AgentAdapterResolution = { adapters: AgentAdapters; backend: 'fixture' | 'foundry' };
 export type AgentAdapterSource = AgentAdapters | ((request: PrepareRequest, activities?: ActivityRecorder) => AgentAdapterResolution);
 
@@ -155,6 +166,7 @@ type ActiveInterview = {
   evidenceRevision: string;
   sourceCount: number;
   sourceStatus: ResearchResult['sourceStatus'];
+  sources: readonly SourceExcerpt[];
   warnings: AgentIssue[];
   nextQuestionIndex: number;
   followUpsByQuestion: Map<string, number>;
@@ -565,6 +577,7 @@ export class AgentRuntime {
       evidenceRevision: research.evidence.revision,
       sourceCount: research.evidence.sources.length,
       sourceStatus: research.sourceStatus,
+      sources: research.evidence.sources,
       warnings,
       nextQuestionIndex: 0,
       followUpsByQuestion: new Map(),
@@ -651,6 +664,35 @@ export class AgentRuntime {
         lastBase = question;
       }
     }
+    const observations = new Map<string, readonly Observation[]>();
+    const coachDiagnostics = new Map<string, CoachOperationDiagnostic>();
+    for (const turn of restore.answeredTurns) {
+      const saved = restore.evaluationObservationsByTurnId?.[turn.turnId];
+      if (!saved) continue;
+      if (!Array.isArray(saved.observations)
+        || saved.observations.some((observation) =>
+          observation.provenance.turnId !== turn.turnId
+          || observation.provenance.answerVersion !== turn.committedAnswer.version
+          || observation.questionId !== turn.question.id
+          || !turn.rubric.some(({ id }) => id === observation.anchorId))) {
+        throw new Error('The restored Coach observations do not match their committed turn.');
+      }
+      const completed = saved.status === 'completed';
+      if (completed) observations.set(turn.turnId, immutable(saved.observations));
+      const now = Date.now();
+      coachDiagnostics.set(turn.turnId, {
+        turnId: turn.turnId,
+        status: completed ? 'completed' : 'failed',
+        queuedAt: now,
+        startedAt: null,
+        finishedAt: now,
+        queueWaitMs: null,
+        durationMs: null,
+        observationCount: saved.observations.length,
+        errorCode: null,
+        reason: completed ? null : `Saved evaluation observation status: ${saved.status}.`,
+      });
+    }
     const plan: QuestionPlan = {
       questions,
       rubricVersion: restore.rubricVersion,
@@ -670,15 +712,16 @@ export class AgentRuntime {
       evidenceRevision: restore.evidenceRevision,
       sourceCount: restore.sourceCount,
       sourceStatus: restore.sourceStatus,
+      sources: restore.sources ?? [],
       warnings: [...restore.warnings],
       nextQuestionIndex: restore.nextQuestionIndex,
       followUpsByQuestion,
       followUpParent,
       turnIds,
       answerVersions,
-      observations: new Map(),
+      observations,
       pendingCoach: new Map(),
-      coachDiagnostics: new Map(),
+      coachDiagnostics,
       latestProbeKey: null,
       probeReplies: new Map(),
       probeFingerprints: new Map(),
@@ -700,7 +743,11 @@ export class AgentRuntime {
       closed: false,
     };
     this.active.set(request.interviewId, session);
-    for (const turn of restore.answeredTurns) this.enqueueCoach(session, immutable(turn));
+    for (const turn of restore.answeredTurns) {
+      if (!restore.evaluationObservationsByTurnId?.[turn.turnId]) {
+        this.enqueueCoach(session, immutable(turn));
+      }
+    }
     return {
       interviewId: request.interviewId,
       bundleRevision: bundle.revision,
@@ -1170,9 +1217,28 @@ export class AgentRuntime {
     };
   }
 
+  evaluationEvidence(interviewId: string) {
+    const session = this.active.get(interviewId);
+    if (!session || session.closed) throw new Error('Interview is closed.');
+    return {
+      roleBrief: session.roleBrief,
+      sources: session.sources.map((source) => ({ ...source })),
+    };
+  }
+
   coachDiagnosticsForMain(interviewId: string) {
     const session = this.active.get(interviewId);
     return session ? [...session.coachDiagnostics.values()].map((diagnostic) => ({ ...diagnostic })) : [];
+  }
+
+  evaluationObservations(interviewId: string): readonly EvaluationObservationSnapshot[] {
+    const session = this.active.get(interviewId);
+    if (!session) return Object.freeze([]) as readonly EvaluationObservationSnapshot[];
+    return immutable([...session.coachDiagnostics.values()].map((diagnostic) => ({
+      turnId: diagnostic.turnId,
+      status: diagnostic.status,
+      observations: session.observations.get(diagnostic.turnId) ?? [],
+    })));
   }
 
   closeInterview(interviewId: string) {

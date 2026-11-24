@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://interview-coach.local/schemas/scenario-state-v1.json",
+  "title": "Interview Coach scenario state v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "scenario", "result", "interviewId", "questions", "questionLedger", "pending", "maxTurns", "request", "rubricVersion", "sources", "warnings"],
+  "properties": {
+    "schemaVersion": { "const": "interview-coach-scenario-state/v1" },
+    "scenario": { "$ref": "scenario-v1.schema.json" },
+    "result": { "$ref": "engine-result-v1.schema.json" },
+    "interviewId": { "type": "string", "format": "uuid" },
+    "questions": { "type": "array" },
+    "questionLedger": { "$ref": "engine-result-v1.schema.json#/properties/questionLedger" },
+    "pending": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "requestId", "request"],
+          "properties": {
+            "kind": { "enum": ["candidate", "question_judge", "final_judge"] },
+            "requestId": { "type": "string", "format": "uuid" },
+            "request": { "type": "object" }
+          }
+        }
+      ]
+    },
+    "maxTurns": { "type": "integer", "minimum": 1, "maximum": 4 },
+    "request": { "type": "object" },
+    "rubricVersion": { "type": ["string", "null"] },
+    "sources": { "type": "array" },
+    "warnings": { "type": "array" }
+  }
+}

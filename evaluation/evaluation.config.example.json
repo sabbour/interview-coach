@@ -1,0 +1,15 @@
+{
+  "foundry": {
+    "endpoint": "https://your-resource.services.ai.azure.com/openai/v1",
+    "deployment": "your-deployment"
+  },
+  "decision": {
+    "enabled": false,
+    "endpoint": "",
+    "deployment": ""
+  },
+  "assets": {
+    "baseline": "agent-assets",
+    "candidate": "agent-assets"
+  }
+}

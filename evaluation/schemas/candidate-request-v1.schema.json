@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://interview-coach.local/schemas/candidate-request-v1.json",
+  "title": "Interview Coach candidate request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "requestId", "stage", "question", "conversation", "responsePath", "instructions"],
+  "properties": {
+    "schemaVersion": { "const": "interview-coach-candidate-request/v1" },
+    "requestId": { "type": "string", "format": "uuid" },
+    "stage": { "type": "string" },
+    "question": { "type": "string", "minLength": 1 },
+    "conversation": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["question", "answer"],
+        "properties": {
+          "question": { "type": "string", "minLength": 1 },
+          "answer": { "type": "string", "minLength": 1, "maxLength": 12000 }
+        }
+      }
+    },
+    "responsePath": { "enum": ["complete", "incomplete", "vague", "irrelevant"] },
+    "instructions": { "type": "string", "minLength": 1 }
+  }
+}

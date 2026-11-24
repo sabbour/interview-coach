@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "interview-coach-scenario/v1",
+  "id": "case-08",
+  "company": "Figma",
+  "role": "Product designer",
+  "level": "senior",
+  "stage": "Behavioral",
+  "mode": "full",
+  "questionCount": 3,
+  "responsePaths": ["complete", "vague", "irrelevant"],
+  "synthetic": true
+}

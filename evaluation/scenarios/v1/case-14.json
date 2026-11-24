@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "interview-coach-scenario/v1",
+  "id": "case-14",
+  "company": "Anthropic",
+  "role": "Product manager",
+  "level": "senior",
+  "stage": "Hiring manager",
+  "mode": "full",
+  "questionCount": 3,
+  "responsePaths": ["complete", "incomplete", "irrelevant"],
+  "synthetic": true
+}

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "interview-coach-scenario/v1",
+  "id": "case-01",
+  "company": "Microsoft",
+  "role": "Product manager",
+  "level": "senior",
+  "stage": "Recruiter screen",
+  "mode": "full",
+  "questionCount": 3,
+  "responsePaths": ["complete", "incomplete", "irrelevant"],
+  "synthetic": true
+}

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "interview-coach-scenario/v1",
+  "id": "case-10",
+  "company": "Stripe",
+  "role": "Product manager",
+  "level": "junior",
+  "stage": "Recruiter screen",
+  "mode": "full",
+  "questionCount": 3,
+  "responsePaths": ["complete", "vague", "irrelevant"],
+  "synthetic": true
+}
