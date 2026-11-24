@@ -100,7 +100,6 @@ type AgentProfileStatus = {
 export type PrepareRequest = {
   interviewId: string;
   publicContext: { company: string; role: string };
-  approvedDomains: string[];
   interviewType: string;
   brief: string;
   questionCount: number;
@@ -425,54 +424,60 @@ function isActivityMeta(value: unknown): value is ActivityMeta | null {
   if (value === null) return true;
   if (!isRecord(value)
     || !Object.keys(value).every((key) => [
-      'domainCount', 'pageCount', 'coveredCount', 'totalCount', 'followUp', 'errorCode',
+      'sourceCount', 'coveredCount', 'totalCount', 'followUp', 'errorCode', 'heading', 'body',
+      'toolName', 'skillName', 'url', 'query', 'fileName', 'pattern',
     ].includes(key))) return false;
-  return (value.domainCount === undefined || (Number.isSafeInteger(value.domainCount) && Number(value.domainCount) >= 0 && Number(value.domainCount) <= 10_000))
-    && (value.pageCount === undefined || (Number.isSafeInteger(value.pageCount) && Number(value.pageCount) >= 0 && Number(value.pageCount) <= 10_000))
+  return (value.sourceCount === undefined || (Number.isSafeInteger(value.sourceCount) && Number(value.sourceCount) >= 0 && Number(value.sourceCount) <= 10_000))
     && (value.coveredCount === undefined || (Number.isSafeInteger(value.coveredCount) && Number(value.coveredCount) >= 0 && Number(value.coveredCount) <= 10_000))
     && (value.totalCount === undefined || (Number.isSafeInteger(value.totalCount) && Number(value.totalCount) >= 0 && Number(value.totalCount) <= 10_000))
     && (value.followUp === undefined || typeof value.followUp === 'boolean')
-    && (value.errorCode === undefined || (string(value.errorCode, 1, 64) && /^[a-z0-9_-]+$/i.test(value.errorCode)));
+    && (value.errorCode === undefined || (string(value.errorCode, 1, 64) && /^[a-z0-9_-]+$/i.test(value.errorCode)))
+    && (value.heading === undefined || string(value.heading, 1, 120))
+    && (value.body === undefined || string(value.body, 0, 12_000))
+    && (value.toolName === undefined || string(value.toolName, 1, 100))
+    && (value.skillName === undefined || string(value.skillName, 1, 160))
+    && (value.url === undefined || string(value.url, 1, 2_048))
+    && (value.query === undefined || string(value.query, 1, 1_000))
+    && (value.fileName === undefined || string(value.fileName, 1, 1_000))
+    && (value.pattern === undefined || string(value.pattern, 1, 1_000));
 }
 
 function isActivityStep(value: unknown): value is ActivityStep {
   if (!isRecord(value)
     || !exact(value, [
-      'id', 'seq', 'scopeId', 'target', 'category', 'name', 'bundledSkills',
+      'id', 'seq', 'scopeId', 'target', 'category', 'name',
       'status', 'startedAt', 'durationMs', 'meta',
     ])
     || !Number.isSafeInteger(value.seq) || Number(value.seq) < 0
     || !string(value.scopeId, 36, 36) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.scopeId)
     || value.id !== `${value.scopeId}:${value.seq}`
     || !isActivityTarget(value.target)
-    || !['skill', 'tool', 'local'].includes(String(value.category))
+    || !['skill', 'tool', 'local', 'reasoning'].includes(String(value.category))
     || typeof value.name !== 'string'
     || ![
       'setup-planner', 'interviewer/research', 'interviewer/prepare', 'interviewer/probe',
       'coach/observe', 'coach/review', 'coach/ask-coach',
-      'public-discovery', 'public-reader', 'read-packet', 'web-search', 'decision-1',
+      'web-search', 'web-fetch', 'read-file', 'search-files', 'find-files', 'decider',
+      'skill-invocation',
+      'thinking',
       'sample-question', 'local-answer-score', 'local-review',
     ].includes(String(value.name))
-    || !Array.isArray(value.bundledSkills)
-    || !value.bundledSkills.every((tag: unknown) => tag === 'dehedge' || tag === 'simple-english')
     || !['running', 'completed', 'failed'].includes(String(value.status))
     || !Number.isFinite(value.startedAt) || Number(value.startedAt) < 0
     || !(value.durationMs === null || (Number.isFinite(value.durationMs) && Number(value.durationMs) >= 0))
     || !isActivityMeta(value.meta)) return false;
-  const tool = value.name === 'public-discovery'
-    || value.name === 'public-reader'
-    || value.name === 'read-packet'
-    || value.name === 'web-search'
-    || value.name === 'decision-1';
+  const tool = value.name === 'web-search'
+    || value.name === 'web-fetch'
+    || value.name === 'read-file'
+    || value.name === 'search-files'
+    || value.name === 'find-files'
+    || value.name === 'decider'
+    || value.name === 'skill-invocation';
   const local = value.name === 'sample-question'
     || value.name === 'local-answer-score'
     || value.name === 'local-review';
-  const bundled = value.name.startsWith('interviewer/') || value.name.startsWith('coach/');
-  return value.category === (tool ? 'tool' : local ? 'local' : 'skill')
-    && (bundled
-      ? value.bundledSkills.length === 2
-        && value.bundledSkills[0] === 'dehedge' && value.bundledSkills[1] === 'simple-english'
-      : value.bundledSkills.length === 0)
+  const reasoning = value.name === 'thinking';
+  return value.category === (reasoning ? 'reasoning' : tool ? 'tool' : local ? 'local' : 'skill')
     && (value.status === 'running'
       ? value.durationMs === null && (value.meta === null || value.meta.errorCode === undefined)
       : value.durationMs !== null && (value.status === 'failed'
@@ -827,16 +832,16 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
   if (!isRecord(value)
     || !(
       exact(value, [
-      'interviewId', 'publicContext', 'approvedDomains', 'interviewType',
+      'interviewId', 'publicContext', 'interviewType',
       'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings',
       ]) || exact(value, [
-      'interviewId', 'publicContext', 'approvedDomains', 'interviewType',
+      'interviewId', 'publicContext', 'interviewType',
       'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings', 'restore',
       ]) || exact(value, [
-      'interviewId', 'publicContext', 'approvedDomains', 'interviewType',
+      'interviewId', 'publicContext', 'interviewType',
       'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings', 'sample',
       ]) || exact(value, [
-      'interviewId', 'publicContext', 'approvedDomains', 'interviewType',
+      'interviewId', 'publicContext', 'interviewType',
       'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings', 'restore', 'sample',
       ])
     )
@@ -845,9 +850,6 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
     || !exact(value.publicContext, ['company', 'role'])
     || !string(value.publicContext.company, 1, 200)
     || !string(value.publicContext.role, 1, 200)
-    || !Array.isArray(value.approvedDomains)
-    || value.approvedDomains.length > 20
-    || !value.approvedDomains.every((domain: unknown) => string(domain, 1, 253))
     || !string(value.interviewType, 0, 80)
     || !string(value.brief, 0, 10_000)
     || !Number.isInteger(value.questionCount)

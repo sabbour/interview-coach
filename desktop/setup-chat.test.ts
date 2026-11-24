@@ -54,10 +54,10 @@ describe('setup chat contracts', () => {
     expect(() => assertSetupReply({ ...plan, action: 'start' })).toThrow();
   });
 
-  it('removes credentials, queries and fragments from links sent for setup', () => {
+  it('removes credentials and credential parameters but keeps functional links', () => {
     expect(setupMessagesForProvider([{
-      role: 'user', text: 'See https://user:secret@example.com/job?id=private#token',
-    }])).toEqual([{ role: 'user', text: 'See https://example.com/job' }]);
+      role: 'user', text: 'See https://user:secret@example.com/job?id=7&token=private#section',
+    }])).toEqual([{ role: 'user', text: 'See https://example.com/job?id=7' }]);
   });
 
   it('accepts bounded setup errors but rejects extra fields and malformed replies', () => {

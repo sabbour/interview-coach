@@ -14,7 +14,6 @@ describe('activity recorder', () => {
       id: `${recorder.scopeId}:0`,
       seq: 0,
       target,
-      bundledSkills: ['dehedge', 'simple-english'],
       status: 'completed',
       durationMs: expect.any(Number),
       meta: { followUp: true },
@@ -31,19 +30,32 @@ describe('activity recorder', () => {
     const recorder = createActivityRecorder({ kind: 'prepare', interviewId: 'interview-2' }, emitted);
     await expect(recorder.run(
       'tool',
-      'public-discovery',
+      'web-search',
       async () => { throw new Error('private URL and response body'); },
       { errorCode: () => 'source_unavailable' },
     )).rejects.toThrow('private URL and response body');
 
     expect(recorder.snapshot()[0]).toMatchObject({
       category: 'tool',
-      name: 'public-discovery',
-      bundledSkills: [],
+      name: 'web-search',
       status: 'failed',
       meta: { errorCode: 'source_unavailable' },
     });
     expect(emitted).toHaveBeenCalledTimes(2);
+  });
+
+  it('records skill invocations and the decider as tools', () => {
+    const recorder = createActivityRecorder(target);
+    expect(recorder.start('tool', 'skill-invocation', { toolName: 'skill', skillName: 'coach/observe' })
+      .complete()).toMatchObject({
+      category: 'tool',
+      name: 'skill-invocation',
+      meta: { toolName: 'skill', skillName: 'coach/observe' },
+    });
+    expect(recorder.start('tool', 'decider').complete()).toMatchObject({
+      category: 'tool',
+      name: 'decider',
+    });
   });
 
   it('rejects a tool category for a skill name and prevents a second terminal state', () => {
@@ -55,13 +67,12 @@ describe('activity recorder', () => {
     expect(() => activity.fail('unavailable')).toThrow('Activity step is already complete.');
   });
 
-  it('records browser-local steps without bundled skill tags', () => {
+  it('records browser-local steps', () => {
     const recorder = createActivityRecorder({ kind: 'prepare', interviewId: 'interview-3' });
     const step = recorder.start('local', 'sample-question').complete();
     expect(step).toMatchObject({
       category: 'local',
       name: 'sample-question',
-      bundledSkills: [],
       status: 'completed',
     });
   });

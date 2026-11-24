@@ -24,45 +24,36 @@
     "review.input": "schemas/review.input.schema.json",
     "review.output": "schemas/review.output.schema.json"
   },
-  "tools": {
-    "public-discovery": "tools/public-discovery.json",
-    "public-reader": "tools/public-reader.json"
-  },
   "operations": {
     "research": {
       "roleId": "interviewer",
       "skillId": "research",
       "inputSchema": "research.input",
-      "outputSchema": "research.output",
-      "tools": ["public-discovery", "public-reader"]
+      "outputSchema": "research.output"
     },
     "prepare": {
       "roleId": "interviewer",
       "skillId": "prepare",
       "inputSchema": "prepare.input",
-      "outputSchema": "prepare.output",
-      "tools": []
+      "outputSchema": "prepare.output"
     },
     "proposeProbe": {
       "roleId": "interviewer",
       "skillId": "probe",
       "inputSchema": "probe.input",
-      "outputSchema": "probe.output",
-      "tools": []
+      "outputSchema": "probe.output"
     },
     "observe": {
       "roleId": "coach",
       "skillId": "observe",
       "inputSchema": "observe.input",
-      "outputSchema": "observe.output",
-      "tools": []
+      "outputSchema": "observe.output"
     },
     "review": {
       "roleId": "coach",
       "skillId": "review",
       "inputSchema": "review.input",
-      "outputSchema": "review.output",
-      "tools": []
+      "outputSchema": "review.output"
     }
   }
 }

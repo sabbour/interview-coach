@@ -2,7 +2,6 @@ import { QUESTIONS } from '../src/data';
 import type {
   AgentAdapters,
   AgentOperation,
-  PublicReaderAdapter,
   ResponsesAdapter,
   ResponsesRequest,
 } from '@agent-core';
@@ -208,7 +207,6 @@ export function createFixtureResponsesAdapter(options: {
 }
 
 export function createFixtureAgentAdapters(
-  reader: PublicReaderAdapter,
   options: {
     probeDelayMs?: number;
     prefetchDelayMs?: number;
@@ -217,7 +215,5 @@ export function createFixtureAgentAdapters(
 ): AgentAdapters {
   return {
     responses: createFixtureResponsesAdapter(options),
-    reader,
-    discovery: { discover: async () => [] },
   };
 }

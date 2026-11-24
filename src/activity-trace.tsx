@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import type {
-  ActivityCategory,
   ActivityMeta,
   ActivityName,
   ActivityStep,
@@ -10,26 +9,44 @@ import { Icon } from './ui';
 
 const activityLabels: Record<ActivityName, string> = {
   'setup-planner': 'Plan setup',
-  'interviewer/research': 'Find sources',
+  'interviewer/research': 'Research role',
   'interviewer/prepare': 'Prepare interview',
   'interviewer/probe': 'Create follow-up',
   'coach/observe': 'Assess answer',
   'coach/review': 'Review answers',
   'coach/ask-coach': 'Answer Coach question',
-  'public-discovery': 'Find public sources',
-  'public-reader': 'Read public sources',
-  'read-packet': 'Read interview packet',
-  'web-search': 'Search public guides',
-  'decision-1': 'Assess answer coverage',
+  'web-search': 'Search the web',
+  'web-fetch': 'Read web page',
+  'read-file': 'Read packet',
+  'search-files': 'Search packet',
+  'find-files': 'Find packet',
+  decider: 'Assess rubric coverage with decider',
+  'skill-invocation': 'Read skill',
+  thinking: 'Thinking',
   'sample-question': 'Select sample question',
   'local-answer-score': 'Score answer locally',
-  'local-review': 'Build local review summary',
+  'local-review': 'Build review summary',
 };
 
-const categoryLabels: Record<ActivityCategory, string> = {
-  skill: 'Skill',
-  tool: 'Tool',
-  local: 'Local',
+const activityIcons: Record<ActivityName, 'document' | 'keyboard' | 'search' | 'globe' | 'sparkles' | 'file' | 'wrench'> = {
+  'setup-planner': 'sparkles',
+  'interviewer/research': 'search',
+  'interviewer/prepare': 'sparkles',
+  'interviewer/probe': 'sparkles',
+  'coach/observe': 'sparkles',
+  'coach/review': 'document',
+  'coach/ask-coach': 'sparkles',
+  'web-search': 'globe',
+  'web-fetch': 'globe',
+  'read-file': 'file',
+  'search-files': 'search',
+  'find-files': 'search',
+  decider: 'wrench',
+  'skill-invocation': 'wrench',
+  thinking: 'sparkles',
+  'sample-question': 'document',
+  'local-answer-score': 'sparkles',
+  'local-review': 'document',
 };
 
 const maxActivitySteps = 300;
@@ -87,7 +104,6 @@ export function recordLocalActivity<T>(
     target: { ...target },
     category: 'local',
     name,
-    bundledSkills: [],
     status: 'running',
     startedAt,
     durationMs: null,
@@ -114,42 +130,71 @@ export function recordLocalActivity<T>(
   }
 }
 
-function formatDuration(durationMs: number) {
-  return durationMs < 1_000
-    ? `${Math.round(durationMs)} ms`
-    : `${(durationMs / 1_000).toFixed(1)} s`;
-}
-
-function describeMeta(step: ActivityStep) {
+function toolPresentation(step: ActivityStep) {
+  const toolName = step.meta?.toolName;
   const meta = step.meta;
-  if (!meta) return null;
-  const details: string[] = [];
-  if (meta.domainCount !== undefined) details.push(`${meta.domainCount} domains`);
-  if (meta.pageCount !== undefined) details.push(`${meta.pageCount} pages`);
-  if (meta.coveredCount !== undefined && meta.totalCount !== undefined) {
-    details.push(`${meta.coveredCount} of ${meta.totalCount} points`);
+  if (toolName === 'skill' || step.name === 'skill-invocation') {
+    return { label: `Reading skill '${meta?.skillName ?? 'skill'}'`, icon: 'wrench' as const };
   }
-  if (meta.followUp !== undefined) details.push(meta.followUp ? 'Follow-up added' : 'No follow-up');
-  if (meta.errorCode) details.push(`Code: ${meta.errorCode}`);
-  return details.length ? details.join(' · ') : null;
+  switch (toolName) {
+    case 'web_fetch':
+      return { label: `Fetching ${meta?.url ?? 'URL'}`, icon: 'globe' as const };
+    case 'web_search':
+      return { label: `Searching "${meta?.query ?? ''}"`, icon: 'globe' as const };
+    case 'view':
+      return { label: `Reading ${meta?.fileName ?? 'file'}`, icon: 'file' as const };
+    case 'rg':
+    case 'grep':
+    case 'glob':
+      return { label: `Searching packets for "${meta?.pattern ?? ''}"`, icon: 'search' as const };
+    case 'decider':
+      return { label: 'Assessing rubric coverage with decider', icon: 'wrench' as const };
+    default:
+      return { label: activityLabels[step.name], icon: activityIcons[step.name] };
+  }
 }
 
-function summarizeCompletedSteps(steps: readonly ActivityStep[]) {
-  let skills = 0;
-  let tools = 0;
-  let locals = 0;
-  let totalDurationMs = 0;
-  for (const step of steps) {
-    if (step.category === 'skill') skills += 1;
-    else if (step.category === 'tool') tools += 1;
-    else locals += 1;
-    totalDurationMs += step.durationMs ?? 0;
-  }
-  const counts: string[] = [];
-  if (skills > 0) counts.push(`${skills} ${skills === 1 ? 'skill' : 'skills'}`);
-  if (tools > 0) counts.push(`${tools} ${tools === 1 ? 'tool' : 'tools'}`);
-  if (locals > 0) counts.push(`${locals} ${locals === 1 ? 'local step' : 'local steps'}`);
-  return `Used ${counts.join(', ')} · ${formatDuration(totalDurationMs)}`;
+function ActivityItem({ step }: { step: ActivityStep }) {
+  const label = activityLabels[step.name];
+  return (
+    <li className={`activity-trace__step activity-trace__step--${step.status}`} title={label}>
+      <span className="activity-trace__row">
+        <span className="activity-trace__icon"><Icon name={activityIcons[step.name]} size={15} /></span>
+        <strong className="activity-trace__step-copy">{label}</strong>
+      </span>
+    </li>
+  );
+}
+
+function ReasoningItem({ step }: { step: ActivityStep }) {
+  const [manualOpen, setManualOpen] = useState<boolean>();
+  const open = manualOpen ?? (step.status === 'running');
+  return (
+    <li className={`activity-trace__step activity-trace__step--${step.status}`}>
+      <details
+        className="activity-trace__reasoning-item"
+        open={open}
+        onToggle={(event) => setManualOpen(event.currentTarget.open)}
+      >
+        <summary className="activity-trace__row" title={step.meta?.heading || 'Thinking'}>
+          <span className="activity-trace__icon"><Icon name="sparkles" size={15} /></span>
+          <strong className="activity-trace__step-copy">{step.meta?.heading || 'Thinking'}</strong>
+          <Icon name="chevron" size={14} />
+        </summary>
+        {step.meta?.body && <p className="activity-trace__reasoning">{step.meta.body}</p>}
+      </details>
+    </li>
+  );
+}
+
+function ToolItem({ step }: { step: ActivityStep }) {
+  const { label, icon } = toolPresentation(step);
+  return (
+    <li className={`activity-trace__tool activity-trace__tool--${step.status}`} title={label}>
+      <Icon name={icon} size={15} />
+      <span>{label}</span>
+    </li>
+  );
 }
 
 export function ActivityTrace({
@@ -159,67 +204,39 @@ export function ActivityTrace({
   steps: readonly ActivityStep[];
   label?: string;
 }) {
-  const [override, setOverride] = useState<{ key: string; open: boolean } | null>(null);
   if (steps.length === 0) return null;
 
-  const runningStep = [...steps].reverse().find((step) => step.status === 'running');
-  const hasRunning = runningStep !== undefined;
-  const hasFailed = steps.some((step) => step.status === 'failed');
-  const autoOpen = hasRunning || hasFailed;
-  const stateKey = `${steps.at(-1)?.scopeId ?? ''}:${hasRunning}:${hasFailed}`;
-  const isOpen = override?.key === stateKey ? override.open : autoOpen;
-  const summaryStatus = runningStep ? 'running' : hasFailed ? 'failed' : 'completed';
-  const summaryText = runningStep
-    ? `Running: ${activityLabels[runningStep.name]}`
-    : hasFailed
-      ? `Failed · ${steps.length} ${steps.length === 1 ? 'step' : 'steps'}`
-      : summarizeCompletedSteps(steps);
+  const timeline = steps.filter((step) => step.category !== 'tool');
+  const tools = steps.filter((step) => step.category === 'tool');
+  const activeTool = [...tools].reverse().find((step) => step.status === 'running');
+  const failedCount = tools.filter((step) => step.status === 'failed').length;
+  const activeToolLabel = activeTool ? toolPresentation(activeTool).label : '';
 
   return (
-    <section
-      className={isOpen ? 'activity-trace activity-trace--open' : 'activity-trace'}
-      aria-label={label}
-    >
-      <button
-        type="button"
-        className="activity-trace__summary"
-        aria-expanded={isOpen}
-        onClick={() => setOverride({ key: stateKey, open: !isOpen })}
-      >
-        <span className={`activity-trace__dot activity-trace__dot--${summaryStatus}`} aria-hidden="true" />
-        <span className="activity-trace__summary-text">{summaryText}</span>
-        {hasFailed && (
-          <span className="activity-trace__summary-status activity-trace__summary-status--failed">
-            Needs attention
-          </span>
-        )}
-        <Icon name="chevron" size={16} />
-      </button>
-      {isOpen && (
-        <ol className="activity-trace__steps">
-          {steps.map((step) => (
-            <li className={`activity-trace__step activity-trace__step--${step.status}`} key={step.id}>
-              <span className={`activity-trace__dot activity-trace__dot--${step.status}`} aria-hidden="true" />
-              <div className="activity-trace__step-copy">
-                <strong>{activityLabels[step.name]}</strong>
-                <span className="activity-trace__step-kind">{categoryLabels[step.category]}</span>
-                {step.bundledSkills.map((skill) => (
-                  <span className="activity-trace__tag" key={skill}>{`+ ${skill}`}</span>
-                ))}
-                {describeMeta(step) && (
-                  <span className="activity-trace__meta">{describeMeta(step)}</span>
-                )}
-              </div>
-              <span className="activity-trace__step-status">
-                {step.status === 'running'
-                  ? 'Running'
-                  : step.status === 'failed'
-                    ? 'Failed'
-                    : formatDuration(step.durationMs ?? 0)}
-              </span>
-            </li>
-          ))}
+    <section className="activity-trace" aria-label={label}>
+      {timeline.length > 0 && (
+        <ol className="activity-trace__timeline">
+          {timeline.map((step) => step.category === 'reasoning'
+            ? <ReasoningItem key={step.id} step={step} />
+            : <ActivityItem key={step.id} step={step} />)}
         </ol>
+      )}
+      {tools.length > 0 && (
+        <details className="activity-trace__tools">
+          <summary>
+            {activeTool
+              ? <span className="activity-trace__spinner" aria-hidden="true" />
+              : <Icon name="check" size={15} />}
+            <span>{activeTool ? activeToolLabel : `Used ${tools.length} tools`}</span>
+            {failedCount > 0 && (
+              <span className="activity-trace__failure">{`${failedCount} failed`}</span>
+            )}
+            <Icon name="chevron" size={15} />
+          </summary>
+          <ol className="activity-trace__tool-list">
+            {tools.map((step) => <ToolItem key={step.id} step={step} />)}
+          </ol>
+        </details>
       )}
     </section>
   );

@@ -1,5 +1,11 @@
 export { AgentBundleError, loadAgentBundle } from "./bundle.ts";
-export { AgentAdapterError, createAgent, recoverCanonicalQuote } from "./core.ts";
+export {
+  AgentAdapterError,
+  createAgent,
+  MAX_EXCERPT_CHARACTERS,
+  MAX_TOTAL_CHARACTERS,
+  recoverCanonicalQuote,
+} from "./core.ts";
 export { resolveJsonSchema, validateJsonValue } from "./schema.ts";
 export type {
   AgentAdapters,
@@ -36,13 +42,8 @@ export type {
   PreparedInterview,
   PracticeQuestion,
   PrivateExcerpt,
-  PublicDiscoveryAdapter,
-  PublicDiscoveryInput,
   PublicInterviewContext,
   PublicLink,
-  PublicPage,
-  PublicReadInput,
-  PublicReaderAdapter,
   QuestionPlan,
   QuestionPreparationInput,
   QuoteRange,
@@ -61,9 +62,6 @@ export type {
   SourceStatus,
   SourcedClaim,
   SubmittedTurn,
-  ToolFunctionDeclaration,
-  ToolId,
-  ToolPublicPage,
   ToolResearchAdapter,
   ToolResearchReply,
   ToolResearchRequest,

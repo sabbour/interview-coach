@@ -84,10 +84,8 @@ import {
   assertSetupReply,
   assertSetupRequest,
   assertSetupResult,
-  extractSetupUrls,
 } from './setup-chat';
 import { createActivityRecorder, type ActivityTarget } from './activity';
-import { createPublicReader } from './public-reader';
 import { createSpeechAdapter, speechErrorMessage } from './speech';
 import { SpeechCaptureManager, fixtureStreamFactory, foundryLocalStreamFactory } from './speech-recognition';
 import { FoundryLocalSpeech, readPcm16Wav, runFoundryLocalSpike } from './foundry-local';
@@ -102,7 +100,7 @@ import {
   testSpeechConnection,
 } from './provider-connections';
 import { WindowsCredentialSecretStore, type SecretStore } from './secret-store';
-import { AgentAdapterError, type AgentAdapters, type PublicReaderAdapter } from '@agent-core';
+import { AgentAdapterError, type AgentAdapters } from '@agent-core';
 
 const APP_URL = 'app://interview/';
 const APP_HOST = 'interview';
@@ -194,7 +192,6 @@ let assetStore: AgentAssetStore;
 let agentRuntime: AgentRuntime;
 let copilotSdkRuntime: CopilotSdkRuntime | undefined;
 let copilotQuitDone = false;
-let publicReader: PublicReaderAdapter;
 let speechCaptureManager: SpeechCaptureManager;
 let foundryLocalSpeech: FoundryLocalSpeech;
 let secretStore: SecretStore;
@@ -546,20 +543,6 @@ function registerIpcHandlers() {
         turnIndex: userTurnCount - 1,
       });
       const smokeTurnNumber = setupChatSmokeMode ? ++setupChatSmokeRequests : 0;
-      const latestTurnUrls = extractSetupUrls(request.messages.slice(-1), 3);
-      let calledSmokeReader = false;
-      const smokeReader: PublicReaderAdapter | undefined = smokeMode ? {
-        read: async ({ links }) => links
-          .map(({ url }) => url)
-          .filter((url) => !new URL(url).hostname.includes('unreadable.example'))
-          .map((url) => ({
-            requestedUrl: url,
-            url,
-            title: 'Fixture job posting',
-            locator: url,
-            text: 'Senior Product Manager role owning cloud platform strategy, roadmap execution, and customer outcomes.',
-          })),
-      } : undefined;
       const smokeFetch: typeof globalThis.fetch | undefined = smokeMode ? async (_input, init) => {
         const body = JSON.parse(String(init?.body));
         assert.equal(body.store, false);
@@ -574,28 +557,6 @@ function registerIpcHandlers() {
             JSON.stringify({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] }),
             { status: 200, headers: { 'content-type': 'application/json' } },
           );
-        }
-        if (latestTurnUrls.length > 0 && !calledSmokeReader) {
-          calledSmokeReader = true;
-          const sanitizedUrls = latestTurnUrls.map((raw) => {
-            const parsed = new URL(raw);
-            parsed.search = '';
-            parsed.hash = '';
-            return parsed.href;
-          });
-          return new Response(JSON.stringify({
-            id: `resp_${randomUUID()}`,
-            status: 'completed',
-            model: 'fixture',
-            output: [{
-              id: `fc_${randomUUID()}`,
-              type: 'function_call',
-              status: 'completed',
-              call_id: `call_reader_${randomUUID()}`,
-              name: 'public_reader',
-              arguments: JSON.stringify({ urls: sanitizedUrls }),
-            }],
-          }), { status: 200, headers: { 'content-type': 'application/json' } });
         }
         const fixtureReply = userTurnCount === 1
           ? { kind: 'question' as const, message: 'What kind of interview would you like to practice?', choices: ['Behavioral', 'Technical'], optional: true, role: '', interviewType: '' }
@@ -629,7 +590,6 @@ function registerIpcHandlers() {
         deployment: smokeMode ? 'fixture' : request.deployment,
         apiKey,
         activities,
-        reader: smokeReader ?? (publicReader ?? createPublicReader()),
         fetch: smokeFetch,
       });
       assertSetupReply(reply);
@@ -737,7 +697,7 @@ function registerIpcHandlers() {
     const decisionKey = connection?.coverageEnabled ? connection.key : undefined;
     if (connection?.coverageEnabled && decisionKey) {
       try {
-        const result = await activities.run('tool', 'decision-1', () =>
+        const result = await activities.run('tool', 'decider', () =>
           createDecisionCoverageClient({
             endpoint: connection.endpoint,
             model: connection.deployment,
@@ -1628,7 +1588,6 @@ async function runSmoke(window: BrowserWindow) {
     const request = {
       interviewId,
       publicContext: { company: 'Example', role: 'Product manager' },
-      approvedDomains: ['example.com'],
       interviewType: 'Behavioral interview',
       brief: '',
       questionCount: 1,
@@ -1705,11 +1664,11 @@ async function runSmoke(window: BrowserWindow) {
   assert.equal(result.status.ready, true);
   assert.match(result.status.revision, /^[a-f0-9]{64}$/);
   assert.deepStrictEqual(result.status.operations, {
-    research: { agent: 'interviewer', deadlineMs: 60_000 },
-    prepare: { agent: 'interviewer', deadlineMs: 60_000 },
-    proposeProbe: { agent: 'interviewer', deadlineMs: 6_000 },
-    observe: { agent: 'coach', deadlineMs: 10_000 },
-    review: { agent: 'coach', deadlineMs: 15_000 },
+    research: { agent: 'interviewer', deadlineMs: 90_000 },
+    prepare: { agent: 'interviewer', deadlineMs: 90_000 },
+    proposeProbe: { agent: 'interviewer', deadlineMs: 20_000 },
+    observe: { agent: 'coach', deadlineMs: 30_000 },
+    review: { agent: 'coach', deadlineMs: 45_000 },
   });
   assert.equal(result.prepared.backend, 'fixture');
   assert.equal(result.prepared.bundleRevision, result.status.revision);
@@ -2133,19 +2092,17 @@ async function initializeAgentRuntime() {
   }
   const useFoundry = foundrySmokeMode || (!smokeMode && Boolean(endpoint && deployment));
   backend = useFoundry ? 'foundry' : 'fixture';
-  const reader = createPublicReader();
-  publicReader = reader;
   copilotSdkRuntime = new CopilotSdkRuntime({
     userDataPath: app.getPath('userData'),
+    assetRoot: assetRoots.localRoot,
     packaged: app.isPackaged,
     resourcesPath: process.resourcesPath,
-    reader,
     setupFailureLog,
   });
   if (smokeMode || foundrySmokeMode) {
     await copilotSdkRuntime.warmup();
   }
-  const fixtureAdapters: AgentAdapters = createFixtureAgentAdapters(reader, {
+  const fixtureAdapters: AgentAdapters = createFixtureAgentAdapters({
     probeDelayMs: slowProbeSmokeMode ? 5_000 : 0,
     prefetchDelayMs: 300,
     coachReplyDelayMs: 300,
@@ -2159,7 +2116,6 @@ async function initializeAgentRuntime() {
           endpoint: captured?.endpoint ?? settings.responsesEndpoint,
           deployment: captured?.deployment ?? settings.responsesDeployment,
           apiKey: captured?.key ?? (foundrySmokeMode ? process.env.INTERVIEW_COACH_FOUNDRY_API_KEY ?? '' : ''),
-          reader,
           activities,
         }),
         backend: 'foundry',
@@ -2196,7 +2152,6 @@ async function runFoundrySmoke() {
     const prepared = await agentRuntime.prepare({
       interviewId,
       publicContext: { company: 'Example Corporation', role: 'Product manager' },
-      approvedDomains: [],
       interviewType: 'Behavioral interview',
       brief: 'Synthetic public smoke input. Practice a product launch example; no candidate data is included.',
       questionCount: 1,

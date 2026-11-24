@@ -65,7 +65,6 @@ import {
   selectedMicrophoneMissing,
   type MicrophoneChoice,
 } from './microphones';
-import { getDomain } from 'tldts';
 import {
   MAX_PACKET_FILE_BYTES,
   type PrepareReply,
@@ -203,11 +202,9 @@ function urlsFromText(value: string) {
   return found.slice(-10);
 }
 
-function approvedDomainForUrl(rawUrl: string): string | null {
+function hostnameForUrl(rawUrl: string): string | null {
   try {
-    const hostname = new URL(rawUrl).hostname.trim().toLowerCase().replace(/\.$/, '');
-    if (!hostname) return null;
-    return getDomain(hostname, { allowPrivateDomains: true }) ?? hostname;
+    return new URL(rawUrl).hostname.trim().toLowerCase().replace(/\.$/, '') || null;
   } catch {
     return null;
   }
@@ -235,9 +232,11 @@ function companyFromText(value: string, role = '', urls: readonly string[] = [])
     return rolePrefix[1].slice(0, 200);
   }
   for (const rawUrl of [...urls].reverse()) {
-    const domain = approvedDomainForUrl(rawUrl);
-    if (!domain || GENERIC_JOB_PORTAL_DOMAINS.has(domain)) continue;
-    const label = domain.split('.')[0];
+    const hostname = hostnameForUrl(rawUrl);
+    if (!hostname || [...GENERIC_JOB_PORTAL_DOMAINS].some((domain) =>
+      hostname === domain || hostname.endsWith(`.${domain}`))) continue;
+    const label = hostname.split('.').find((part) =>
+      !['www', 'jobs', 'careers', 'apply', 'boards'].includes(part));
     if (label && label.length >= 2 && !['www', 'jobs', 'careers', 'apply', 'boards'].includes(label)) {
       return titleCase(label.replace(/-/g, ' ')).slice(0, 200);
     }
@@ -669,11 +668,6 @@ function App() {
   ): Promise<PrepareReply> => {
     if (!window.interviewCoach) throw new Error('Desktop bridge is unavailable.');
     const urls = urlsFromText(brief);
-    const approvedDomains = [...new Set(
-      urls
-        .map((value) => approvedDomainForUrl(value))
-        .filter((domain): domain is string => Boolean(domain)),
-    )];
     const packetExcerpts = buildPacketExcerpts(
       selectedPacket,
       urls.length > 0 ? 16_000 : 24_000,
@@ -681,7 +675,6 @@ function App() {
     return window.interviewCoach.interview.prepare({
       interviewId,
       publicContext: { company: companyFromText(brief, role, urls), role },
-      approvedDomains,
       interviewType,
       brief,
       questionCount,

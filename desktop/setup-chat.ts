@@ -169,7 +169,11 @@ export function setupMessagesForProvider(messages: SetupMessage[]): SetupMessage
         const url = new URL(candidate);
         url.username = '';
         url.password = '';
-        url.search = '';
+        for (const name of [...url.searchParams.keys()]) {
+          if (/^(?:token|key|sig|signature|access_token|api_key|auth)$/i.test(name)) {
+            url.searchParams.delete(name);
+          }
+        }
         url.hash = '';
         return `${url.href}${suffix}`;
       } catch {

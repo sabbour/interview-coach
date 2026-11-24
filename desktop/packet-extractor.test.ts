@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  extractHtmlText,
   extractPacketText,
   MAX_PACKET_CHARS,
   MAX_PACKET_FILE_BYTES,
@@ -75,6 +76,29 @@ describe('packet text extractor', () => {
     expect(html.text).toContain('Distributed storage role summary');
     expect(html.text).toContain('Own replication reliability.');
     expect(html.text).not.toContain('evil');
+
+    const bundleScripts = Array.from({ length: 12 }, (_, i) => `<script src="/chunk-${i}.js"></script>`).join('');
+    const shell = `<!doctype html><html><head>${bundleScripts}
+      <meta property="og:title" content="Senior Infrastructure Engineer" />
+      <meta name="description" content="Operate multi-region Kubernetes clusters." />
+      <script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@graph': [{
+          '@type': 'JobPosting',
+          title: 'Senior Infrastructure Engineer',
+          hiringOrganization: { '@type': 'Organization', name: 'Contoso Cloud' },
+          description: '<p>Lead cluster reliability and upgrades.</p>',
+          qualifications: ['5+ years Go or Rust', 'Production Kubernetes'],
+        }],
+      })}</script>
+    </head><body><div id="app"></div></body></html>`;
+    const extracted = extractHtmlText(shell, 4000);
+    expect(extracted.title).toBe('Senior Infrastructure Engineer');
+    expect(extracted.text).toContain('Job title: Senior Infrastructure Engineer');
+    expect(extracted.text).toContain('Company: Contoso Cloud');
+    expect(extracted.text).toContain('Lead cluster reliability and upgrades.');
+    expect(extracted.text).toContain('Qualifications: 5+ years Go or Rust; Production Kubernetes');
+    expect(extracted.text).toContain('Operate multi-region Kubernetes clusters.');
   });
 
   it('extracts text across PDF pages with unpdf and enforces page and character caps', async () => {

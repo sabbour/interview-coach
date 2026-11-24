@@ -495,65 +495,6 @@ describe('Foundry Responses adapter', () => {
     expect(sent?.body.max_output_tokens).toBe(12_000);
   });
 
-  it('requires a completed web search and returns only approved HTTPS source URLs', async () => {
-    let body: Record<string, unknown> | undefined;
-    const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      return new Response(JSON.stringify({
-        status: 'completed',
-        output: [{
-          type: 'web_search_call',
-          status: 'completed',
-          action: {
-            type: 'search',
-            sources: [
-              { url: 'https://careers.example.com/jobs/1' },
-              { url: 'https://other.example.net/jobs/2' },
-              { url: 'http://careers.example.com/jobs/3' },
-            ],
-          },
-        }],
-      }), { headers: { 'content-type': 'application/json' } });
-    }) as unknown as typeof globalThis.fetch;
-    const adapters = createFoundryAdapters({
-      endpoint: 'https://resource.cognitiveservices.azure.com/openai/v1',
-      deployment: 'test-deployment',
-      apiKey: 'test-key',
-      fetch,
-    });
-
-    const urls = await adapters.discovery!.discover({
-      publicContext: { company: 'Example', role: 'Engineer' },
-      approvedDomains: ['example.com'],
-      maxResults: 5,
-    });
-
-    expect(urls).toEqual(['https://careers.example.com/jobs/1']);
-    expect(body).toMatchObject({
-      store: false,
-      tool_choice: 'required',
-      include: ['web_search_call.action.sources'],
-      tools: [{ type: 'web_search', filters: { allowed_domains: ['example.com'] } }],
-    });
-  });
-
-  it('fails safely when public search has no completed web_search_call', async () => {
-    const adapters = createFoundryAdapters({
-      endpoint: 'https://resource.cognitiveservices.azure.com',
-      deployment: 'test-deployment',
-      apiKey: 'test-key',
-      fetch: vi.fn(async () => new Response(JSON.stringify({ status: 'completed', output: [] }), {
-        headers: { 'content-type': 'application/json' },
-      })) as unknown as typeof globalThis.fetch,
-    });
-
-    await expect(adapters.discovery!.discover({
-      publicContext: { company: 'Example', role: 'Engineer' },
-      approvedDomains: ['example.com'],
-      maxResults: 5,
-    })).rejects.toMatchObject({ code: 'provider_unavailable' });
-  });
-
   it('rejects redirects without exposing the API key', async () => {
     const apiKey = 'do-not-return-this-key';
     const adapters = createFoundryAdapters({

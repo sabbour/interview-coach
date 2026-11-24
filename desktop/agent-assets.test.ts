@@ -219,13 +219,50 @@ describe('editable agent assets', () => {
 
   it('loads an older pin without borrowing current finishing assets', async () => {
     const root = path.resolve('desktop', `.test-legacy-agent-pin-${randomUUID()}`);
-    const store = new AgentAssetStore(defaultRoot, path.join(root, 'profile'));
+    const localRoot = path.join(root, 'profile');
+    const store = new AgentAssetStore(defaultRoot, localRoot);
     try {
       await store.initialize();
-      const legacy = await loadAgentBundle(defaultRoot);
-      await store.pin(legacy);
+      const manifestPath = path.join(localRoot, 'manifest.json');
+      const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+        tools?: Record<string, string>;
+        operations: Record<string, Record<string, unknown>>;
+      };
+      manifest.tools = {
+        'legacy-discovery': 'tools/legacy-discovery.json',
+        'legacy-reader': 'tools/legacy-reader.json',
+      };
+      for (const operation of Object.values(manifest.operations)) operation.tools = [];
+      manifest.operations.research.tools = ['legacy-discovery', 'legacy-reader'];
+      await writeFile(manifestPath, JSON.stringify(manifest), 'utf8');
+
+      for (const [roleId, tools] of [
+        ['interviewer', ['legacy-discovery', 'legacy-reader']],
+        ['coach', []],
+      ] as const) {
+        const rolePath = path.join(localRoot, 'agents', `${roleId}.agent.md`);
+        const lines = (await readFile(rolePath, 'utf8')).split(/\r?\n/);
+        const end = lines.indexOf('---', 1);
+        lines.splice(end, 0, ...(tools.length ? ['tools:', ...tools.map((name) => `  - ${name}`)] : ['tools: []']));
+        await writeFile(rolePath, lines.join('\n'), 'utf8');
+      }
+      for (const name of Object.keys(manifest.tools)) {
+        const toolPath = path.join(localRoot, manifest.tools[name]);
+        await mkdir(path.dirname(toolPath), { recursive: true });
+        await writeFile(toolPath, '{"ignored":true}', 'utf8');
+      }
+
+      const legacy = await loadAgentBundle(localRoot);
+      const snapshot = path.join(store.snapshotRoot, legacy.revision);
+      for (const [file, contents] of Object.entries(legacy.files)) {
+        const destination = path.join(snapshot, ...file.split('/'));
+        await mkdir(path.dirname(destination), { recursive: true });
+        await writeFile(destination, contents, 'utf8');
+      }
       const restored = await store.loadPinned(legacy.revision);
       expect(restored.revision).toBe(legacy.revision);
+      expect('tools' in restored.manifest).toBe(false);
+      expect(restored.files['tools/legacy-reader.json']).toBe('{"ignored":true}');
       expect(restored.skills.prepare.instructions).not.toContain('Read each sentence in the voice of the announcer');
     } finally {
       await rm(root, { recursive: true, force: true });

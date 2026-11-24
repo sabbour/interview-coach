@@ -33,12 +33,10 @@
     "@typesafe-ai/sdk": "^0.7.0",
     "ajv": "^8.17.1",
     "foundry-local-sdk": "^2.5.0",
-    "ipaddr.js": "^2.2.0",
     "microsoft-cognitiveservices-speech-sdk": "^1.53.0",
     "openai": "^7.57.0",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",
-    "tldts": "^7.5.4",
     "unpdf": "^2.2.1"
   },
   "devDependencies": {

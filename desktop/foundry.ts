@@ -1,4 +1,4 @@
-import { AgentAdapterError, type AgentAdapters, type PublicDiscoveryAdapter, type ResponsesRequest } from '@agent-core';
+import { AgentAdapterError, type AgentAdapters, type ResponsesRequest } from '@agent-core';
 import OpenAI, { APIConnectionTimeoutError, APIError } from 'openai';
 import { OPERATION_DEADLINES } from './agent-assets';
 import {
@@ -55,7 +55,11 @@ function sanitizeReferenceUrl(rawUrl: string) {
     if (parsed.protocol !== 'https:' || !parsed.hostname) return '[link omitted]';
     parsed.username = '';
     parsed.password = '';
-    parsed.search = '';
+    for (const name of [...parsed.searchParams.keys()]) {
+      if (/^(?:token|key|sig|signature|access_token|api_key|auth)$/i.test(name)) {
+        parsed.searchParams.delete(name);
+      }
+    }
     parsed.hash = '';
     return parsed.href;
   } catch {
@@ -245,40 +249,6 @@ export function unwrapJsonCodeFence(text: string) {
   return value;
 }
 
-function approvedSourceUrls(payload: unknown, domains: readonly string[], maxResults: number) {
-  if (!isRecord(payload) || payload.status !== 'completed' || !Array.isArray(payload.output)) {
-    throw new AgentAdapterError('provider_unavailable', 'Foundry search did not complete.');
-  }
-  const calls = payload.output.filter((item): item is JsonRecord =>
-    isRecord(item) && item.type === 'web_search_call');
-  if (!calls.length || calls.some((call) =>
-    call.status !== 'completed' || !isRecord(call.action) || !Array.isArray(call.action.sources))) {
-    throw new AgentAdapterError('provider_unavailable', 'Foundry search did not return approved sources.');
-  }
-
-  const allowedDomains = domains.map((domain) => domain.toLowerCase().replace(/\.$/, ''));
-  const urls: string[] = [];
-  for (const call of calls) {
-    const action = call.action as JsonRecord;
-    for (const source of action.sources as unknown[]) {
-      if (!isRecord(source) || typeof source.url !== 'string' || source.url.length > 2048) continue;
-      try {
-        const url = new URL(source.url);
-        const host = url.hostname.toLowerCase().replace(/\.$/, '');
-        if (url.protocol !== 'https:' || url.username || url.password
-          || (url.port && url.port !== '443')
-          || !allowedDomains.some((domain) => host === domain || host.endsWith(`.${domain}`))) continue;
-        url.hash = '';
-        if (!urls.includes(url.href)) urls.push(url.href);
-        if (urls.length >= maxResults) return urls;
-      } catch {
-        continue;
-      }
-    }
-  }
-  return urls;
-}
-
 type FoundryOptions = {
   endpoint: string;
   deployment: string;
@@ -360,10 +330,9 @@ export const OPERATION_MIN_TOKENS: Readonly<Record<ResponsesRequest['operation']
   research: 8_192,
   prepare: 8_192,
   observe: 4_096,
-  review: 4_096,
-  proposeProbe: 2_048,
+  review: 8_192,
+  proposeProbe: 4_096,
 };
-const DISCOVERY_MIN_TOKENS = 2_048;
 const CONNECTION_TEST_MAX_OUTPUT_TOKENS = 1_024;
 
 async function requestFoundryText(
@@ -416,7 +385,7 @@ async function requestFoundryText(
   throw new Error('Foundry request retry limit was exceeded.');
 }
 
-export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapters, 'responses' | 'discovery'> & {
+export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapters, 'responses'> & {
   setup: (messages: SetupMessage[], referenceData?: SetupReferenceData) => Promise<import('./setup-chat').SetupReply>;
 } {
   const send = createFoundryRequest(options);
@@ -531,45 +500,6 @@ export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapte
     },
   };
 
-  const discovery: PublicDiscoveryAdapter = {
-    async discover(input) {
-      if (!input.approvedDomains.length || input.approvedDomains.length > 20
-        || !Number.isInteger(input.maxResults) || input.maxResults < 1 || input.maxResults > 5) {
-        throw new AgentAdapterError('invalid_input', 'Public search request is invalid.');
-      }
-      const diagnostic: RequestDiagnostic = {};
-      let payload: unknown;
-      let stage: FoundrySetupFailure['stage'] = 'request';
-      try {
-        payload = await request<JsonRecord>({
-          input: `Find public interview guides for ${input.publicContext.company} and the role ${input.publicContext.role}. ` +
-            'Find the interview stages, question styles, and answer frameworks that fit this role. ' +
-            'Prefer official hiring guides for employer practices. Search the approved domains.',
-          tools: [{
-            type: 'web_search',
-            filters: { allowed_domains: [...input.approvedDomains] },
-          }],
-          tool_choice: 'required',
-          include: ['web_search_call.action.sources'],
-          max_output_tokens: DISCOVERY_MIN_TOKENS,
-        }, OPERATION_DEADLINES.research, diagnostic);
-        stage = 'output';
-        return approvedSourceUrls(payload, input.approvedDomains, input.maxResults);
-      } catch (error) {
-        logFailure(
-          'discovery',
-          stage,
-          stage === 'output' ? 'output_empty' : 'request_failed',
-          error,
-          diagnostic,
-          payload,
-          [input.publicContext.company, input.publicContext.role, ...input.approvedDomains],
-        );
-        throw error;
-      }
-    },
-  };
-
   const setup = async (messages: SetupMessage[], referenceData?: SetupReferenceData) => {
     const diagnostic: RequestDiagnostic = {};
     let payload: unknown;
@@ -660,7 +590,7 @@ export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapte
     }
   };
 
-  return { responses, discovery, setup };
+  return { responses, setup };
 }
 
 export async function testFoundryResponsesConnection(options: FoundryOptions) {

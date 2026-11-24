@@ -9,10 +9,8 @@ import type {
   CoachingReview,
   ObserveResult,
   PracticeQuestion,
-  PublicDiscoveryInput,
-  PublicPage,
-  PublicReadInput,
   ResponsesRequest,
+  SourceExcerpt,
   SubmittedTurn,
 } from "../index.ts";
 
@@ -99,18 +97,19 @@ const reviewOutput: CoachingReview = {
   exercise: [],
 };
 
-const sourcePage: PublicPage = {
-  requestedUrl: publicUrl,
-  url: publicUrl,
+const publicSource: SourceExcerpt = {
+  id: "public-1",
+  kind: "employer_public",
   title: "Acme careers",
-  locator: "Platform engineering",
+  url: publicUrl,
+  locator: publicUrl,
   text: publicText,
+  contentHash: "sha256:public-source",
 };
 
 function researchInput() {
   return {
     publicContext: { company: "Acme", role: "Backend engineer" },
-    approvedDomains: ["acme.example"],
     evidenceRevision: "draft-v1",
     interviewId: "interview-1",
     requestId: "research-1",
@@ -139,15 +138,11 @@ function submittedTurn(bundleRevision: string, overrides: Partial<SubmittedTurn>
 
 async function harness(options: {
   replies?: Partial<Record<AgentOperation, unknown>>;
-  discoveryUrls?: readonly string[];
-  pages?: readonly PublicPage[];
-  failDiscovery?: boolean;
+  sources?: readonly SourceExcerpt[];
   failure?: AgentOperation;
 } = {}) {
   const bundle = await loadAgentBundle(assets);
   const requests: ResponsesRequest[] = [];
-  const readRequests: PublicReadInput[] = [];
-  const discoveryRequests: PublicDiscoveryInput[] = [];
   const defaults: Record<AgentOperation, unknown> = {
     research: researchOutput,
     prepare: planOutput,
@@ -169,21 +164,29 @@ async function harness(options: {
         };
       },
     },
-    discovery: {
-      async discover(input) {
-        discoveryRequests.push(input);
-        if (options.failDiscovery) throw new Error("offline");
-        return options.discoveryUrls ?? [];
-      },
-    },
-    reader: {
-      async read(input) {
-        readRequests.push(input);
-        return options.pages ?? [sourcePage];
+    researchWithTools: {
+      async research(request) {
+        const modelRequest: ResponsesRequest = {
+          ...request,
+          input: JSON.stringify({
+            publicContext: request.publicContext,
+            publicLinks: request.publicLinks,
+            candidateSources: request.privateExcerpts,
+            evidenceRevision: request.evidenceRevision,
+          }),
+          text: { format: { type: "json_schema", name: "research_output", strict: true, schema: request.outputSchema } },
+          maxOutputTokens: 4096,
+          store: false,
+        };
+        const reply = await adapters.responses.create(modelRequest);
+        return {
+          ...reply,
+          sources: options.sources ?? [publicSource],
+        };
       },
     },
   };
-  return { agent: createAgent(adapters, bundle), bundle, requests, readRequests, discoveryRequests };
+  return { agent: createAgent(adapters, bundle), bundle, requests };
 }
 
 test("loads a frozen, versioned asset bundle with two separate roles", async () => {
@@ -195,8 +198,8 @@ test("loads a frozen, versioned asset bundle with two separate roles", async () 
   assert.equal(Object.isFrozen(bundle.schemas["observe.output"]), true);
   assert.match(bundle.revision, /^[a-f0-9]{64}$/);
   assert.equal(bundle.manifest.operations.observe.roleId, "coach");
-  assert.deepEqual(bundle.manifest.operations.research.tools, ["public-discovery", "public-reader"]);
-  assert.deepEqual(bundle.manifest.operations.prepare.tools, []);
+  assert.equal(Object.hasOwn(bundle.manifest.operations.research, "tools"), false);
+  assert.equal(Object.hasOwn(bundle.manifest.operations.prepare, "tools"), false);
 });
 
 test("research and preparation use editable interviewer role and skill instructions", async () => {
@@ -267,7 +270,7 @@ test("preparation accepts a question based on a public framework, separate from 
     coveredWhen: "Describes a personal action and its result.", partialWhen: "Describes an action without a result." };
   const question = { ...planOutput.questions[0], text: "Tell me about a service change you led.", anchors: [anchor], claimIds: [claim.id] };
   const fixture = await harness({
-    pages: [{ ...sourcePage, text: quote }],
+    sources: [{ ...publicSource, text: quote }],
     replies: {
       research: { ...researchOutput, competencies: [], suppliedClaims: [], employerClaims: [], frameworkClaims: [claim] },
       prepare: { questions: [question] },
@@ -338,7 +341,6 @@ test("role and skill edits change the emitted model instructions", async () => {
           return { outputText: JSON.stringify(planOutput), providerVersion: "fixture-v1" };
         },
       },
-      reader: { async read() { return []; } },
     },
     editedBundle,
   );
@@ -366,89 +368,39 @@ test("role and skill edits change the emitted model instructions", async () => {
   assert.match(fixture.requests.at(-1)!.instructions, /Edited preparation skill/);
 });
 
-test("discovery and reader boundaries receive no pasted text or private freeform", async () => {
-  const fixture = await harness({
-    discoveryUrls: [
-      publicUrl,
-      "https://jobs.acme.example/backend",
-      "https://outside.example/backend",
-      "http://careers.acme.example/insecure",
-    ],
-  });
-  const result = await fixture.agent.interviewer.research(researchInput());
-  assert.equal(result.ok, true);
-  assert.deepEqual(fixture.discoveryRequests, [
-    {
-      publicContext: { company: "Acme", role: "Backend engineer" },
-      approvedDomains: ["acme.example"],
-      maxResults: 5,
-    },
-  ]);
-  assert.deepEqual(fixture.readRequests[0], {
-    links: [{ url: publicUrl }, { url: "https://jobs.acme.example/backend" }],
-    maxPages: 6,
-    maxTotalCharacters: 24_000,
-  });
-  for (const boundary of [fixture.discoveryRequests, fixture.readRequests]) {
-    assert.equal(JSON.stringify(boundary).includes(privateText), false);
-    assert.equal(JSON.stringify(boundary).includes("private freeform context"), false);
-  }
-  assert.equal(JSON.stringify(fixture.discoveryRequests).includes("approvedDomains"), true);
-});
-
-test("direct-link research works without discovery and discovery failures remain explicit warnings", async () => {
-  const direct = await harness();
-  const directResult = await direct.agent.interviewer.research({
-    ...researchInput(),
-    publicLinks: [{ url: publicUrl }],
-  });
-  assert.equal(directResult.ok, true);
-  assert.deepEqual(direct.readRequests[0].links, [{ url: publicUrl }]);
-
-  const unavailable = await harness({ failDiscovery: true });
-  const unavailableResult = await unavailable.agent.interviewer.research(researchInput());
-  assert.equal(unavailableResult.ok, true);
-  if (unavailableResult.ok) assert.equal(unavailableResult.warnings[0]?.code, "source_unavailable");
-});
-
-test("rejects unapproved direct links before either trusted adapter runs", async () => {
+test("rejects insecure public links before calling the research adapter", async () => {
   const fixture = await harness();
   const result = await fixture.agent.interviewer.research({
     ...researchInput(),
-    publicLinks: [{ url: "https://outside.example/private" }],
+    publicLinks: [{ url: "http://careers.acme.example/private" }],
   });
   assert.equal(result.ok, false);
   if (!result.ok) assert.equal(result.error.code, "invalid_input");
-  assert.equal(fixture.readRequests.length, 0);
-  assert.equal(fixture.discoveryRequests.length, 0);
+  assert.equal(fixture.requests.length, 0);
 });
 
-test("filters disallowed and duplicate discovery candidates before trusted reading", async () => {
+test("research accepts only unique HTTPS source excerpts", async () => {
   const fixture = await harness({
-    discoveryUrls: [
-      publicUrl,
-      "https://careers.acme.example/backend#section",
-      "https://evil.example/role",
-      "http://careers.acme.example/unsafe",
-      "https://user@careers.acme.example/private",
+    sources: [
+      publicSource,
+      { ...publicSource, id: "insecure", url: "http://example.net/page" },
+      { ...publicSource, id: "public-1" },
     ],
-  });
-  const result = await fixture.agent.interviewer.research({
-    ...researchInput(),
-    publicLinks: [],
-  });
-  assert.equal(result.ok, true);
-  assert.deepEqual(fixture.readRequests[0].links, [{ url: publicUrl }]);
-  assert.equal(JSON.stringify(fixture.readRequests[0]).includes("evil.example"), false);
-});
-
-test("rejects reader pages whose final URL escapes the approved hosts", async () => {
-  const fixture = await harness({
-    pages: [{ ...sourcePage, url: "https://outside.example/redirected" }],
+    replies: {
+      research: {
+        ...researchOutput,
+        competencies: [],
+        employerClaims: [],
+        suppliedClaims: [],
+        sourceStatus: "general_only",
+      },
+    },
   });
   const result = await fixture.agent.interviewer.research(researchInput());
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.error.code, "invalid_output");
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.deepEqual(result.value.evidence.sources.map(({ id }) => id), ["public-1", "candidate-notes"]);
+  }
 });
 
 test("Coach observes a committed turn independently of any Interviewer result", async () => {
@@ -742,7 +694,7 @@ test("research canonicalizes whitespace, smart punctuation, and ellipsis quotes 
   const pageText = "Engineers own distributed\n  consensus — including “zero-downtime” leader election and failover.";
   const candidateNote = "Led multi-region raft\nupgrades   across 40 clusters.";
   const fixture = await harness({
-    pages: [{ ...sourcePage, text: pageText }],
+    sources: [{ ...publicSource, text: pageText }],
     replies: {
       research: {
         ...researchOutput,
@@ -778,7 +730,7 @@ test("research canonicalizes whitespace, smart punctuation, and ellipsis quotes 
   assert.equal(result.value.brief.suppliedClaims[0]?.quote, candidateNote);
 
   const spliced = await harness({
-    pages: [{ ...sourcePage, text: pageText }],
+    sources: [{ ...publicSource, text: pageText }],
     replies: {
       research: {
         ...researchOutput,

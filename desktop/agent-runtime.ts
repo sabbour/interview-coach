@@ -29,7 +29,6 @@ import type {
 export type PrepareRequest = {
   interviewId: string;
   publicContext: { company: string; role: string };
-  approvedDomains: string[];
   interviewType: string;
   brief: string;
   questionCount: number;
@@ -204,10 +203,11 @@ function runActivity<T>(
   operation: () => T | Promise<T>,
   options?: ActivityRunOptions<T>,
 ) {
-  const category = name === 'public-discovery'
-    || name === 'public-reader'
-    || name === 'read-packet'
-    || name === 'web-search'
+  const category = name === 'web-search'
+    || name === 'web-fetch'
+    || name === 'read-file'
+    || name === 'search-files'
+    || name === 'find-files'
     ? 'tool'
     : 'skill';
   return activities
@@ -216,28 +216,6 @@ function runActivity<T>(
       errorCode: activityErrorCode,
     })
     : operation();
-}
-
-function instrumentAdapters(adapters: AgentAdapters, activities?: ActivityRecorder): AgentAdapters {
-  if (!activities || adapters.researchWithTools) return adapters;
-  return {
-    ...adapters,
-    reader: {
-      read: (input) => activities.run('tool', 'public-reader', () => adapters.reader.read(input), {
-        resultMeta: (pages) => Array.isArray(pages) ? { pageCount: pages.length } : null,
-        errorCode: activityErrorCode,
-      }),
-    },
-    ...(adapters.discovery ? {
-      discovery: {
-        discover: (input) => activities.run('tool', 'public-discovery', () =>
-          adapters.discovery!.discover(input), {
-          meta: { domainCount: input.approvedDomains.length },
-          errorCode: activityErrorCode,
-        }),
-      },
-    } : {}),
-  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -396,6 +374,16 @@ export class AgentRuntime {
     this.adapterSource = adapterSource;
   }
 
+  private operationAgent(session: ActiveInterview, activities?: ActivityRecorder): InterviewAgent {
+    if (typeof this.adapterSource !== 'function') return session.agent;
+    return createAgent(this.adapterSource(session.request, activities).adapters, session.bundle);
+  }
+
+  private operationAdapters(session: ActiveInterview, activities?: ActivityRecorder): AgentAdapters {
+    if (typeof this.adapterSource !== 'function') return session.adapters;
+    return this.adapterSource(session.request, activities).adapters;
+  }
+
   async status(): Promise<AgentStatusReply> {
     return { ...await this.assets.status(), backend: this.backend };
   }
@@ -414,17 +402,14 @@ export class AgentRuntime {
     }
     const bundle = await this.assets.pin(await this.assets.loadCurrent());
     const agent = createAgent(resolved.adapters, bundle);
-    const scopedAgent = activities
-      ? createAgent(instrumentAdapters(resolved.adapters, activities), bundle)
-      : agent;
+    const scopedAgent = agent;
     const initialRevision = initialEvidenceRevision(request);
     let research: ResearchResult;
     let warnings: AgentIssue[] = [];
-    if (request.approvedDomains.length > 0 || Boolean(resolved.adapters.researchWithTools)) {
+    if (request.publicLinks.length > 0 || Boolean(resolved.adapters.researchWithTools)) {
       const outcome = await runActivity(activities, 'interviewer/research', async () => {
         const result = await timeout(scopedAgent.interviewer.research({
           publicContext: request.publicContext,
-          approvedDomains: request.approvedDomains,
           evidenceRevision: initialRevision,
           interviewType: request.interviewType,
           questionCount: request.questionCount,
@@ -435,7 +420,7 @@ export class AgentRuntime {
         }), OPERATION_DEADLINES.research, 'Research');
         if (!result.ok) throw issueError(result.error);
         return result;
-      }, { meta: { domainCount: request.approvedDomains.length } });
+      }, { meta: { sourceCount: request.publicLinks.length } });
       research = outcome.value;
       warnings = [...outcome.warnings];
     } else {
@@ -677,7 +662,7 @@ export class AgentRuntime {
     try {
       result = await runActivity(activities, 'interviewer/probe', async () =>
         unwrap(await timeout(
-          session.agent.interviewer.proposeProbe(turn, allowedAnchorIds),
+          this.operationAgent(session, activities).interviewer.proposeProbe(turn, allowedAnchorIds),
           PRESENTATION_PROBE_DEADLINE_MS,
           'Interviewer follow-up',
         )));
@@ -947,7 +932,7 @@ export class AgentRuntime {
       store: false,
     };
     const text = await runActivity(activities, 'coach/ask-coach', async () => {
-      const reply = await session.adapters.responses.create(request);
+      const reply = await this.operationAdapters(session, activities).responses.create(request);
       let output: unknown;
       try {
         output = JSON.parse(reply.outputText);
@@ -986,7 +971,7 @@ export class AgentRuntime {
     activities?: ActivityRecorder,
   ): Promise<{ status: 'completed' | 'failed' | 'stale'; question: PracticeQuestion | null }> {
     try {
-      const prepared = await runActivity(activities, 'interviewer/prepare', async () => unwrap(await timeout(session.agent.interviewer.prepare({
+      const prepared = await runActivity(activities, 'interviewer/prepare', async () => unwrap(await timeout(this.operationAgent(session, activities).interviewer.prepare({
         interviewId: session.request.interviewId,
         requestId: `${session.request.interviewId}:prefetch:${request.sequence}:${randomUUID()}`,
         evidenceRevision: session.evidenceRevision,
@@ -1042,7 +1027,7 @@ export class AgentRuntime {
     const observations = [...session.observations.values()].flat();
     if (!observations.length) return null;
     const review = await runActivity(activities, 'coach/review', async () =>
-      unwrap(await timeout(session.agent.coach.review({
+      unwrap(await timeout(this.operationAgent(session, activities).coach.review({
         interviewId: request.interviewId,
         requestId: `${request.interviewId}:review:${randomUUID()}`,
         bundleRevision: session.bundle.revision,
@@ -1135,7 +1120,7 @@ export class AgentRuntime {
     try {
       const observations = await runActivity(task.activities, 'coach/observe', async () =>
         unwrap(await timeout(
-          task.session.agent.coach.observe(task.turn),
+          this.operationAgent(task.session, task.activities).coach.observe(task.turn),
           OPERATION_DEADLINES.observe,
           'Coach observation',
         )));

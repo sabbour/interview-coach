@@ -8,7 +8,7 @@ export type ActivityTarget =
   | { kind: 'askCoach'; interviewId: string; requestId: string }
   | { kind: 'review'; interviewId: string };
 
-export type ActivityCategory = 'skill' | 'tool' | 'local';
+export type ActivityCategory = 'skill' | 'tool' | 'local' | 'reasoning';
 export type ActivityName =
   | 'setup-planner'
   | 'interviewer/research'
@@ -17,21 +17,31 @@ export type ActivityName =
   | 'coach/observe'
   | 'coach/review'
   | 'coach/ask-coach'
-  | 'public-discovery'
-  | 'public-reader'
-  | 'read-packet'
   | 'web-search'
-  | 'decision-1'
+  | 'web-fetch'
+  | 'read-file'
+  | 'search-files'
+  | 'find-files'
+  | 'decider'
+  | 'skill-invocation'
+  | 'thinking'
   | 'sample-question'
   | 'local-answer-score'
   | 'local-review';
 export type ActivityMeta = {
-  domainCount?: number;
-  pageCount?: number;
+  sourceCount?: number;
   coveredCount?: number;
   totalCount?: number;
   followUp?: boolean;
   errorCode?: string;
+  heading?: string;
+  body?: string;
+  toolName?: string;
+  skillName?: string;
+  url?: string;
+  query?: string;
+  fileName?: string;
+  pattern?: string;
 };
 export type ActivityStep = {
   id: string;
@@ -40,7 +50,6 @@ export type ActivityStep = {
   target: ActivityTarget;
   category: ActivityCategory;
   name: ActivityName;
-  bundledSkills: readonly ('dehedge' | 'simple-english')[];
   status: 'running' | 'completed' | 'failed';
   startedAt: number;
   durationMs: number | null;
@@ -52,20 +61,14 @@ export type ActivityRunOptions<T> = {
   errorCode?: (error: unknown) => string;
 };
 
-const bundledSkillNames = new Set<ActivityName>([
-  'interviewer/research',
-  'interviewer/prepare',
-  'interviewer/probe',
-  'coach/observe',
-  'coach/review',
-  'coach/ask-coach',
-]);
 const toolNames = new Set<ActivityName>([
-  'public-discovery',
-  'public-reader',
-  'read-packet',
   'web-search',
-  'decision-1',
+  'web-fetch',
+  'read-file',
+  'search-files',
+  'find-files',
+  'decider',
+  'skill-invocation',
 ]);
 const localNames = new Set<ActivityName>([
   'sample-question',
@@ -76,6 +79,7 @@ const localNames = new Set<ActivityName>([
 export type ActivityRecorder = {
   scopeId: string;
   start: (category: ActivityCategory, name: ActivityName, meta?: ActivityMeta | null) => {
+    update: (meta: ActivityMeta | null) => ActivityStep;
     complete: (meta?: ActivityMeta | null) => ActivityStep;
     fail: (errorCode: string, meta?: ActivityMeta | null) => ActivityStep;
   };
@@ -97,7 +101,8 @@ export function createActivityRecorder(
   let seq = 0;
 
   const start = (category: ActivityCategory, name: ActivityName, meta: ActivityMeta | null = null) => {
-    const expectedCategory = toolNames.has(name) ? 'tool' : localNames.has(name) ? 'local' : 'skill';
+    const expectedCategory = name === 'thinking' ? 'reasoning'
+      : toolNames.has(name) ? 'tool' : localNames.has(name) ? 'local' : 'skill';
     if (category !== expectedCategory) {
       throw new TypeError('Invalid activity category.');
     }
@@ -108,7 +113,6 @@ export function createActivityRecorder(
       target: { ...target },
       category,
       name,
-      bundledSkills: bundledSkillNames.has(name) ? ['dehedge', 'simple-english'] : [],
       status: 'running',
       startedAt: Date.now(),
       durationMs: null,
@@ -117,6 +121,13 @@ export function createActivityRecorder(
     const index = steps.push(step) - 1;
     emit?.(step);
     let active = true;
+    const update = (nextMeta: ActivityMeta | null) => {
+      if (!active) throw new Error('Activity step is already complete.');
+      const updated = { ...step, meta: nextMeta ? { ...nextMeta } : null };
+      steps[index] = updated;
+      emit?.(updated);
+      return updated;
+    };
     const finish = (status: 'completed' | 'failed', finalMeta: ActivityMeta | null) => {
       if (!active) throw new Error('Activity step is already complete.');
       active = false;
@@ -131,6 +142,7 @@ export function createActivityRecorder(
       return completed;
     };
     return {
+      update,
       complete: (finalMeta?: ActivityMeta | null) => finish('completed', finalMeta ?? meta),
       fail: (errorCode: string, finalMeta?: ActivityMeta | null) =>
         finish('failed', { ...(finalMeta ?? meta ?? {}), errorCode }),
@@ -160,6 +172,6 @@ export function createActivityRecorder(
     scopeId,
     start,
     run,
-    snapshot: () => steps.map((step) => ({ ...step, target: { ...step.target }, bundledSkills: [...step.bundledSkills], meta: step.meta && { ...step.meta } })),
+    snapshot: () => steps.map((step) => ({ ...step, target: { ...step.target }, meta: step.meta && { ...step.meta } })),
   };
 }

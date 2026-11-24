@@ -10,16 +10,10 @@
       "required": ["company", "role"],
       "additionalProperties": false
     },
-    "approvedDomains": {
+    "publicLinks": {
       "type": "array",
-      "items": { "type": "string", "minLength": 1, "maxLength": 253 },
-      "minItems": 0,
-      "maxItems": 20
-    },
-    "publicSources": {
-      "type": "array",
-      "items": { "$ref": "#/definitions/source" },
-      "maxItems": 30
+      "items": { "type": "string", "maxLength": 2048 },
+      "maxItems": 10
     },
     "candidateSources": {
       "type": "array",
@@ -29,19 +23,6 @@
     "evidenceRevision": { "type": "string", "minLength": 1, "maxLength": 128 }
   },
   "definitions": {
-    "source": {
-      "type": "object",
-      "properties": {
-        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "url": { "type": "string", "minLength": 1, "maxLength": 2048 },
-        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
-        "locator": { "type": "string", "minLength": 1, "maxLength": 300 },
-        "text": { "type": "string", "minLength": 1, "maxLength": 12000 },
-        "contentHash": { "type": "string", "minLength": 1, "maxLength": 128 }
-      },
-      "required": ["id", "url", "title", "locator", "text", "contentHash"],
-      "additionalProperties": false
-    },
     "candidateSource": {
       "type": "object",
       "properties": {
@@ -55,6 +36,6 @@
       "additionalProperties": false
     }
   },
-  "required": ["publicContext", "approvedDomains", "publicSources", "candidateSources", "evidenceRevision"],
+  "required": ["publicContext", "publicLinks", "candidateSources", "evidenceRevision"],
   "additionalProperties": false
 }

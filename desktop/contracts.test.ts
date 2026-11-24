@@ -37,7 +37,6 @@ import type { PrepareRequest } from './agent-runtime';
 const request: PrepareRequest = {
   interviewId: 'interview-1',
   publicContext: { company: 'Example', role: 'Product manager' },
-  approvedDomains: ['example.com'],
   interviewType: 'Behavioral',
   brief: '',
   questionCount: 1,
@@ -106,13 +105,29 @@ const turn = {
 describe('desktop IPC contracts', () => {
   it('accepts safe activity steps and rejects unlisted metadata', () => {
     const recorder = createActivityRecorder({ kind: 'turn', interviewId: 'interview-1', turnId: 'turn-1' });
-    const running = recorder.start('skill', 'interviewer/probe');
+    const running = recorder.start('tool', 'web-fetch', {
+      toolName: 'web_fetch',
+      url: 'https://example.com',
+    });
     expect(() => assertActivityStep(recorder.snapshot()[0])).not.toThrow();
     const completed = running.complete({ followUp: true });
-    expect(() => assertActivityStep(completed)).not.toThrow();
+    expect(() => assertActivityStep({
+      ...completed,
+      meta: { toolName: 'web_fetch', url: 'https://example.com', fileName: 'packet.txt', pattern: 'impact' },
+    })).not.toThrow();
     expect(() => assertPrepareReply({ ...prepared, activities: recorder.snapshot() }, request)).not.toThrow();
     expect(() => assertActivityStep({ ...completed, meta: { filename: 'private.txt' } })).toThrow();
-    expect(() => assertActivityStep({ ...completed, bundledSkills: ['other-skill'] })).toThrow();
+    expect(() => assertActivityStep({ ...completed, meta: { url: 'x'.repeat(2_049) } })).toThrow();
+    expect(() => assertActivityStep({ ...completed, unexpected: true })).toThrow();
+  });
+
+  it('accepts tool-category skill and decider activity names', () => {
+    const recorder = createActivityRecorder({ kind: 'prepare', interviewId: 'interview-1' });
+    expect(() => assertActivityStep(recorder.start('tool', 'skill-invocation', {
+      toolName: 'skill',
+      skillName: 'interviewer/prepare',
+    }).complete())).not.toThrow();
+    expect(() => assertActivityStep(recorder.start('tool', 'decider').complete())).not.toThrow();
   });
 
   it('accepts explicit local activity steps without skill tags', () => {
@@ -169,7 +184,6 @@ describe('desktop IPC contracts', () => {
     expect(() => assertPrepareRequest({ ...request, unexpected: true })).toThrow();
     expect(() => assertPrepareRequest({
       ...request,
-      approvedDomains: ['example.com', 'example.com'],
       privateExcerpts: [
         { id: 'source', label: 'A', locator: 'a', text: 'one' },
         { id: 'source', label: 'B', locator: 'b', text: 'two' },
@@ -223,9 +237,9 @@ describe('desktop IPC contracts', () => {
     const operations = {
       research: { agent: 'interviewer', deadlineMs: 30_000 },
       prepare: { agent: 'interviewer', deadlineMs: 30_000 },
-      proposeProbe: { agent: 'interviewer', deadlineMs: 6_000 },
-      observe: { agent: 'coach', deadlineMs: 10_000 },
-      review: { agent: 'coach', deadlineMs: 15_000 },
+      proposeProbe: { agent: 'interviewer', deadlineMs: 20_000 },
+      observe: { agent: 'coach', deadlineMs: 30_000 },
+      review: { agent: 'coach', deadlineMs: 45_000 },
     } as const;
     expect(() => assertAgentStatusReply({
       ready: true,
@@ -238,7 +252,7 @@ describe('desktop IPC contracts', () => {
       ready: true,
       revision: 'a'.repeat(64),
       message: 'Editable agent profiles are ready.',
-      operations: { ...operations, proposeProbe: { agent: 'coach', deadlineMs: 6_000 } },
+      operations: { ...operations, proposeProbe: { agent: 'coach', deadlineMs: 20_000 } },
       backend: 'fixture',
     })).toThrow();
 

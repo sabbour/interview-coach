@@ -1,5 +1,3 @@
-import { isIP } from "node:net";
-import { getDomain } from "tldts";
 import { resolveJsonSchema, validateJsonValue } from "./schema.ts";
 import type {
   AgentAdapters,
@@ -22,10 +20,7 @@ import type {
   PreparedInterview,
   PracticeQuestion,
   PrivateExcerpt,
-  PublicDiscoveryInput,
   PublicInterviewContext,
-  PublicPage,
-  PublicReadInput,
   QuestionPlan,
   QuestionPreparationInput,
   ResearchInput,
@@ -34,15 +29,11 @@ import type {
   RubricAnchor,
   SourceExcerpt,
   SubmittedTurn,
-  ToolPublicPage,
 } from "./types.ts";
 
-const MAX_DOMAINS = 20;
-const MAX_RESULTS = 5;
 const MAX_LINKS = 10;
-const MAX_PAGES = 6;
-const MAX_TOTAL_CHARACTERS = 24_000;
-const MAX_EXCERPT_CHARACTERS = 12_000;
+export const MAX_TOTAL_CHARACTERS = 24_000;
+export const MAX_EXCERPT_CHARACTERS = 12_000;
 const MAX_QUESTIONS = 20;
 const MAX_MODEL_INPUT_CHARACTERS = 60_000;
 const MAX_MODEL_OUTPUT_CHARACTERS = 100_000;
@@ -86,7 +77,6 @@ interface NormalizedResearchInput {
   interviewId: string;
   requestId: string;
   publicContext: PublicInterviewContext;
-  approvedDomains: string[];
   evidenceRevision: string;
   interviewType: string | null;
   level: string | null;
@@ -119,54 +109,11 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     const normalized = normalizeResearchInput(input);
     if (!normalized.ok) return normalized;
 
-    const warnings: AgentIssue[] = [];
-    const allowedHosts = normalized.value.approvedDomains;
     const privateExcerpts = normalized.value.privateExcerpts;
     const privateCharacters = privateExcerpts.reduce((total, excerpt) => total + excerpt.text.length, 0);
     if (privateCharacters > MAX_TOTAL_CHARACTERS) {
       return failure("invalid_input", "Candidate excerpts exceed the research text limit.");
     }
-    const sourceLinks: string[] = [];
-    const seenLinks = new Set<string>();
-
-    for (const link of normalized.value.publicLinks) {
-      const accepted = approvedUrl(link, allowedHosts);
-      if (!accepted) {
-        return failure("invalid_input", "A supplied public link is not on an approved HTTPS domain.");
-      }
-      addLink(accepted, sourceLinks, seenLinks);
-    }
-
-    if (adapters.discovery && allowedHosts.length > 0 && sourceLinks.length < MAX_LINKS) {
-      const discoveryInput: PublicDiscoveryInput = {
-        publicContext: normalized.value.publicContext,
-        approvedDomains: [...allowedHosts],
-        maxResults: MAX_RESULTS,
-      };
-      const toolIssue = validateToolInput(bundle, "public-discovery", discoveryInput);
-      if (toolIssue) return failure("invalid_bundle", toolIssue);
-      try {
-        const candidates = await adapters.discovery.discover(discoveryInput);
-        if (!Array.isArray(candidates)) {
-          warnings.push(issue("source_unavailable", "Public discovery returned an invalid result.", true));
-        } else {
-          for (const candidate of candidates.slice(0, MAX_RESULTS)) {
-            if (sourceLinks.length >= MAX_LINKS) break;
-            if (typeof candidate !== "string") continue;
-            const accepted = approvedUrl(candidate, allowedHosts);
-            if (accepted) addLink(accepted, sourceLinks, seenLinks);
-          }
-          if (candidates.length > 0 && sourceLinks.length === 0) {
-            warnings.push(issue("source_unavailable", "Discovery returned no approved public URLs.", false));
-          }
-        }
-      } catch {
-        warnings.push(issue("source_unavailable", "Public discovery is unavailable.", true));
-      }
-    }
-
-    const publicSources: SourceExcerpt[] = [];
-    const remainingPublicCharacters = MAX_TOTAL_CHARACTERS - privateCharacters;
     const candidateSources = await Promise.all(
       privateExcerpts.map(async (excerpt) => ({
         id: excerpt.id,
@@ -227,8 +174,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
           correlation,
           instructions: `${role.instructions}\n\n${skill.instructions}`,
           publicContext: normalized.value.publicContext,
-          approvedDomains: normalized.value.approvedDomains,
-          publicLinks: sourceLinks,
+          publicLinks: normalized.value.publicLinks,
           privateExcerpts,
           evidenceRevision: normalized.value.evidenceRevision,
           outputSchema: resolveJsonSchema(outputSchema),
@@ -247,12 +193,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
         }
         const outputIssue = validateJsonValue(parsedValue, outputSchema);
         if (outputIssue) return failure("invalid_output", outputIssue);
-        const toolSources = await acceptToolPages(
-          reply.publicPages,
-          remainingPublicCharacters,
-          candidateIds,
-        );
-        publicSources.push(...toolSources);
+        const publicSources = await acceptToolSources(reply.sources, MAX_TOTAL_CHARACTERS - privateCharacters, candidateIds);
         const evidence = [
           ...publicSources,
           ...candidateSources.map((source) => ({
@@ -274,7 +215,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
             sourceStatus: brief.value.sourceStatus,
           },
           { ...baseMetadata, providerVersions: [reply.providerVersion], evidenceVersion },
-          [...warnings, ...(reply.warnings ?? [])],
+          reply.warnings ?? [],
         );
       } catch (error) {
         if (error instanceof AgentAdapterError) {
@@ -284,54 +225,9 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       }
     }
 
-    if (sourceLinks.length && remainingPublicCharacters > 0) {
-      const readerInput: PublicReadInput = {
-        links: sourceLinks.map((url) => ({ url })),
-        maxPages: MAX_PAGES,
-        maxTotalCharacters: MAX_TOTAL_CHARACTERS,
-      };
-      const toolIssue = validateToolInput(bundle, "public-reader", readerInput);
-      if (toolIssue) return failure("invalid_bundle", toolIssue);
-      try {
-        const pages = await adapters.reader.read(readerInput);
-        if (!Array.isArray(pages)) {
-          warnings.push(issue("source_unavailable", "The public reader returned an invalid result.", true));
-        } else {
-          const acceptedPages = await acceptPages(
-            pages,
-            sourceLinks,
-            allowedHosts,
-            remainingPublicCharacters,
-          );
-          publicSources.push(...acceptedPages);
-          if (acceptedPages.length === 0) {
-            warnings.push(issue("source_unavailable", "No approved public page content was available.", false));
-          }
-        }
-      } catch {
-        warnings.push(issue("source_unavailable", "Public pages could not be read.", true));
-      }
-    }
-
-    const sourceIds = new Set<string>();
-    for (const source of [...publicSources, ...candidateSources]) {
-      if (sourceIds.has(source.id)) {
-        return failure("invalid_input", "Evidence source IDs must be unique.");
-      }
-      sourceIds.add(source.id);
-    }
-
     const requestInput = {
       publicContext: normalized.value.publicContext,
-      approvedDomains: normalized.value.approvedDomains,
-      publicSources: publicSources.map(({ id, url, title, locator, text, contentHash }) => ({
-        id,
-        url: url!,
-        title,
-        locator,
-        text,
-        contentHash,
-      })),
+      publicLinks: normalized.value.publicLinks,
       candidateSources,
       evidenceRevision: normalized.value.evidenceRevision,
     };
@@ -340,25 +236,25 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
 
     const brief = validateResearchBrief(
       model.value.value,
-      [...publicSources, ...candidateSources.map((source) => ({
+      candidateSources.map((source) => ({
         id: source.id,
         kind: "candidate_material" as const,
         title: source.label,
         locator: source.locator,
         text: source.text,
         contentHash: source.contentHash,
-      }))],
+      })),
     );
     if (!brief.ok) return brief;
 
-    const evidence = [...publicSources, ...candidateSources.map((source) => ({
+    const evidence = candidateSources.map((source) => ({
       id: source.id,
       kind: "candidate_material" as const,
       title: source.label,
       locator: source.locator,
       text: source.text,
       contentHash: source.contentHash,
-    }))];
+    }));
     const evidenceVersion = `sha256:${await sha256(JSON.stringify(evidence))}`;
     return success(
       {
@@ -367,7 +263,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
         sourceStatus: brief.value.sourceStatus,
       },
       { ...model.value.metadata, evidenceVersion },
-      [...warnings, ...model.value.warnings],
+      model.value.warnings,
     );
   }
 
@@ -915,15 +811,6 @@ function normalizeResearchInput(
   if (!company || !role) {
     return { ok: false, error: issue("invalid_input", "Public company and role context are required.", false) };
   }
-  if (!Array.isArray(input.approvedDomains) || input.approvedDomains.length > MAX_DOMAINS) {
-    return { ok: false, error: issue("invalid_input", "Provide up to 20 approved domains.", false) };
-  }
-  const approvedDomains: string[] = [];
-  for (const domain of input.approvedDomains) {
-    const host = normalizeDomain(domain);
-    if (!host) return { ok: false, error: issue("invalid_input", "An approved domain is invalid.", false) };
-    if (!approvedDomains.includes(host)) approvedDomains.push(host);
-  }
   if (!isNonEmptyString(input.evidenceRevision)) {
     return { ok: false, error: issue("invalid_input", "Evidence revision is required.", false) };
   }
@@ -955,7 +842,9 @@ function normalizeResearchInput(
       if (!link || typeof link.url !== "string") {
         return { ok: false, error: issue("invalid_input", "A public link is malformed.", false) };
       }
-      publicLinks.push(link.url);
+      const url = httpsUrl(link.url);
+      if (!url) return { ok: false, error: issue("invalid_input", "A public link must use HTTPS.", false) };
+      publicLinks.push(url);
     }
   }
   if (input.privateExcerpts !== undefined && !Array.isArray(input.privateExcerpts)) {
@@ -998,7 +887,6 @@ function normalizeResearchInput(
       interviewId: input.interviewId ?? crypto.randomUUID(),
       requestId: input.requestId ?? crypto.randomUUID(),
       publicContext: { company, role },
-      approvedDomains,
       evidenceRevision: input.evidenceRevision,
       interviewType: input.interviewType ?? null,
       level: input.level ?? null,
@@ -1009,82 +897,41 @@ function normalizeResearchInput(
   };
 }
 
-async function acceptPages(
-  pages: readonly PublicPage[],
-  requestedLinks: readonly string[],
-  approvedDomains: readonly string[],
-  characterLimit: number,
-): Promise<SourceExcerpt[]> {
-  if (!Array.isArray(pages)) return [];
-  const requested = new Set(requestedLinks);
-  const result: SourceExcerpt[] = [];
-  let remaining = characterLimit;
-  for (const page of pages.slice(0, MAX_PAGES)) {
-    if (
-      !page ||
-      typeof page.requestedUrl !== "string" ||
-      !requested.has(page.requestedUrl) ||
-      typeof page.url !== "string" ||
-      typeof page.title !== "string" ||
-      typeof page.locator !== "string" ||
-      typeof page.text !== "string"
-    ) {
-      continue;
-    }
-    const finalUrl = approvedUrl(page.url, approvedDomains)
-      ?? approvedContainedRedirectUrl(page.url, page.requestedUrl);
-    if (!finalUrl || !page.text.trim() || remaining <= 0) continue;
-    const text = page.text.slice(0, Math.min(MAX_EXCERPT_CHARACTERS, remaining));
-    if (!text.trim()) continue;
-    remaining -= text.length;
-    result.push({
-      id: `public-${result.length + 1}`,
-      kind: "employer_public",
-      title: page.title.slice(0, 300),
-      url: finalUrl,
-      locator: page.locator.slice(0, 300),
-      text,
-      contentHash: await sha256(text),
-    });
-  }
-  return result;
-}
-
-async function acceptToolPages(
-  pages: readonly ToolPublicPage[],
+async function acceptToolSources(
+  sources: unknown,
   characterLimit: number,
   reservedIds: ReadonlySet<string>,
 ): Promise<SourceExcerpt[]> {
-  if (!Array.isArray(pages)) return [];
+  if (!Array.isArray(sources)) return [];
   const result: SourceExcerpt[] = [];
   const seenIds = new Set(reservedIds);
   let remaining = characterLimit;
-  for (const page of pages.slice(0, MAX_PAGES)) {
+  for (const source of sources.slice(0, 20)) {
+    const url = httpsUrl(source?.url);
+    const sourceText = typeof source?.text === "string" ? source.text : source?.content;
     if (
-      !page ||
-      !isNonEmptyString(page.id) ||
-      page.id.length > 128 ||
-      seenIds.has(page.id) ||
-      typeof page.requestedUrl !== "string" ||
-      typeof page.url !== "string" ||
-      typeof page.title !== "string" ||
-      typeof page.locator !== "string" ||
-      typeof page.text !== "string"
+      !source ||
+      typeof source.id !== "string" ||
+      !isNonEmptyString(source.id) ||
+      source.id.length > 128 ||
+      seenIds.has(source.id) ||
+      !url ||
+      typeof sourceText !== "string" ||
+      (source.title !== undefined && typeof source.title !== "string")
     ) {
       continue;
     }
-    const finalUrl = approvedContainedRedirectUrl(page.url, page.requestedUrl);
-    if (!finalUrl || !page.text.trim() || remaining <= 0) continue;
-    const text = page.text.slice(0, Math.min(MAX_EXCERPT_CHARACTERS, remaining));
+    if (!sourceText.trim() || remaining <= 0) continue;
+    const text = sourceText.slice(0, Math.min(MAX_EXCERPT_CHARACTERS, remaining));
     if (!text.trim()) continue;
-    seenIds.add(page.id);
+    seenIds.add(source.id);
     remaining -= text.length;
     result.push({
-      id: page.id,
+      id: source.id,
       kind: "employer_public",
-      title: (page.title || new URL(finalUrl).hostname).slice(0, 300),
-      url: finalUrl,
-      locator: (page.locator || finalUrl).slice(0, 300),
+      title: (source.title || new URL(url).hostname).slice(0, 300),
+      url,
+      locator: url,
       text,
       contentHash: await sha256(text),
     });
@@ -1387,107 +1234,15 @@ function observationProvenance(
   };
 }
 
-function validateToolInput(
-  bundle: AgentBundle,
-  toolId: "public-discovery" | "public-reader",
-  input: PublicDiscoveryInput | PublicReadInput,
-): string | undefined {
-  const declaration = bundle.tools[toolId];
-  if (!declaration) return `Host tool '${toolId}' is missing from the bundle`;
-  return validateJsonValue(input, declaration.parameters);
-}
-
-function normalizeDomain(domain: unknown): string | undefined {
-  if (typeof domain !== "string" || domain.length > 253 || !domain.trim()) return undefined;
-  const candidate = domain.trim().toLowerCase();
-  if (candidate.includes("/") || candidate.includes("@") || candidate.includes(":")) return undefined;
-  let host: string;
-  try {
-    const parsed = new URL(`https://${candidate}`);
-    host = parsed.hostname.toLowerCase();
-    if (parsed.pathname !== "/" || parsed.search || parsed.hash || parsed.port) return undefined;
-  } catch {
-    return undefined;
-  }
-  if (!host || isIP(host) || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
-    return undefined;
-  }
-  if (
-    !host.includes(".") ||
-    host.split(".").some(
-      (label) =>
-        !label ||
-        label.length > 63 ||
-        !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
-    )
-  ) {
-    return undefined;
-  }
-  return host;
-}
-
-function approvedUrl(value: unknown, domains: readonly string[]): string | undefined {
+function httpsUrl(value: unknown): string | undefined {
   if (typeof value !== "string" || value.length > 2048) return undefined;
   try {
     const url = new URL(value);
-    const host = url.hostname.toLowerCase();
-    if (
-      url.protocol !== "https:" ||
-      url.username ||
-      url.password ||
-      (url.port && url.port !== "443") ||
-      isIP(host) ||
-      !domains.some((domain) => host === domain || host.endsWith(`.${domain}`))
-    ) {
-      return undefined;
-    }
+    if (url.protocol !== "https:" || url.username || url.password) return undefined;
     url.hash = "";
     return url.href;
   } catch {
     return undefined;
-  }
-}
-
-function publicHttpsUrl(value: unknown): URL | undefined {
-  if (typeof value !== "string" || value.length > 2048) return undefined;
-  try {
-    const url = new URL(value);
-    const host = normalizeDomain(url.hostname);
-    if (
-      !host ||
-      url.protocol !== "https:" ||
-      url.username ||
-      url.password ||
-      (url.port && url.port !== "443") ||
-      isIP(host)
-    ) {
-      return undefined;
-    }
-    url.hash = "";
-    return url;
-  } catch {
-    return undefined;
-  }
-}
-
-function approvedContainedRedirectUrl(finalValue: unknown, requestedValue: unknown): string | undefined {
-  const finalUrl = publicHttpsUrl(finalValue);
-  const requestedUrl = publicHttpsUrl(requestedValue);
-  if (!finalUrl || !requestedUrl) return undefined;
-  const finalHost = normalizeDomain(finalUrl.hostname);
-  const requestedHost = normalizeDomain(requestedUrl.hostname);
-  if (!finalHost || !requestedHost) return undefined;
-  if (finalHost === requestedHost) return finalUrl.href;
-  const finalDomain = getDomain(finalHost, { allowPrivateDomains: true });
-  const requestedDomain = getDomain(requestedHost, { allowPrivateDomains: true });
-  if (!finalDomain || !requestedDomain || finalDomain !== requestedDomain) return undefined;
-  return finalUrl.href;
-}
-
-function addLink(url: string, links: string[], seen: Set<string>): void {
-  if (links.length < MAX_LINKS && !seen.has(url)) {
-    links.push(url);
-    seen.add(url);
   }
 }
 

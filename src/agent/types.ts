@@ -7,7 +7,6 @@ export type AgentOperation =
 
 export type RoleId = "interviewer" | "coach";
 export type SkillId = "research" | "prepare" | "probe" | "observe" | "review";
-export type ToolId = "public-discovery" | "public-reader";
 
 export type AgentErrorCode =
   | "invalid_input"
@@ -72,7 +71,6 @@ export interface OperationAssetRef {
   skillId: SkillId;
   inputSchema: string;
   outputSchema: string;
-  tools: readonly ToolId[];
 }
 
 export interface AgentManifest {
@@ -81,7 +79,6 @@ export interface AgentManifest {
   roles: Readonly<Record<RoleId, string>>;
   skills: Readonly<Record<SkillId, string>>;
   schemas: Readonly<Record<string, string>>;
-  tools: Readonly<Record<ToolId, string>>;
   operations: Readonly<Record<AgentOperation, OperationAssetRef>>;
 }
 
@@ -89,7 +86,6 @@ export interface AgentRole {
   id: RoleId;
   name: string;
   description: string;
-  tools: readonly ToolId[];
   instructions: string;
   roleVersion: string;
 }
@@ -102,13 +98,6 @@ export interface AgentSkill {
   skillVersion: string;
 }
 
-export interface ToolFunctionDeclaration {
-  type: "function";
-  name: string;
-  description: string;
-  parameters: JsonSchema;
-}
-
 export interface AgentBundle {
   bundleVersion: string;
   revision: string;
@@ -118,7 +107,6 @@ export interface AgentBundle {
   schemas: Readonly<Record<string, JsonSchema>>;
   schemaVersions: Readonly<Record<AgentOperation, string>>;
   promptVersions: Readonly<Record<AgentOperation, string>>;
-  tools: Readonly<Record<ToolId, ToolFunctionDeclaration>>;
   files: Readonly<Record<string, string>>;
 }
 
@@ -140,7 +128,6 @@ export interface PublicInterviewContext {
 
 export interface PrepareInput {
   publicContext: PublicInterviewContext;
-  approvedDomains: readonly string[];
   evidenceRevision: string;
   level?: string;
   interviewType?: string;
@@ -152,39 +139,6 @@ export interface PrepareInput {
 }
 
 export type ResearchInput = PrepareInput;
-
-export interface PublicDiscoveryInput {
-  publicContext: PublicInterviewContext;
-  approvedDomains: readonly string[];
-  maxResults: number;
-}
-
-export interface PublicDiscoveryAdapter {
-  discover(input: PublicDiscoveryInput): Promise<readonly string[]>;
-}
-
-export interface PublicReadInput {
-  links: readonly { url: string }[];
-  maxPages: number;
-  maxTotalCharacters: number;
-  signal?: AbortSignal;
-}
-
-export interface PublicPage {
-  requestedUrl: string;
-  url: string;
-  title: string;
-  locator: string;
-  text: string;
-}
-
-export interface PublicReaderAdapter {
-  read(input: PublicReadInput): Promise<readonly PublicPage[]>;
-}
-
-export interface ToolPublicPage extends PublicPage {
-  id: string;
-}
 
 export interface ToolResearchRequest {
   operation: "research";
@@ -199,7 +153,6 @@ export interface ToolResearchRequest {
   correlation: OperationCorrelation;
   instructions: string;
   publicContext: PublicInterviewContext;
-  approvedDomains: readonly string[];
   publicLinks: readonly string[];
   privateExcerpts: readonly PrivateExcerpt[];
   evidenceRevision: string;
@@ -209,7 +162,7 @@ export interface ToolResearchRequest {
 export interface ToolResearchReply {
   outputText: string;
   providerVersion: string;
-  publicPages: readonly ToolPublicPage[];
+  sources: readonly SourceExcerpt[];
   warnings?: readonly AgentIssue[];
 }
 
@@ -223,8 +176,8 @@ export interface SourceExcerpt {
   id: string;
   kind: EvidenceKind;
   title: string;
-  url?: string;
   locator: string;
+  url?: string;
   text: string;
   contentHash: string;
 }
@@ -478,8 +431,6 @@ export interface ResponsesAdapter {
 
 export interface AgentAdapters {
   responses: ResponsesAdapter;
-  reader: PublicReaderAdapter;
-  discovery?: PublicDiscoveryAdapter;
   researchWithTools?: ToolResearchAdapter;
 }
 

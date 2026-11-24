@@ -21,7 +21,6 @@ function activity(
     target: coachTarget,
     category: 'skill',
     name: 'coach/ask-coach',
-    bundledSkills: ['dehedge', 'simple-english'],
     status,
     startedAt: 10,
     durationMs: status === 'running' ? null : 42,
@@ -65,75 +64,110 @@ describe('activity trace', () => {
     expect(emitted.map(({ status }) => status)).toEqual(['running', 'completed']);
     expect(emitted[1]).toMatchObject({
       category: 'local',
-      bundledSkills: [],
       meta: { coveredCount: 1, totalCount: 1 },
     });
   });
 
-  it('auto-expands while running or failed and shows Copilot-style labels, bundled skills, and error codes', () => {
-    const runningMarkup = renderToStaticMarkup(
-      <ActivityTrace
-        steps={[activity('running', { id: 'scope-1:0', category: 'tool', name: 'public-discovery', bundledSkills: [] })]}
-        label="Interview activity"
-      />,
-    );
-    expect(runningMarkup).toContain('aria-expanded="true"');
-    expect(runningMarkup).toContain('Running: Find public sources');
-    expect(runningMarkup).toContain('>Tool<');
-
-    const failedMarkup = renderToStaticMarkup(
+  it('renders collapsible reasoning and argument-based tool labels', () => {
+    const markup = renderToStaticMarkup(
       <ActivityTrace
         steps={[
-          activity('completed', { id: 'scope-1:0', durationMs: 120 }),
-          activity('failed', { id: 'scope-1:1', seq: 1 }),
+          activity('completed', {
+            id: 'scope-1:0',
+            category: 'reasoning',
+            name: 'thinking',
+            meta: { heading: 'Plan', body: 'Read the source before drafting.' },
+          }),
+          activity('completed', {
+            id: 'scope-1:1',
+            seq: 1,
+            category: 'tool',
+            name: 'web-fetch',
+            meta: { toolName: 'web_fetch', url: 'https://example.com/role' },
+          }),
         ]}
         label="Coach activity"
       />,
     );
-    expect(failedMarkup).toContain('aria-expanded="true"');
-    expect(failedMarkup).toContain('Failed · 2 steps');
-    expect(failedMarkup).toContain('Needs attention');
-    expect(failedMarkup).toContain('>Skill<');
-    expect(failedMarkup).toContain('+ dehedge');
-    expect(failedMarkup).toContain('+ simple-english');
-    expect(failedMarkup).toContain('Code: unavailable');
+
+    expect(markup).toContain('Plan');
+    expect(markup).toContain('Read the source before drafting.');
+    expect(markup).not.toContain('activity-trace__reasoning-item" open');
+    expect(markup).toContain('<details class="activity-trace__tools">');
+    expect(markup).toContain('Used 1 tools');
+    expect(markup).toContain('Fetching https://example.com/role');
+    expect(markup).not.toContain('Needs attention');
+    expect(markup).not.toContain('In progress');
+    expect(markup).not.toContain('Failed</span>');
+    expect(markup).not.toContain('dehedge');
+    expect(markup).not.toContain('simple-english');
   });
 
-  it('collapses settled traces by default and summarizes non-zero skill, tool, and local counts', () => {
-    const singleSkill = renderToStaticMarkup(
-      <ActivityTrace steps={[activity('completed', { durationMs: 1_200 })]} />,
+  it('auto-expands the active reasoning section and shows the active tool label', () => {
+    const markup = renderToStaticMarkup(
+      <ActivityTrace steps={[
+        activity('running', {
+          category: 'reasoning',
+          name: 'thinking',
+          meta: { heading: 'Evidence', body: 'Review the source.' },
+        }),
+        activity('running', {
+          id: 'scope-1:1',
+          seq: 1,
+          category: 'tool',
+          name: 'web-search',
+          meta: { toolName: 'web_search', query: 'product manager interview' },
+        }),
+        activity('failed', {
+          id: 'scope-1:2',
+          seq: 2,
+          category: 'tool',
+          name: 'web-fetch',
+          meta: { toolName: 'web_fetch', url: 'https://example.com', errorCode: 'source_unavailable' },
+        }),
+      ]} />,
     );
-    expect(singleSkill).toContain('aria-expanded="false"');
-    expect(singleSkill).toContain('Used 1 skill · 1.2 s');
-    expect(singleSkill).not.toContain('activity-trace__steps');
+    expect(markup).toContain('activity-trace__reasoning-item" open');
+    expect(markup).toContain('Searching &quot;product manager interview&quot;');
+    expect(markup).toContain('1 failed');
+    expect(markup).not.toContain('Used 3 tools');
+    expect(markup).toContain('activity-trace__spinner');
+  });
 
-    const mixedSkillsAndTool = renderToStaticMarkup(
-      <ActivityTrace
-        steps={[
-          activity('completed', { id: 'scope-1:0', category: 'skill', name: 'interviewer/research', durationMs: 1_400 }),
-          activity('completed', { id: 'scope-1:1', seq: 1, category: 'tool', name: 'read-packet', bundledSkills: [], durationMs: 400 }),
-          activity('completed', { id: 'scope-1:2', seq: 2, category: 'tool', name: 'web-search', bundledSkills: [], durationMs: 500 }),
-          activity('completed', { id: 'scope-1:3', seq: 3, category: 'skill', name: 'interviewer/prepare', durationMs: 1_100 }),
-        ]}
-      />,
-    );
-    expect(mixedSkillsAndTool).toContain('aria-expanded="false"');
-    expect(mixedSkillsAndTool).toContain('Used 2 skills, 2 tools · 3.4 s');
-
-    const localOnly = renderToStaticMarkup(
-      <ActivityTrace
-        steps={[
-          activity('completed', {
-            id: 'scope-2:0',
-            scopeId: 'scope-2',
-            category: 'local',
-            name: 'local-answer-score',
-            bundledSkills: [],
-            durationMs: 2,
-          }),
-        ]}
-      />,
-    );
-    expect(localOnly).toContain('Used 1 local step · 2 ms');
+  it('uses the required icons and labels for skills, file reads, searches, and decider', () => {
+    const steps: ActivityStep[] = [
+      activity('completed', {
+        id: 'scope-1:0',
+        category: 'tool',
+        name: 'skill-invocation',
+        meta: { toolName: 'skill', skillName: 'coach/observe' },
+      }),
+      activity('completed', {
+        id: 'scope-1:1',
+        seq: 1,
+        category: 'tool',
+        name: 'read-file',
+        meta: { toolName: 'view', fileName: 'packets/1-resume.txt' },
+      }),
+      activity('completed', {
+        id: 'scope-1:2',
+        seq: 2,
+        category: 'tool',
+        name: 'search-files',
+        meta: { toolName: 'grep', pattern: 'launch metrics' },
+      }),
+      activity('completed', {
+        id: 'scope-1:3',
+        seq: 3,
+        category: 'tool',
+        name: 'decider',
+        meta: { toolName: 'decider' },
+      }),
+    ];
+    const markup = renderToStaticMarkup(<ActivityTrace steps={steps} />);
+    expect(markup).toContain('Reading skill &#x27;coach/observe&#x27;');
+    expect(markup).toContain('Reading packets/1-resume.txt');
+    expect(markup).toContain('Searching packets for &quot;launch metrics&quot;');
+    expect(markup).toContain('Assessing rubric coverage with decider');
   });
 });

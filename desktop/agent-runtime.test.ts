@@ -7,9 +7,9 @@ import { AgentAdapterError, type ResponsesAdapter, type ResponsesRequest, type S
 import { AgentAssetStore } from './agent-assets';
 import { AgentRuntime } from './agent-runtime';
 import { createFixtureAgentAdapters, createFixtureResponsesAdapter } from './fixture-responses';
+import { createActivityRecorder } from './activity';
 
 const defaultRoot = path.resolve('agent-assets');
-const reader = { read: async () => [] };
 const providerSettings = {
   responsesEndpoint: '',
   responsesDeployment: '',
@@ -27,7 +27,6 @@ function request(interviewId: string, questionCount = 2) {
   return {
     interviewId,
     publicContext: { company: 'Example', role: 'Product manager' },
-    approvedDomains: [],
     interviewType: 'Behavioral interview',
     brief: '',
     questionCount,
@@ -100,7 +99,7 @@ async function setupRuntime(options: {
   await store.initialize();
   const fixture = createFixtureResponsesAdapter();
   const adapters = {
-    ...createFixtureAgentAdapters(reader),
+    ...createFixtureAgentAdapters(),
     responses: options.responses ?? fixture,
   };
   return {
@@ -112,7 +111,87 @@ async function setupRuntime(options: {
 }
 
 describe('agent runtime acceptance', () => {
-  it('sends the licensed finishing skill for all operations and preserves protected output fields', async () => {
+  it('routes each later operation through its current activity recorder', async () => {
+    const root = path.resolve('desktop', `.test-operation-activities-${randomUUID()}`);
+    const store = new AgentAssetStore(defaultRoot, path.join(root, 'profile'));
+    await store.initialize();
+    const baseAdapters = createFixtureAgentAdapters();
+    const runtime = new AgentRuntime(store, (_request, activities) => ({
+      adapters: {
+        ...baseAdapters,
+        responses: {
+          create: async (input) => {
+            const details = JSON.parse(input.input) as { previousQuestions?: unknown[] };
+            if (input.operation !== 'prepare' || details.previousQuestions?.length) {
+              activities?.start('tool', 'decider').complete();
+            }
+            return baseAdapters.responses.create(input);
+          },
+        },
+      },
+      backend: 'fixture',
+    }), 'fixture');
+    try {
+      const prepareActivities = createActivityRecorder({ kind: 'prepare', interviewId: 'activity-routing' });
+      const prepared = await runtime.prepare(request('activity-routing'), prepareActivities);
+      expect(prepareActivities.snapshot().some(({ name }) => name === 'decider')).toBe(false);
+
+      const turnActivities = createActivityRecorder({
+        kind: 'turn',
+        interviewId: prepared.interviewId,
+        turnId: 'activity-turn',
+      });
+      await runtime.submitTurn(
+        submittedTurn(prepared, 0, 'activity-turn', 'activity-answer'),
+        turnActivities,
+      );
+      expect(turnActivities.snapshot().some(({ name }) => name === 'decider')).toBe(true);
+
+      const prefetchActivities = createActivityRecorder({
+        kind: 'prefetch',
+        interviewId: prepared.interviewId,
+        sequence: 1,
+      });
+      const prefetched = await runtime.prefetch(
+        prefetchRequest(prepared, prepared.questions[0].id, 1),
+        prefetchActivities,
+      );
+      expect(prefetched.status).toBe('completed');
+      expect(prefetchActivities.snapshot().some(({ name }) => name === 'decider')).toBe(true);
+
+      const reviewActivities = createActivityRecorder({ kind: 'review', interviewId: prepared.interviewId });
+      await runtime.review({
+        interviewId: prepared.interviewId,
+        bundleRevision: prepared.bundleRevision,
+        evidenceRevision: prepared.evidenceRevision,
+        rubricVersion: prepared.rubricVersion,
+      }, reviewActivities);
+      expect(reviewActivities.snapshot().some(({ name }) => name === 'decider')).toBe(true);
+
+      const askActivities = createActivityRecorder({
+        kind: 'askCoach',
+        interviewId: prepared.interviewId,
+        requestId: 'activity-ask',
+      });
+      const question = prepared.questions[0];
+      await runtime.askCoach({
+        interviewId: prepared.interviewId,
+        requestId: 'activity-ask',
+        bundleRevision: prepared.bundleRevision,
+        evidenceRevision: prepared.evidenceRevision,
+        rubricVersion: prepared.rubricVersion,
+        question: { id: question.id, text: question.text },
+        rubric: question.anchors,
+        message: 'How much detail should I include?',
+      }, askActivities);
+      expect(askActivities.snapshot().some(({ name }) => name === 'decider')).toBe(true);
+    } finally {
+      runtime.closeInterview('activity-routing');
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('sends the licensed finishing skill for model-backed operations and preserves protected output fields', async () => {
     const prompts: ResponsesRequest[] = [];
     const fixture = createFixtureResponsesAdapter();
     const responses: ResponsesAdapter = {
@@ -131,7 +210,6 @@ describe('agent runtime acceptance', () => {
     try {
       const prepared = await runtime.prepare({
         ...request('finishing-skills', 2),
-        approvedDomains: ['example.com'],
       });
       expect(prepared.questions).toHaveLength(1);
       expect(prepared.questions[0].id).toBe('project-led');
@@ -155,7 +233,6 @@ describe('agent runtime acceptance', () => {
       expect(reviewed).not.toBeNull();
 
       expect(new Set(prompts.map(({ operation }) => operation))).toEqual(new Set([
-        'research',
         'prepare',
         'proposeProbe',
         'observe',
@@ -222,7 +299,6 @@ describe('agent runtime acceptance', () => {
 
       const prepared = await runtime.prepare({
         ...request('legacy-profile'),
-        approvedDomains: ['example.com'],
       });
       expect(prepared.questions).toHaveLength(1);
       expect(prepared.sourceStatus).toBe('general_only');

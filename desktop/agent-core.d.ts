@@ -10,6 +10,8 @@ export declare class AgentAdapterError extends Error {
 
 export declare function createAgent(adapters: AgentAdapters, bundle: AgentBundle): InterviewAgent;
 export declare function loadAgentBundle(directory: string): Promise<AgentBundle>;
+export declare const MAX_EXCERPT_CHARACTERS: number;
+export declare const MAX_TOTAL_CHARACTERS: number;
 export declare function recoverCanonicalQuote(sourceText: string, quote: string): string | undefined;
 export declare function resolveJsonSchema(schema: JsonSchema): JsonSchema;
 export declare function validateJsonValue(value: unknown, schema: JsonSchema, path?: string): string | undefined;

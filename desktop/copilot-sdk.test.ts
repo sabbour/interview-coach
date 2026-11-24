@@ -1,87 +1,490 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
-import os from 'node:os';
+import { promises as fs } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentAssetStore } from './agent-assets';
-import { AgentRuntime } from './agent-runtime';
+import { describe, expect, it, vi } from 'vitest';
+import type { CopilotSession, PermissionRequest, SessionEvent } from '@github/copilot-sdk';
 import { createActivityRecorder } from './activity';
 import {
-  CopilotSdkRuntime,
   FoundryCopilotRequestHandler,
+  CopilotSdkRuntime,
+  attachActivityBridge,
   containsPrivatePacketChunk,
   convertResponsesJsonToSseStream,
+  limitResearchSources,
+  parseReasoningSummary,
   resolveCopilotRuntimeCliPath,
+  sanitizeUrlForPrompt,
 } from './copilot-sdk';
-import type { PublicReaderAdapter } from '@agent-core';
-
-const tempDirs: string[] = [];
-const activeRuntimes: CopilotSdkRuntime[] = [];
-
-async function makeTempDir(prefix: string) {
-  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(async () => {
-  while (activeRuntimes.length > 0) {
-    const runtime = activeRuntimes.pop();
-    await runtime?.close();
-  }
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
-});
 
 describe('Copilot SDK helpers and transport invariants', () => {
   it('blocks verbatim private packet chunks while allowing public search terms', () => {
     const privateTexts = [
       'Led migration of distributed billing ledger across fourteen global regions with zero downtime.',
     ];
-    expect(
-      containsPrivatePacketChunk('Contoso Senior Engineer system design interview', privateTexts, 4),
-    ).toBe(false);
-    expect(
-      containsPrivatePacketChunk('distributed billing ledger across', privateTexts, 4),
-    ).toBe(true);
+    expect(containsPrivatePacketChunk('Contoso Senior Engineer system design interview', privateTexts, 4)).toBe(false);
+    expect(containsPrivatePacketChunk('distributed billing ledger across', privateTexts, 4)).toBe(true);
   });
 
-  it('resolves unpacked copilot-runtime path for packaged builds and rejects missing prebuilds', async () => {
+  it('keeps functional URL queries and clips public evidence to the shared budget', () => {
+    expect(sanitizeUrlForPrompt('https://user:pass@example.com/role?view=public#summary'))
+      .toBe('https://example.com/role?view=public');
+
+    const sources = ['a', 'b', 'c'].map((id) => ({
+      id,
+      kind: 'employer_public' as const,
+      title: id,
+      locator: `https://${id}.example.com`,
+      url: `https://${id}.example.com`,
+      text: id.repeat(12_100),
+      contentHash: 'stale',
+    }));
+    const retained = limitResearchSources(sources, [
+      { id: 'private', label: 'Packet', locator: 'packet.txt', text: '12345' },
+    ]);
+
+    expect(retained.map(({ text }) => text.length)).toEqual([12_000, 11_995]);
+    expect(retained.reduce((total, source) => total + source.text.length, 0) + 5).toBe(24_000);
+    for (const source of retained) {
+      expect(source.contentHash).toBe(createHash('sha256').update(source.text).digest('hex'));
+    }
+  });
+
+  it('splits reasoning summaries into headings and uses Thinking as the fallback', () => {
+    expect(parseReasoningSummary('**Plan**\nRead the source.\n\n**Evidence**\nCompare the claim.')).toEqual([
+      { heading: 'Plan', body: 'Read the source.' },
+      { heading: 'Evidence', body: 'Compare the claim.' },
+    ]);
+    expect(parseReasoningSummary('Review the source.')).toEqual([
+      { heading: 'Thinking', body: 'Review the source.' },
+    ]);
+  });
+
+  it('keeps streamed reasoning sections stable and deduplicates SDK and transport events', () => {
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+    } as unknown as CopilotSession;
+    const recorder = createActivityRecorder({ kind: 'turn', interviewId: 'interview-1', turnId: 'turn-1' });
+    const sessionContext: { onReasoning?: (id: string, text: string, complete: boolean) => void } = {};
+    const bridge = attachActivityBridge(session, recorder, undefined, sessionContext as never);
+
+    sessionContext.onReasoning?.('transport-1', '**Plan**\nRead', false);
+    listeners[0]({
+      type: 'assistant.reasoning_delta',
+      data: { reasoningId: 'sdk-1', deltaContent: '**Plan**\nRead' },
+    } as SessionEvent);
+    listeners[0]({
+      type: 'assistant.reasoning_delta',
+      data: { reasoningId: 'sdk-1', deltaContent: ' the source.\n\n**Evidence**\nCompare the claim.' },
+    } as SessionEvent);
+    const streamed = recorder.snapshot();
+    expect(streamed).toHaveLength(2);
+    expect(streamed.map(({ status }) => status)).toEqual(['completed', 'running']);
+    const ids = streamed.map(({ id }) => id);
+
+    const completeText = '**Plan**\nRead the source.\n\n**Evidence**\nCompare the claim.';
+    sessionContext.onReasoning?.('transport-1', completeText, true);
+    listeners[0]({
+      type: 'assistant.reasoning',
+      data: { reasoningId: 'sdk-1', content: completeText },
+    } as SessionEvent);
+    expect(recorder.snapshot()).toHaveLength(2);
+    expect(recorder.snapshot().map(({ id }) => id)).toEqual(ids);
+    expect(recorder.snapshot().map(({ status }) => status)).toEqual(['completed', 'completed']);
+    bridge.dispose();
+  });
+
+  it('keeps completed reasoning separate and finalizes incomplete sections on dispose', () => {
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+    } as unknown as CopilotSession;
+    const recorder = createActivityRecorder({ kind: 'turn', interviewId: 'interview-1', turnId: 'turn-2' });
+    const sessionContext: { onReasoning?: (id: string, text: string, complete: boolean) => void } = {};
+    const bridge = attachActivityBridge(session, recorder, undefined, sessionContext as never);
+
+    sessionContext.onReasoning?.('transport-done', '**Plan**\nSame prefix', true);
+    listeners[0]({
+      type: 'assistant.reasoning_delta',
+      data: { reasoningId: 'sdk-new', deltaContent: '**Plan**\nSame prefix' },
+    } as SessionEvent);
+    expect(recorder.snapshot()).toHaveLength(2);
+    expect(recorder.snapshot().map(({ status }) => status)).toEqual(['completed', 'running']);
+
+    bridge.dispose('deadline');
+    expect(recorder.snapshot().map(({ status, meta }) => ({ status, errorCode: meta?.errorCode }))).toEqual([
+      { status: 'completed', errorCode: undefined },
+      { status: 'failed', errorCode: 'deadline' },
+    ]);
+  });
+
+  it('completes active reasoning when a session ends without an error', () => {
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+    } as unknown as CopilotSession;
+    const recorder = createActivityRecorder({ kind: 'review', interviewId: 'interview-1' });
+    const sessionContext: { onReasoning?: (id: string, text: string, complete: boolean) => void } = {};
+    const bridge = attachActivityBridge(session, recorder, undefined, sessionContext as never);
+
+    sessionContext.onReasoning?.('transport-active', '**Plan**\nReview the answer.', false);
+    bridge.dispose();
+    expect(recorder.snapshot()).toMatchObject([
+      { status: 'completed', meta: { heading: 'Plan', body: 'Review the answer.' } },
+    ]);
+  });
+
+  it('reports only web-fetch results as read or unreadable URLs', () => {
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+    } as unknown as CopilotSession;
+    const statuses: [string, boolean][] = [];
+    const bridge = attachActivityBridge(
+      session,
+      undefined,
+      undefined,
+      undefined,
+      (url, success) => statuses.push([url, success]),
+    );
+    const emit = (event: unknown) => listeners[0](event as SessionEvent);
+    emit({
+      type: 'tool.execution_start',
+      data: { toolCallId: 'fetch-ok', toolName: 'web_fetch', arguments: { url: 'https://example.com/read' } },
+    });
+    emit({ type: 'tool.execution_complete', data: { toolCallId: 'fetch-ok', success: true } });
+    emit({
+      type: 'tool.execution_start',
+      data: { toolCallId: 'fetch-fail', toolName: 'web_fetch', arguments: { url: 'https://example.com/fail' } },
+    });
+    emit({ type: 'tool.execution_complete', data: { toolCallId: 'fetch-fail', success: false } });
+    emit({
+      type: 'tool.execution_start',
+      data: { toolCallId: 'search', toolName: 'web_search', arguments: { query: 'example' } },
+    });
+    emit({ type: 'tool.execution_complete', data: { toolCallId: 'search', success: true } });
+    emit({
+      type: 'tool.execution_start',
+      data: { toolCallId: 'fetch-interrupted', toolName: 'web_fetch', arguments: { url: 'https://example.com/interrupted' } },
+    });
+    bridge.dispose();
+
+    expect(statuses).toEqual([
+      ['https://example.com/read', true],
+      ['https://example.com/fail', false],
+      ['https://example.com/interrupted', false],
+    ]);
+  });
+
+  it('uses successful web fetches for Setup source status', async () => {
+    const userDataPath = path.resolve('desktop', `.test-setup-sources-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    const emit = (event: unknown) => listeners[0](event as SessionEvent);
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+      sendAndWait: async () => {
+        for (const [toolCallId, toolName, url, success] of [
+          ['fetch-ok', 'web_fetch', 'https://example.com/read?token=secret', true],
+          ['fetch-fail', 'web_fetch', 'https://example.com/fail?token=secret', false],
+          ['search-only', 'web_search', 'https://example.com/discovered', true],
+        ] as const) {
+          emit({
+            type: 'tool.execution_start',
+            data: {
+              toolCallId,
+              toolName,
+              arguments: toolName === 'web_fetch' ? { url } : { query: 'example' },
+            },
+          });
+          emit({ type: 'tool.execution_complete', data: { toolCallId, success } });
+        }
+        return {
+          data: {
+            content: JSON.stringify({
+              kind: 'question',
+              message: 'Which role do you want to practice?',
+              choices: ['Product manager'],
+              optional: false,
+              role: '',
+              interviewType: '',
+            }),
+          },
+        };
+      },
+      disconnect: async () => {},
+    };
+    const client = {
+      createSession: vi.fn(async () => session),
+      deleteSession: vi.fn(async () => []),
+    };
+    (runtime as unknown as { ensureClient: () => Promise<unknown> }).ensureClient = async () => client;
+
+    try {
+      const result = await runtime.runSetupTurn({
+        messages: [{ role: 'user', text: 'Help me set up practice.' }],
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'model',
+        apiKey: 'key',
+      } as never);
+      expect(result.sources).toEqual({
+        readUrls: ['example.com/read'],
+        unreadableUrls: ['example.com/fail'],
+        packetNames: [],
+      });
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('records each skill once, retains tool arguments, and excludes submit validators', () => {
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+    } as unknown as CopilotSession;
+    const recorder = createActivityRecorder({ kind: 'prepare', interviewId: 'interview-1' });
+    const bridge = attachActivityBridge(session, recorder);
+    const emit = (event: unknown) => listeners[0](event as SessionEvent);
+
+    emit({
+      type: 'tool.execution_start',
+      data: { toolCallId: 'skill-call', toolName: 'skill', arguments: { name: 'dehedge' } },
+    });
+    emit({
+      type: 'skill.invoked',
+      data: { name: 'dehedge', content: '', path: '' },
+    });
+    emit({
+      type: 'tool.execution_complete',
+      data: { toolCallId: 'skill-call', success: true },
+    });
+    emit({
+      type: 'skill.invoked',
+      data: { name: 'coach/observe', content: '', path: '' },
+    });
+    emit({
+      type: 'skill.invoked',
+      data: { name: 'coach/observe', content: '', path: '' },
+    });
+    emit({
+      type: 'tool.execution_start',
+      data: { toolCallId: 'fetch-call', toolName: 'web_fetch', arguments: { url: 'https://example.com' } },
+    });
+    emit({
+      type: 'tool.execution_complete',
+      data: { toolCallId: 'fetch-call', success: true },
+    });
+    emit({
+      type: 'tool.execution_start',
+      data: { toolCallId: 'submit-call', toolName: 'submit_probe', arguments: {} },
+    });
+
+    expect(recorder.snapshot()).toHaveLength(3);
+    expect(recorder.snapshot()).toMatchObject([
+      { category: 'tool', name: 'skill-invocation', meta: { toolName: 'skill', skillName: 'dehedge' } },
+      { category: 'tool', name: 'skill-invocation', meta: { toolName: 'skill', skillName: 'coach/observe' } },
+      { category: 'tool', name: 'web-fetch', meta: { toolName: 'web_fetch', url: 'https://example.com' } },
+    ]);
+    bridge.dispose();
+  });
+
+  it('approves only skills, HTTPS URLs, and reads inside packet or skill directories', async () => {
+    const assetRoot = path.join(process.cwd(), 'agent-assets');
+    const packetDirectory = path.join(assetRoot, 'agents');
+    const runtime = new CopilotSdkRuntime({
+      userDataPath: path.join(process.cwd(), 'runtime-test-data'),
+      assetRoot,
+    });
+    const config = (runtime as unknown as {
+      buildByokSessionConfig: (params: never) => { onPermissionRequest?: (
+        request: PermissionRequest,
+        invocation: { sessionId: string },
+      ) => Promise<{ kind: string }>; skillDirectories?: string[]; reasoningSummary?: string;
+      streaming?: boolean; availableTools?: { toArray: () => string[] };
+    };
+    }).buildByokSessionConfig({
+      sessionId: 'permission-test',
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'model',
+      apiKey: 'key',
+      maxOutputTokens: 4096,
+      systemPrompt: '',
+      tools: [],
+      packetDirectory,
+      workingDirectory: packetDirectory,
+    } as never);
+    expect(config.reasoningSummary).toBe('detailed');
+    expect(config.streaming).toBe(true);
+    expect(config.skillDirectories).toEqual([
+      path.join(assetRoot, 'skills'),
+      path.join(assetRoot, 'finishing-skills'),
+    ]);
+    expect(config.availableTools!.toArray().some((name) => name.includes('web_search'))).toBe(false);
+    const decide = config.onPermissionRequest!;
+    const invocation = { sessionId: 'permission-test' };
+    const result = async (request: unknown) => decide(request as PermissionRequest, invocation);
+
+    expect(await result({ kind: 'custom-tool', toolName: 'skill', toolDescription: 'Load skill' }))
+      .toEqual({ kind: 'approve-once' });
+    expect(await result({ kind: 'url', url: 'https://example.com:8443/path', intention: 'Fetch page' }))
+      .toEqual({ kind: 'approve-once' });
+    expect(await result({ kind: 'url', url: 'http://example.com', intention: 'Fetch page' }))
+      .toMatchObject({ kind: 'reject' });
+    expect(await result({ kind: 'read', path: path.join(packetDirectory, 'coach.agent.md'), intention: 'Read packet' }))
+      .toEqual({ kind: 'approve-once' });
+    expect(await result({
+      kind: 'read',
+      path: path.join(assetRoot, 'skills'),
+      intention: 'Read skill',
+    })).toEqual({ kind: 'approve-once' });
+    expect(await result({
+      kind: 'read',
+      path: path.join(assetRoot, 'finishing-skills'),
+      intention: 'Read skill',
+    })).toEqual({ kind: 'approve-once' });
+    expect(await result({ kind: 'read', path: path.join(assetRoot, 'README.md'), intention: 'Read outside scope' }))
+      .toMatchObject({ kind: 'reject' });
+    expect(await result({
+      kind: 'read',
+      path: path.join(packetDirectory, 'coach.agent.md'),
+      resolvedPath: path.join(assetRoot, 'README.md'),
+      intention: 'Read redirected outside scope',
+    })).toMatchObject({ kind: 'reject' });
+    expect(await result({ kind: 'custom-tool', toolName: 'other', toolDescription: 'Other tool' }))
+      .toMatchObject({ kind: 'reject' });
+    expect(await result({
+      kind: 'shell',
+      canOfferSessionApproval: false,
+      commands: [],
+      fullCommandText: 'echo blocked',
+      hasWriteFileRedirection: false,
+      intention: 'Run shell',
+      possiblePaths: [],
+      possibleUrls: [],
+    })).toMatchObject({ kind: 'reject' });
+    expect(await result({
+      kind: 'write',
+      canOfferSessionApproval: false,
+      diff: '',
+      fileName: path.join(packetDirectory, 'output.txt'),
+      intention: 'Write file',
+    })).toMatchObject({ kind: 'reject' });
+  });
+
+  it('removes materialized packet files when an operation fails to create its session', async () => {
+    const userDataPath = path.join(process.cwd(), 'runtime-test-data');
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const internals = runtime as unknown as {
+      ensureClient: () => Promise<unknown>;
+      materializePackets: (sessionId: string, packets: readonly never[]) => Promise<string>;
+      runStructuredOperation: (input: never, options: never) => Promise<unknown>;
+    };
+    const directories: string[] = [];
+    const materialize = internals.materializePackets.bind(runtime);
+    internals.materializePackets = async (sessionId, packets) => {
+      const directory = await materialize(sessionId, packets);
+      directories.push(directory);
+      return directory;
+    };
+    const client = {
+      createSession: vi.fn(async () => { throw new Error('Session creation failed.'); }),
+      deleteSession: vi.fn(async () => []),
+    };
+    internals.ensureClient = async () => client;
+
+    try {
+      await expect(internals.runStructuredOperation({
+        operation: 'observe',
+        roleId: 'coach',
+        skillId: 'coach/observe',
+        instructions: '',
+        input: 'Assess this answer.',
+        maxOutputTokens: 4096,
+        text: { format: { schema: { type: 'object', properties: {} } } },
+      } as never, {
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'test-deployment',
+        apiKey: 'test-key',
+      } as never)).rejects.toThrow('Session creation failed.');
+      expect(directories).toHaveLength(1);
+      await expect(fs.access(directories[0])).rejects.toThrow();
+      expect(client.deleteSession).toHaveBeenCalledTimes(1);
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('loads structured-operation skills from the pinned bundle snapshot', async () => {
+    const userDataPath = path.resolve('desktop', `.test-pinned-skills-${randomUUID()}`);
+    const assetRoot = path.join(userDataPath, 'profile');
+    const revision = 'a'.repeat(64);
+    const snapshotRoot = path.join(userDataPath, 'agent-snapshots', revision);
+    await fs.mkdir(path.join(snapshotRoot, 'skills'), { recursive: true });
+    await fs.mkdir(path.join(snapshotRoot, 'finishing-skills'), { recursive: true });
+    const runtime = new CopilotSdkRuntime({ userDataPath, assetRoot });
+    const internals = runtime as unknown as {
+      ensureClient: () => Promise<unknown>;
+      runStructuredOperation: (input: never, options: never) => Promise<unknown>;
+    };
+    let sessionConfig: { skillDirectories?: string[] } | undefined;
+    const client = {
+      createSession: vi.fn(async (config: { skillDirectories?: string[] }) => {
+        sessionConfig = config;
+        throw new Error('Session creation failed.');
+      }),
+      deleteSession: vi.fn(async () => []),
+    };
+    internals.ensureClient = async () => client;
+
+    try {
+      await expect(internals.runStructuredOperation({
+        operation: 'observe',
+        roleId: 'coach',
+        skillId: 'observe',
+        bundleRevision: revision,
+        instructions: '',
+        input: 'Assess this answer.',
+        maxOutputTokens: 4096,
+        text: { format: { schema: { type: 'object', properties: {} } } },
+      } as never, {
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'test-deployment',
+        apiKey: 'test-key',
+      } as never)).rejects.toThrow('Session creation failed.');
+      expect(sessionConfig?.skillDirectories).toEqual([
+        path.join(snapshotRoot, 'skills'),
+        path.join(snapshotRoot, 'finishing-skills'),
+      ]);
+      expect(sessionConfig?.skillDirectories).not.toContain(path.join(assetRoot, 'skills'));
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves unpacked runtime paths only for packaged builds', () => {
     expect(resolveCopilotRuntimeCliPath({ packaged: false })).toBeUndefined();
     expect(() => resolveCopilotRuntimeCliPath({ packaged: true })).toThrow(/resourcesPath/);
-
-    const fakeResources = await makeTempDir('ic-sdk-resources-');
-    expect(() => resolveCopilotRuntimeCliPath({
-      packaged: true,
-      resourcesPath: fakeResources,
-      platform: 'win32',
-      arch: 'arm64',
-    })).toThrow(/Unpacked Copilot runtime was not found/);
-
-    const prebuildDir = path.join(
-      fakeResources,
-      'app.asar.unpacked',
-      'node_modules',
-      '@github',
-      'copilot-sdk-win32-arm64',
-      'prebuilds',
-      'win32-arm64',
-    );
-    await mkdir(prebuildDir, { recursive: true });
-    const exePath = path.join(prebuildDir, 'copilot-runtime.exe');
-    await writeFile(exePath, 'stub');
-    await writeFile(path.join(prebuildDir, 'runtime.node'), 'stub');
-
-    expect(resolveCopilotRuntimeCliPath({
-      packaged: true,
-      resourcesPath: fakeResources,
-      platform: 'win32',
-      arch: 'arm64',
-    })).toBe(exePath);
   });
 
-  it('rejects unregistered sessions in FoundryCopilotRequestHandler and converts JSON to SSE', async () => {
+  it('rejects unregistered sessions and converts function and reasoning output to SSE', async () => {
     const handler = new FoundryCopilotRequestHandler();
     const res = await (handler as unknown as {
       sendRequest: (req: Request, ctx: { sessionId?: string }) => Promise<Response>;
@@ -94,675 +497,80 @@ describe('Copilot SDK helpers and transport invariants', () => {
     );
     expect(res.status).toBe(403);
 
-    const sseStream = convertResponsesJsonToSseStream({
+    const stream = convertResponsesJsonToSseStream({
       id: 'resp_1',
       status: 'completed',
-      output: [{
-        id: 'fc_1',
-        type: 'function_call',
-        call_id: 'call_1',
-        name: 'submit_probe',
-        arguments: '{"followUp":null}',
-      }],
+      output: [
+        {
+          id: 'reasoning_1',
+          type: 'reasoning',
+          summary: [{ type: 'summary_text', text: '**Plan**\\nCheck the evidence.' }],
+        },
+        {
+          id: 'fc_1',
+          type: 'function_call',
+          call_id: 'call_1',
+          name: 'submit_probe',
+          arguments: '{"followUp":null}',
+        },
+      ],
     }, 'gpt-6.2-sol');
-    const sseText = await new Response(sseStream).text();
+    const sseText = await new Response(stream).text();
     expect(sseText).toContain('event: response.created');
+    expect(sseText).toContain('event: response.reasoning_summary_text.delta');
     expect(sseText).toContain('event: response.function_call_arguments.done');
     expect(sseText).toContain('event: response.completed');
   });
-});
 
-describe('CopilotSdkRuntime with real copilot-runtime', () => {
-  it('executes setup tools, blocks private packet leaks, emits SessionEvent steps, and reuses conversationId', async () => {
-    const userDataPath = await makeTempDir('ic-sdk-setup-');
-    const reader: PublicReaderAdapter = {
-      read: async ({ links }) => links.map(({ url }) => ({
-        requestedUrl: url,
-        url,
-        title: 'Contoso Principal Engineer',
-        locator: url,
-        text: 'Contoso Principal Engineer owning distributed storage architecture and reliability.',
-      })),
-    };
-    const runtime = new CopilotSdkRuntime({ userDataPath, reader });
-    activeRuntimes.push(runtime);
-
-    const requestBodies: Record<string, unknown>[] = [];
-    const readUrlsByAdapter: string[] = [];
-    let turnStep = 0;
-
-    const trackedReader: PublicReaderAdapter = {
-      read: async (req) => {
-        for (const link of req.links) readUrlsByAdapter.push(link.url);
-        return reader.read(req);
-      },
-    };
-
-    const mockFetch: typeof globalThis.fetch = async (url, init) => {
-      expect(String(url)).toBe('https://contoso.services.ai.azure.com/openai/v1/responses');
-      expect(init?.redirect).toBe('error');
-      const headers = new Headers(init?.headers);
-      expect(headers.get('api-key')).toBe('secret-foundry-key');
-      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      requestBodies.push(body);
-      expect(body.store).toBe(false);
-      expect(JSON.stringify(body.input)).not.toContain('ref=secret');
-
-      // Web search sub-call uses tool_choice: 'required' and tools: [{ type: 'web_search' }]
-      const tools = Array.isArray(body.tools) ? body.tools as Record<string, unknown>[] : [];
-      if (tools.some((tool) => tool.type === 'web_search')) {
+  it('adds reasoning summaries, retries one rejected request, and caches deployments without reasoning support', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const onReasoning = vi.fn();
+    const handler = new FoundryCopilotRequestHandler();
+    handler.registerSession('session-1', {
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'test-deployment',
+      apiKey: 'test-key',
+      minOutputTokens: 4096,
+      deadlineMs: 10_000,
+      reasoningEffort: 'low',
+      onReasoning,
+      fetch: vi.fn(async (_input, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        if (bodies.length === 1) return new Response('unsupported reasoning', { status: 400 });
         return new Response(JSON.stringify({
-          id: 'resp_ws',
           status: 'completed',
           output: [{
-            type: 'web_search_call',
-            action: { sources: [{ url: 'https://careers.contoso.com/jobs/principal-engineer' }] },
+            id: 'reasoning-json',
+            type: 'reasoning',
+            summary: [{ type: 'summary_text', text: '**Check**\nReview the claim.' }],
           }],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-
-      const toolNames = tools.map((tool) => String(tool.name ?? '')).sort();
-      expect(toolNames).toEqual(['public_reader', 'read_packet', 'submit_setup_reply', 'web_search']);
-
-      turnStep += 1;
-      if (turnStep === 1) {
-        // Call read_packet + leaked web_search (must be blocked)
-        return new Response(JSON.stringify({
-          id: 'resp_1',
-          status: 'completed',
-          output: [
-            {
-              id: 'fc_pkt',
-              type: 'function_call',
-              call_id: 'call_pkt',
-              name: 'read_packet',
-              arguments: JSON.stringify({ packetId: 'pkt-1' }),
-            },
-            {
-              id: 'fc_leak',
-              type: 'function_call',
-              call_id: 'call_leak',
-              name: 'web_search',
-              arguments: JSON.stringify({
-                query: 'built internalconsensus raft storage engine for contoso',
-              }),
-            },
-          ],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-
-      if (turnStep === 2) {
-        // Verify leak was blocked in function_call_output, then run clean web_search + public_reader
-        const serializedInput = JSON.stringify(body.input);
-        expect(serializedInput).toContain('Query blocked because it contains verbatim text from a private packet.');
-        return new Response(JSON.stringify({
-          id: 'resp_2',
-          status: 'completed',
-          output: [
-            {
-              id: 'fc_ws',
-              type: 'function_call',
-              call_id: 'call_ws',
-              name: 'web_search',
-              arguments: JSON.stringify({ query: 'Contoso Principal Engineer system design interview' }),
-            },
-            {
-              id: 'fc_pub',
-              type: 'function_call',
-              call_id: 'call_pub',
-              name: 'public_reader',
-              arguments: JSON.stringify({ urls: ['https://careers.contoso.com/jobs/principal-engineer'] }),
-            },
-          ],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-
-      if (turnStep === 3) {
-        // Invalid submit_setup_reply (plan with empty interviewType) -> self-correction stay-in-loop
-        return new Response(JSON.stringify({
-          id: 'resp_3',
-          status: 'completed',
-          output: [{
-            id: 'fc_bad_sub',
-            type: 'function_call',
-            call_id: 'call_bad_sub',
-            name: 'submit_setup_reply',
-            arguments: JSON.stringify({
-              kind: 'plan',
-              message: 'Invalid plan missing interviewType.',
-              choices: [],
-              optional: false,
-              role: 'Principal engineer',
-              interviewType: '',
-            }),
-          }],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-
-      if (turnStep === 4) {
-        // Valid question reply completes Turn 1 via terminal tool
-        return new Response(JSON.stringify({
-          id: 'resp_4',
-          status: 'completed',
-          output: [{
-            id: 'fc_ok_sub',
-            type: 'function_call',
-            call_id: 'call_ok_sub',
-            name: 'submit_setup_reply',
-            arguments: JSON.stringify({
-              kind: 'question',
-              message: 'Which interview format should we practice?',
-              choices: ['System design', 'Behavioral'],
-              optional: false,
-              role: '',
-              interviewType: '',
-            }),
-          }],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-
-      // Turn 2 incremental continuation on same conversationId
-      const turn2Input = JSON.stringify(body.input);
-      expect(turn2Input).toContain('latestUserMessage');
-      return new Response(JSON.stringify({
-        id: 'resp_5',
-        status: 'completed',
-        output: [{
-          id: 'fc_plan',
-          type: 'function_call',
-          call_id: 'call_plan',
-          name: 'submit_setup_reply',
-          arguments: JSON.stringify({
-            kind: 'plan',
-            message: 'Practice a system design interview for Contoso Principal Engineer.',
-            choices: [],
-            optional: false,
-            role: 'Principal engineer',
-            interviewType: 'System design interview',
-          }),
-        }],
-      }), { status: 200, headers: { 'content-type': 'application/json' } });
-    };
-
-    const recorder1 = createActivityRecorder({ kind: 'setup', requestId: 'req-1', turnIndex: 0 });
-    const turn1 = await runtime.runSetupTurn({
-      conversationId: 'conv-1',
-      messages: [{ role: 'user', text: 'Contoso https://careers.contoso.com/jobs/principal-engineer?ref=secret' }],
-      excerpts: [{
-        id: 'pkt-1',
-        name: 'resume.pdf',
-        text: 'Built internalconsensus raft storage engine for Contoso cloud infrastructure.',
-      }],
-      endpoint: 'https://contoso.services.ai.azure.com',
-      deployment: 'gpt-6.2-sol',
-      apiKey: 'secret-foundry-key',
-      activities: recorder1,
-      reader: trackedReader,
-      fetch: mockFetch,
-    });
-
-    expect(readUrlsByAdapter).toEqual(['https://careers.contoso.com/jobs/principal-engineer?ref=secret']);
-
-    expect(turn1.reply.kind).toBe('question');
-    expect(turn1.sources).toEqual({
-      readUrls: ['careers.contoso.com/jobs/principal-engineer'],
-      unreadableUrls: [],
-      packetNames: ['resume.pdf'],
-    });
-    const stepNames = recorder1.snapshot().map((step) => `${step.name}:${step.status}`);
-    expect(stepNames).toContain('setup-planner:completed');
-    expect(stepNames).toContain('read-packet:completed');
-    expect(stepNames).toContain('web-search:failed');
-    expect(stepNames).toContain('web-search:completed');
-    expect(stepNames).toContain('public-reader:completed');
-
-    const recorder2 = createActivityRecorder({ kind: 'setup', requestId: 'req-2', turnIndex: 1 });
-    const turn2 = await runtime.runSetupTurn({
-      conversationId: 'conv-1',
-      messages: [
-        { role: 'user', text: 'Contoso https://careers.contoso.com/jobs/principal-engineer?ref=secret' },
-        { role: 'assistant', text: turn1.reply.message },
-        { role: 'user', text: 'System design' },
-      ],
-      excerpts: [{
-        id: 'pkt-1',
-        name: 'resume.pdf',
-        text: 'Built internalconsensus raft storage engine for Contoso cloud infrastructure.',
-      }],
-      endpoint: 'https://contoso.services.ai.azure.com',
-      deployment: 'gpt-6.2-sol',
-      apiKey: 'secret-foundry-key',
-      activities: recorder2,
-      fetch: mockFetch,
-    });
-
-    expect(turn2.reply).toMatchObject({
-      kind: 'plan',
-      role: 'Principal engineer',
-      interviewType: 'System design interview',
-    });
-    expect(requestBodies.length).toBeGreaterThanOrEqual(5);
-    await runtime.clearSetupConversations();
-  }, 30_000);
-
-  it('drives AgentRuntime prepare, probe, observe, askCoach, and review end-to-end via Copilot SDK', async () => {
-    const tempRoot = await makeTempDir('ic-sdk-agent-');
-    const assetStore = new AgentAssetStore(
-      path.resolve(process.cwd(), 'agent-assets'),
-      path.join(tempRoot, 'local-assets'),
-    );
-    await assetStore.initialize();
-
-    const reader: PublicReaderAdapter = {
-      read: async ({ links }) => links.map(({ url }) => ({
-        requestedUrl: url,
-        url,
-        title: 'Contoso Engineering',
-        locator: url,
-        text: 'Engineers design resilient distributed services and communicate clear trade-offs.',
-      })),
-    };
-    const sdkRuntime = new CopilotSdkRuntime({
-      userDataPath: path.join(tempRoot, 'userData'),
-      reader,
-    });
-    activeRuntimes.push(sdkRuntime);
-
-    let researchRound = 0;
-    const mockFetch: typeof globalThis.fetch = async (_url, init) => {
-      try {
-      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      const tools = (Array.isArray(body.tools) ? body.tools : []) as { name?: string }[];
-      const toolNames = tools.map((t) => t.name);
-
-      if (toolNames.includes('submit_role_brief')) {
-        researchRound += 1;
-        if (researchRound === 1) {
-          return new Response(JSON.stringify({
-            id: 'resp_res_1',
-            status: 'completed',
-            output: [
-              {
-                id: 'fc_rp',
-                type: 'function_call',
-                call_id: 'call_rp',
-                name: 'read_packet',
-                arguments: JSON.stringify({ packetId: 'cand-1' }),
-              },
-              {
-                id: 'fc_pr',
-                type: 'function_call',
-                call_id: 'call_pr',
-                name: 'public_reader',
-                arguments: JSON.stringify({ urls: ['https://contoso.com/careers/eng'] }),
-              },
-            ],
-          }), { status: 200, headers: { 'content-type': 'application/json' } });
-        }
-        return new Response(JSON.stringify({
-          id: 'resp_res_2',
-          status: 'completed',
-          output: [{
-            id: 'fc_srb',
-            type: 'function_call',
-            call_id: 'call_srb',
-            name: 'submit_role_brief',
-            arguments: JSON.stringify({
-              roleScope: 'Principal distributed systems engineer',
-              seniority: 'Principal',
-              competencies: [{
-                id: 'comp-arch',
-                name: 'Distributed architecture',
-                claimIds: ['emp-1', 'sup-1'],
-              }],
-              employerClaims: [{
-                id: 'emp-1',
-                text: 'Designs resilient distributed services.',
-                sourceId: 'public-1',
-                quote: 'design resilient distributed services',
-              }],
-              frameworkClaims: [],
-              suppliedClaims: [{
-                id: 'sup-1',
-                text: 'Migrated multi-region storage.',
-                sourceId: 'cand-1',
-                quote: 'Migrated multi-region storage cluster',
-              }],
-              generalSuggestions: [],
-              gaps: [],
-              sourceStatus: 'grounded',
-            }),
-          }],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-
-      if (toolNames.includes('submit_question_plan')) {
-        return new Response(JSON.stringify({
-          id: 'resp_prep',
-          status: 'completed',
-          output: [{
-            id: 'fc_sqp',
-            type: 'function_call',
-            call_id: 'call_sqp',
-            name: 'submit_question_plan',
-            arguments: JSON.stringify({
-              questions: [{
-                id: 'q-arch-1',
-                text: 'Tell me about a multi-region storage trade-off you led.',
-                competency: 'Distributed architecture',
-                difficulty: 'advanced',
-                claimIds: ['emp-1', 'sup-1'],
-                generic: false,
-                followUpIntent: 'Probe measurable outcome.',
-                anchors: [
-                  {
-                    id: 'anc-decision',
-                    label: 'Architecture decision',
-                    coveredWhen: 'Explains the chosen design.',
-                    partialWhen: 'Names the design without explaining why.',
-                  },
-                  {
-                    id: 'anc-impact',
-                    label: 'Measured impact',
-                    coveredWhen: 'Shares concrete reliability outcome.',
-                    partialWhen: 'Mentions outcome qualitatively without numbers.',
-                  },
-                ],
-              }],
-            }),
-          }],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-
-      if (toolNames.includes('submit_probe')) {
-        return new Response(JSON.stringify({
-          id: 'resp_probe',
-          status: 'completed',
-          output: [{
-            id: 'fc_probe',
-            type: 'function_call',
-            call_id: 'call_probe',
-            name: 'submit_probe',
-            arguments: JSON.stringify({
-              followUp: {
-                anchorId: 'anc-impact',
-                text: 'How did you measure reliability after the rollout?',
-              },
-            }),
-          }],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-
-      if (toolNames.includes('submit_observations')) {
-        return new Response(JSON.stringify({
-          id: 'resp_obs',
-          status: 'completed',
-          output: [{
-            id: 'fc_obs',
-            type: 'function_call',
-            call_id: 'call_obs',
-            name: 'submit_observations',
-            arguments: JSON.stringify({
-              observations: [
-                {
-                  anchorId: 'anc-decision',
-                  rating: 'covered',
-                  quote: 'chose quorum replication across three zones',
-                  reason: 'Stated quorum replication choice.',
-                },
-                {
-                  anchorId: 'anc-impact',
-                  rating: 'missing',
-                  quote: null,
-                  reason: 'Did not state metrics.',
-                },
-              ],
-              feedback: {
-                strength: 'Clear explanation of quorum replication.',
-                improvement: 'Add measurable reliability metrics.',
-              },
-            }),
-          }],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-
-      if (toolNames.includes('submit_coach_reply')) {
-        return new Response(JSON.stringify({
-          id: 'resp_aside',
-          status: 'completed',
-          output: [{
-            id: 'fc_aside',
-            type: 'function_call',
-            call_id: 'call_aside',
-            name: 'submit_coach_reply',
-            arguments: JSON.stringify({
-              text: 'Name the design trade-off first, then quantify the reliability result.',
-            }),
-          }],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-
-      if (toolNames.includes('submit_review')) {
-        const inputItems = Array.isArray(body.input) ? (body.input as Array<Record<string, unknown>>) : [];
-        let obsIds: string[] = [];
-        for (const item of inputItems) {
-          if (item.role !== 'user') continue;
-          const rawText = typeof item.content === 'string'
-            ? item.content
-            : Array.isArray(item.content)
-              ? item.content.map((part) => (part && typeof part === 'object' ? String((part as Record<string, unknown>).text ?? '') : '')).join('\n')
-              : '';
-          try {
-            const parsedPrompt = JSON.parse(rawText) as { observations?: Array<{ id?: string }> };
-            if (Array.isArray(parsedPrompt.observations)) {
-              obsIds = parsedPrompt.observations.map((obs) => String(obs.id ?? '')).filter(Boolean);
-            }
-          } catch {
-            // Keep scanning user messages until the JSON payload is found.
-          }
-        }
-        const firstId = obsIds[0] ?? 'turn-1:anc-decision';
-        const secondId = obsIds[1] ?? firstId;
-        return new Response(JSON.stringify({
-          id: 'resp_rev',
-          status: 'completed',
-          output: [{
-            id: 'fc_rev',
-            type: 'function_call',
-            call_id: 'call_rev',
-            name: 'submit_review',
-            arguments: JSON.stringify({
-              keep: [{ text: 'Explained quorum replication clearly.', observationIds: [firstId] }],
-              change: [{ text: 'Add concrete latency or availability metrics.', observationIds: [secondId] }],
-              exercise: [{ text: 'Restate the outcome in one sentence with numbers.', observationIds: [secondId] }],
-            }),
-          }],
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-
-      throw new Error(`Unexpected tools: ${JSON.stringify(tools)}`);
-      } catch (err) {
-        console.error('AGENT MOCK FETCH ERROR:', err);
-        throw err;
-      }
-    };
-
-    const agentRuntime = new AgentRuntime(assetStore, (_req, activities) => ({
-      adapters: sdkRuntime.createAgentAdapters({
-        endpoint: 'https://contoso.services.ai.azure.com',
-        deployment: 'gpt-6.2-sol',
-        apiKey: 'secret-key',
-        reader,
-        activities,
-        fetch: mockFetch,
+        }), { headers: { 'content-type': 'application/json' } });
       }),
-      backend: 'foundry',
-    }), 'foundry');
+    } as never);
 
-    const prepActivities = createActivityRecorder({ kind: 'prepare', interviewId: 'iv-1' });
-    const prepared = await agentRuntime.prepare({
-      interviewId: 'iv-1',
-      publicContext: { company: 'Contoso', role: 'Principal engineer' },
-      approvedDomains: ['contoso.com'],
-      interviewType: 'System design interview',
-      brief: 'Contoso Principal Engineer',
-      questionCount: 1,
-      publicLinks: [{ url: 'https://contoso.com/careers/eng' }],
-      privateExcerpts: [{
-        id: 'cand-1',
-        label: 'resume.md',
-        locator: 'resume.md',
-        text: 'Migrated multi-region storage cluster with zero data loss.',
-      }],
-      providerSettings: {
-        responsesEndpoint: 'https://contoso.services.ai.azure.com',
-        responsesDeployment: 'gpt-6.2-sol',
-        decisionEndpoint: '',
-        decisionDeployment: 'Phi-4-mini-instruct',
-        decisionCoverageEnabled: false,
-        speechEndpoint: '',
-        speechRegion: '',
-        speechLocale: 'en-US',
-        speechVoice: 'en-US-Harper:MAI-Voice-2.1',
-        speechCoachVoice: 'en-US-Sage:MAI-Voice-2.1',
-      },
-    }, prepActivities);
-
-    expect(prepared.backend).toBe('foundry');
-    expect(prepared.sourceStatus).toBe('grounded');
-    expect(prepared.sourceCount).toBe(2);
-    expect(prepared.questions).toHaveLength(1);
-    const prepStepNames = prepActivities.snapshot().map((s) => `${s.name}:${s.status}`);
-    expect(prepStepNames).toEqual([
-      'interviewer/research:completed',
-      'read-packet:completed',
-      'public-reader:completed',
-      'interviewer/prepare:completed',
-    ]);
-
-    const question = prepared.questions[0];
-    const aside = await agentRuntime.askCoach({
-      interviewId: 'iv-1',
-      requestId: 'aside-1',
-      bundleRevision: prepared.bundleRevision,
-      evidenceRevision: prepared.evidenceRevision,
-      rubricVersion: prepared.rubricVersion,
-      question: { id: question.id, text: question.text },
-      rubric: question.anchors,
-      message: 'How should I structure this answer?',
-    });
-    expect(aside.text).toContain('quantify the reliability result');
-
-    const turnActivities = createActivityRecorder({ kind: 'turn', interviewId: 'iv-1', turnId: 'turn-1' });
-    const probe = await agentRuntime.submitTurn({
-      interviewId: 'iv-1',
-      turnId: 'turn-1',
-      bundleRevision: prepared.bundleRevision,
-      evidenceRevision: prepared.evidenceRevision,
-      rubricVersion: prepared.rubricVersion,
-      question: { id: question.id, text: question.text },
-      rubric: question.anchors,
-      committedAnswer: {
-        version: 'ans-1',
-        text: 'I chose quorum replication across three zones to prevent split-brain.',
-      },
-    }, turnActivities);
-    expect(probe.status).toBe('completed');
-    expect(probe.followUp?.anchorId).toBe('anc-impact');
-
-    const reviewed = await agentRuntime.review({
-      interviewId: 'iv-1',
-      bundleRevision: prepared.bundleRevision,
-      evidenceRevision: prepared.evidenceRevision,
-      rubricVersion: prepared.rubricVersion,
-    });
-    expect(reviewed?.observations).toHaveLength(2);
-    expect(reviewed?.review.keep[0]?.text).toContain('quorum replication');
-
-    agentRuntime.closeInterview('iv-1');
-  }, 30_000);
-
-  it('unregisters sessionId when createSession rejects and clears sessions on close', async () => {
-    const userDataPath = await makeTempDir('ic-sdk-cleanup-');
-    const reader: PublicReaderAdapter = {
-      read: async () => [],
-    };
-    const runtime = new CopilotSdkRuntime({ userDataPath, reader });
-    activeRuntimes.push(runtime);
-
-    await runtime.warmup();
-    const internal = runtime as unknown as {
-      requestHandler: FoundryCopilotRequestHandler;
-      client: { createSession: (config: { sessionId: string }) => Promise<unknown> };
-    };
-
-    const rejectedSessionIds: string[] = [];
-    const spy = vi.spyOn(internal.client, 'createSession').mockImplementation(async (config) => {
-      rejectedSessionIds.push(config.sessionId);
-      expect(internal.requestHandler.getSession(config.sessionId)).toBeDefined();
-      throw new Error('Simulated createSession failure');
+    const send = (handler as unknown as {
+      sendRequest: (req: Request, ctx: { sessionId?: string }) => Promise<Response>;
+    }).sendRequest.bind(handler);
+    const makeRequest = () => new Request('https://resource.services.ai.azure.com/openai/v1/responses', {
+      method: 'POST',
+      headers: { accept: 'application/json' },
+      body: JSON.stringify({ stream: false }),
     });
 
-    await expect(runtime.runSetupTurn({
-      conversationId: 'conv-create-fail',
-      messages: [{ role: 'user', text: 'Practice Contoso system design' }],
-      endpoint: 'https://contoso.services.ai.azure.com',
-      deployment: 'gpt-6.2-sol',
-      apiKey: 'secret-foundry-key',
-    })).rejects.toThrow('Simulated createSession failure');
+    const first = await send(makeRequest(), { sessionId: 'session-1' });
+    expect(first.status).toBe(200);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0].reasoning).toEqual({ effort: 'low', summary: 'auto' });
+    expect(bodies[1]).not.toHaveProperty('reasoning');
+    expect(onReasoning).toHaveBeenCalledWith(
+      'reasoning-json',
+      '**Check**\nReview the claim.',
+      true,
+    );
 
-    await expect(runtime.runSetupTurn({
-      messages: [{ role: 'user', text: 'Practice stateless setup turn' }],
-      endpoint: 'https://contoso.services.ai.azure.com',
-      deployment: 'gpt-6.2-sol',
-      apiKey: 'secret-foundry-key',
-    })).rejects.toThrow('Simulated createSession failure');
-
-    expect(rejectedSessionIds).toHaveLength(2);
-    for (const id of rejectedSessionIds) {
-      expect(id).toMatch(/^setup-/);
-      expect(internal.requestHandler.getSession(id)).toBeUndefined();
-    }
-    spy.mockRestore();
-
-    internal.requestHandler.registerSession('lingering-session', {
-      endpoint: 'https://contoso.services.ai.azure.com',
-      deployment: 'gpt-6.2-sol',
-      apiKey: 'secret-foundry-key',
-      minOutputTokens: 1024,
-      deadlineMs: 5_000,
-    });
-    expect(internal.requestHandler.getSession('lingering-session')).toBeDefined();
-
-    let resolvePendingCreate!: (value: unknown) => void;
-    let inFlightSessionId = '';
-    const disconnectSpy = vi.fn(async () => {});
-    vi.spyOn(internal.client, 'createSession').mockImplementationOnce((config) => {
-      inFlightSessionId = config.sessionId;
-      return new Promise((resolve) => {
-        resolvePendingCreate = resolve;
-      });
-    });
-
-    const inFlightTurn = runtime.runSetupTurn({
-      conversationId: 'conv-close-race',
-      messages: [{ role: 'user', text: 'Concurrent close check' }],
-      endpoint: 'https://contoso.services.ai.azure.com',
-      deployment: 'gpt-6.2-sol',
-      apiKey: 'secret-foundry-key',
-    });
-
-    while (!inFlightSessionId) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    expect(internal.requestHandler.getSession(inFlightSessionId)).toBeDefined();
-
-    await runtime.close();
-    expect(internal.requestHandler.getSession('lingering-session')).toBeUndefined();
-
-    resolvePendingCreate({ disconnect: disconnectSpy });
-    await expect(inFlightTurn).rejects.toThrow('Copilot runtime is closed.');
-    expect(disconnectSpy).toHaveBeenCalledTimes(1);
-    expect(internal.requestHandler.getSession(inFlightSessionId)).toBeUndefined();
-  }, 30_000);
+    const second = await send(makeRequest(), { sessionId: 'session-1' });
+    expect(second.status).toBe(200);
+    expect(bodies).toHaveLength(3);
+    expect(bodies[2]).not.toHaveProperty('reasoning');
+  });
 });

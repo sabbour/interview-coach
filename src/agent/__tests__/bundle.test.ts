@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -6,7 +9,6 @@ import {
   loadAgentBundle,
 } from "../index.ts";
 import {
-  validateHostToolDeclarations,
   parseAgentRoleAsset,
   validateAgentManifest,
 } from "../bundle.ts";
@@ -33,10 +35,10 @@ test("rejects escaping paths and mismatched operation permissions in manifests",
         ...manifest,
         operations: {
           ...manifest.operations,
-          observe: { ...manifest.operations.observe, tools: ["public-reader"] },
+          observe: { ...manifest.operations.observe, tools: ["shell"] },
         },
       }),
-    /invalid role, schema, skill, or tool permission/,
+    /undeclared legacy tool/,
   );
   assert.throws(
     () =>
@@ -47,7 +49,7 @@ test("rejects escaping paths and mismatched operation permissions in manifests",
           proposeProbe: { ...manifest.operations.proposeProbe, roleId: "coach" },
         },
       }),
-    /invalid role, schema, skill, or tool permission/,
+    /invalid role, schema, or skill/,
   );
 });
 
@@ -60,14 +62,14 @@ test("rejects unsupported, malformed, and unauthorized role frontmatter", () => 
           "name: coach",
           "description: Coach",
           "tools:",
-          "  - public-reader",
+          "  - shell",
           "---",
           "Coach instructions.",
         ].join("\n"),
         "agents/coach.agent.md",
         "coach",
       ),
-    /Coach profile cannot declare tools/,
+    /tools must be declared in manifest.json/,
   );
   assert.throws(
     () =>
@@ -84,31 +86,19 @@ test("rejects unsupported, malformed, and unauthorized role frontmatter", () => 
         "---\nname: interviewer\ndescription: Interviewer\ntools:\n  - shell\n---\nBody",
         "agents/interviewer.agent.md",
         "interviewer",
+        ["legacy-reader"],
       ),
-    /unknown tool/,
+    /unknown legacy tool/,
   );
-});
 
-test("rejects tool declarations that exceed the trusted adapter argument contract", async () => {
-  const bundle = await loadAgentBundle(assets);
-  const discovery = bundle.tools["public-discovery"];
-  const parameters = discovery.parameters as Record<string, any>;
-  assert.throws(
-    () =>
-      validateHostToolDeclarations({
-        ...bundle.tools,
-        "public-discovery": {
-          ...discovery,
-          parameters: {
-            ...parameters,
-            properties: {
-              ...parameters.properties,
-              committedAnswer: { type: "string" },
-            },
-          },
-        },
-      }),
-    /exact host adapter contract/,
+  assert.equal(
+    parseAgentRoleAsset(
+      "---\nname: interviewer\ndescription: Interviewer\ntools:\n  - legacy-reader\n---\nBody",
+      "agents/interviewer.agent.md",
+      "interviewer",
+      ["legacy-reader"],
+    ).tools?.[0],
+    "legacy-reader",
   );
 });
 
@@ -156,9 +146,53 @@ test("rejects unresolved or unsupported schema references before inference", () 
 
 test("validates the full asset set and hashes every referenced file", async () => {
   const bundle = await loadAgentBundle(assets);
-  assert.equal(Object.keys(bundle.files).length, 1 + 2 + 5 + 10 + 2);
+  assert.equal(Object.keys(bundle.files).length, 1 + 2 + 5 + 10);
   assert.equal(bundle.manifest.bundleVersion, "1.0.0");
-  assert.equal(bundle.roles.coach.tools.length, 0);
+  assert.equal("tools" in bundle.manifest, false);
   assert.equal(bundle.manifest.operations.research.roleId, "interviewer");
   assert.equal(bundle.manifest.operations.review.skillId, "review");
+});
+
+test("ignores declared legacy tools while retaining their files in the bundle hash", async () => {
+  const root = path.resolve("desktop", `.test-legacy-bundle-${randomUUID()}`);
+  await cp(assets, root, { recursive: true });
+  try {
+    const manifestPath = path.join(root, "manifest.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
+      tools?: Record<string, string>;
+      operations: Record<string, Record<string, unknown>>;
+    };
+    const toolName = "legacy-reader";
+    const toolPath = "tools/legacy-reader.json";
+    manifest.tools = { [toolName]: toolPath };
+    for (const operation of Object.values(manifest.operations)) operation.tools = [];
+    manifest.operations.research.tools = [toolName];
+    await writeFile(manifestPath, JSON.stringify(manifest), "utf8");
+
+    for (const [roleId, tools] of [["interviewer", [toolName]], ["coach", []]] as const) {
+      const rolePath = path.join(root, "agents", `${roleId}.agent.md`);
+      const lines = (await readFile(rolePath, "utf8")).split(/\r?\n/);
+      const end = lines.indexOf("---", 1);
+      lines.splice(end, 0, ...(tools.length ? ["tools:", ...tools.map((name) => `  - ${name}`)] : ["tools: []"]));
+      await writeFile(rolePath, lines.join("\n"), "utf8");
+    }
+
+    const toolContents = '{"ignored":true}';
+    await mkdir(path.dirname(path.join(root, toolPath)), { recursive: true });
+    await writeFile(path.join(root, toolPath), toolContents, "utf8");
+    const bundle = await loadAgentBundle(root);
+
+    assert.equal("tools" in bundle.manifest, false);
+    assert.equal("tools" in bundle.manifest.operations.research, false);
+    assert.equal(bundle.files[toolPath], toolContents);
+    const expectedHash = createHash("sha256")
+      .update(Object.entries(bundle.files)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([file, text]) => `${file}\0${text}`)
+        .join("\0"))
+      .digest("hex");
+    assert.equal(bundle.revision, expectedHash);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
