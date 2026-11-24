@@ -206,10 +206,79 @@ function isPublicCompanyValue(value: string): boolean {
 }
 
 function sanitizePublicSearchText(text: string): string {
-  return text
+  const urlTerms = [...text.matchAll(/https:\/\/[^\s<>"'`]+/gi)]
+    .flatMap(([url]) => publicTermsFromUrl(url));
+  const sanitized = text
     .replace(/\b[^\s@]+@[^\s@]+\.[^\s@]+\b/g, ' ')
     .replace(/(?:https?:\/\/|www\.)\S+|\b(?:[a-z0-9-]+\.)+[a-z]{2,}\/\S*/gi, ' ')
     .replace(/(?:\+?\d[\d\s().-]{7,}\d)/g, ' ');
+  return `${sanitized} ${urlTerms.join(' ')}`;
+}
+
+const PUBLIC_SEARCH_URL_PARAMETERS = new Set([
+  'q', 'query', 'keywords', 'title', 'role', 'position', 'job',
+]);
+const PUBLIC_SEARCH_PATH_KEYS = new Set([
+  ...PUBLIC_SEARCH_URL_PARAMETERS, 'jobs', 'positions',
+]);
+const PRIVATE_SEARCH_URL_PARAMETERS = new Set([
+  'pid', 'start', 'sort_by', 'auth', 'token', 'key', 'sig',
+]);
+const GENERIC_PUBLIC_HOST_LABELS = new Set([
+  'www', 'com', 'net', 'org', 'edu', 'gov', 'co', 'careers', 'career', 'jobs', 'job', 'apply',
+]);
+
+function safePublicUrlValue(value: string): boolean {
+  const trimmed = value.trim();
+  const normalizedWords = normalizeWordsForLeakCheck(trimmed);
+  return trimmed.length >= 2
+    && trimmed.length <= 80
+    && !/^[\d\s._-]+$/.test(trimmed)
+    && !normalizedWords.some((word) => /^\d+$/.test(word)
+      || /^[a-f0-9]{16,}$/i.test(word)
+      || /^[a-z0-9_-]{20,}$/i.test(word))
+    && !/^[a-z0-9_-]{20,}$/i.test(trimmed)
+    && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)
+    && !/(?:https?:\/\/|www\.)\S+/i.test(trimmed)
+    && !/\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b/i.test(trimmed)
+    && !trimmed.includes('/')
+    && !/(?:\+?\d[\d\s().-]{7,}\d)/.test(trimmed);
+}
+
+function publicTermsFromUrl(rawUrl: string): string[] {
+  const cleanedUrl = rawUrl.replace(/[),.;!?}\]]+$/g, '');
+  try {
+    const url = new URL(cleanedUrl);
+    if (url.protocol !== 'https:' || !url.hostname || url.username || url.password) return [];
+    const hostLabels = url.hostname.split('.');
+    const hostTerms = (hostLabels.length > 1 ? hostLabels.slice(0, -1) : hostLabels).filter((label) => {
+      const normalized = label.toLowerCase();
+      return /^[a-z0-9-]{2,63}$/.test(normalized)
+        && !GENERIC_PUBLIC_HOST_LABELS.has(normalized)
+        && !/^[a-f0-9-]{16,}$/i.test(normalized)
+        && !/^[a-z0-9_-]{20,}$/i.test(normalized);
+    });
+    const queryTerms = [...url.searchParams.entries()]
+      .filter(([name, value]) => !PRIVATE_SEARCH_URL_PARAMETERS.has(name.toLowerCase())
+        && PUBLIC_SEARCH_URL_PARAMETERS.has(name.toLowerCase())
+        && safePublicUrlValue(value))
+      .map(([, value]) => value);
+    const pathTerms: string[] = [];
+    const segments = url.pathname.split('/').filter(Boolean);
+    for (let index = 1; index < segments.length; index += 1) {
+      const key = segments[index - 1].toLowerCase();
+      if (!PUBLIC_SEARCH_PATH_KEYS.has(key)) continue;
+      try {
+        const value = decodeURIComponent(segments[index]);
+        if (safePublicUrlValue(value)) pathTerms.push(value);
+      } catch {
+        continue;
+      }
+    }
+    return [...hostTerms, ...queryTerms, ...pathTerms];
+  } catch {
+    return [];
+  }
 }
 
 function searchWordVariants(word: string): string[] {
@@ -1114,7 +1183,7 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
         return {
           resultType: 'failure',
           textResultForLlm: 'Query blocked because it contains terms outside the public company, role, and interview stage.',
-          error: 'private_packet_leak_blocked',
+          error: 'search_terms_not_allowed',
         };
       }
       if (tracker.callCount >= tracker.maxCalls) {
@@ -1290,6 +1359,7 @@ export function attachActivityBridge(
   const openHandles = new Map<string, {
     handle?: ReturnType<ActivityRecorder['start']>;
     toolName: string;
+    meta: ActivityMeta;
     url?: string;
   }>();
   if (!activities && !sourceCollector && !sessionCtx && !urlStatusCollector) {
@@ -1317,6 +1387,43 @@ export function attachActivityBridge(
     name.trim().replace(/\\/g, '/').split('/').filter(Boolean).at(-1)?.toLowerCase() ?? '';
   const skillNameForFile = (filePath: string) =>
     filePath.match(/(?:^|[\\/])(?:skills|finishing-skills)[\\/]([^\\/]+)[\\/]SKILL\.md$/i)?.[1];
+  const failureMessage = (error: unknown) =>
+    typeof error === 'string'
+      ? error
+      : isRecord(error) && typeof error.message === 'string'
+        ? error.message
+        : '';
+  const httpStatusFromMessage = (message: string) =>
+    message.match(/\bHTTP(?:\s+status)?(?:\s+code)?\s*[:=]?\s*(\d{3})\b/i)?.[1]
+      ?? message.match(/\bstatus(?:\s+code)?\s*[:=]?\s*(\d{3})\b/i)?.[1];
+  const toolFailure = (toolName: string, error: unknown) => {
+    const message = failureMessage(error);
+    if (toolName === 'web_fetch') {
+      const status = httpStatusFromMessage(message);
+      return status
+        ? { reasonCode: `http_${status}`, failureReason: `HTTP ${status}` }
+        : { reasonCode: 'fetch_failed', failureReason: 'Fetch failed' };
+    }
+    if (toolName === 'web_search') {
+      const code = message.match(/\bsearch_unavailable_http_(\d{3})\b/i)?.[1]
+        ?? httpStatusFromMessage(message);
+      if (/\b(?:private_packet_leak_blocked|search_terms_not_allowed)\b/i.test(message)) {
+        return { reasonCode: 'blocked_query', failureReason: 'Blocked query' };
+      }
+      if (code) return { reasonCode: `http_${code}`, failureReason: `HTTP ${code}` };
+      if (/\bsearch_unavailable_timeout\b/i.test(message)) {
+        return { reasonCode: 'timed_out', failureReason: 'Timed out' };
+      }
+      if (/\bsearch_unavailable_transport\b/i.test(message)) {
+        return { reasonCode: 'transport_error', failureReason: 'Transport error' };
+      }
+      if (/\bsearch_limit_reached\b/i.test(message)) {
+        return { reasonCode: 'limit_reached', failureReason: 'Limit reached' };
+      }
+      return { reasonCode: 'search_failed', failureReason: 'Search failed' };
+    }
+    return { reasonCode: 'source_unavailable' };
+  };
   const receiveReasoning = (id: string, text: string, source: 'sdk' | 'transport', complete: boolean) => {
     if (!activities) return;
     let state = reasoning.get(id);
@@ -1408,6 +1515,7 @@ export function attachActivityBridge(
         openHandles.set(event.data.toolCallId, {
           ...(handle ? { handle } : {}),
           toolName,
+          meta,
           ...(meta.url ? { url: meta.url } : {}),
         });
       }
@@ -1430,9 +1538,17 @@ export function attachActivityBridge(
       }
       if (!active.handle) return;
       if (event.data.success) {
-        active.handle.complete();
+        active.handle.complete(active.meta);
       } else {
-        active.handle.fail('source_unavailable');
+        const failure = toolFailure(
+          active.toolName,
+          (event.data as unknown as { error?: unknown }).error,
+        );
+        const updatedMeta: ActivityMeta = {
+          ...active.meta,
+          ...(failure.failureReason ? { failureReason: failure.failureReason } : {}),
+        };
+        active.handle.fail(failure.reasonCode, updatedMeta);
       }
       return;
     }
@@ -2200,6 +2316,7 @@ export class CopilotSdkRuntime {
       'On your first tool turn, invoke the `dehedge` and `simple-english` skills in parallel.',
       'Be resourceful before you ask the user a question:',
       '- On the first turn, or when `availablePackets` changes, read every listed packet file with `view`.',
+      '- Fetch only URLs supplied by the user or returned by web_search.',
       '- When `candidateUrls` is non-empty, read each new HTTPS link with `web_fetch`.',
       '- If a single-page app returns sparse Markdown, fetch that URL again with `raw: true` and `max_length: 20000`.',
       '- When a company or role appears, run `web_search` (up to 3 calls) for its interview stages and question types.',
@@ -2335,6 +2452,9 @@ export class CopilotSdkRuntime {
       isIncrementalContinuation ? input.messages.slice(-1) : input.messages,
       10,
     ).slice(-3);
+    const candidateSourceUrls = new Set(extractSetupUrls(input.messages, 10)
+      .map(sanitizeHttpsUrl)
+      .filter((url): url is string => Boolean(url)));
 
     if (entry && !isIncrementalContinuation) {
       await this.deleteSetupConversation(conversationId);
@@ -2550,7 +2670,7 @@ export class CopilotSdkRuntime {
           sessionCtx,
           (rawUrl, success) => {
             const url = sanitizeHttpsUrl(rawUrl);
-            if (!url) return;
+            if (!url || !candidateSourceUrls.has(url)) return;
             if (success) {
               readUrls.add(url);
               unreadableUrls.delete(url);
@@ -2637,8 +2757,12 @@ export class CopilotSdkRuntime {
         ];
         entry.activeTurn = null;
       }
-      const readUrlsForDisplay = [...new Set([...turnState.readUrls].map((url) => sanitizeSetupUrlDisplay(url, false)))];
-      const unreadableUrlsForDisplay = [...new Set([...turnState.unreadableUrls].map((url) => sanitizeSetupUrlDisplay(url, false)))];
+      const readUrlsForDisplay = [...new Set([...turnState.readUrls]
+        .filter((url) => candidateSourceUrls.has(url))
+        .map((url) => sanitizeSetupUrlDisplay(url, false)))];
+      const unreadableUrlsForDisplay = [...new Set([...turnState.unreadableUrls]
+        .filter((url) => candidateSourceUrls.has(url))
+        .map((url) => sanitizeSetupUrlDisplay(url, false)))];
       const names = packets.map((packet) => packet.name);
       const sources: SetupSourceSummary | undefined =
         readUrlsForDisplay.length > 0 || unreadableUrlsForDisplay.length > 0 || names.length > 0

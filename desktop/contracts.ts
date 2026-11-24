@@ -429,7 +429,7 @@ function isActivityMeta(value: unknown): value is ActivityMeta | null {
   if (value === null) return true;
   if (!isRecord(value)
     || !Object.keys(value).every((key) => [
-      'sourceCount', 'coveredCount', 'totalCount', 'followUp', 'errorCode', 'heading', 'body',
+      'sourceCount', 'coveredCount', 'totalCount', 'followUp', 'errorCode', 'failureReason', 'heading', 'body',
       'toolName', 'skillName', 'url', 'query', 'fileName', 'pattern',
     ].includes(key))) return false;
   return (value.sourceCount === undefined || (Number.isSafeInteger(value.sourceCount) && Number(value.sourceCount) >= 0 && Number(value.sourceCount) <= 10_000))
@@ -437,6 +437,10 @@ function isActivityMeta(value: unknown): value is ActivityMeta | null {
     && (value.totalCount === undefined || (Number.isSafeInteger(value.totalCount) && Number(value.totalCount) >= 0 && Number(value.totalCount) <= 10_000))
     && (value.followUp === undefined || typeof value.followUp === 'boolean')
     && (value.errorCode === undefined || (string(value.errorCode, 1, 64) && /^[a-z0-9_-]+$/i.test(value.errorCode)))
+    && (value.failureReason === undefined || (
+      string(value.failureReason, 1, 80)
+      && /^(?:HTTP \d{3}|Fetch failed|Blocked query|Timed out|Transport error|Limit reached|Search failed)$/.test(value.failureReason)
+    ))
     && (value.heading === undefined || string(value.heading, 1, 120))
     && (value.body === undefined || string(value.body, 0, 12_000))
     && (value.toolName === undefined || string(value.toolName, 1, 100))

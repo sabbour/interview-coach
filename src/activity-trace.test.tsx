@@ -9,6 +9,7 @@ import {
   ActivityTrace,
   matchesActivityTarget,
   mergeActivitySteps,
+  pendingSetupActivitySteps,
   recordLocalActivity,
 } from './activity-trace';
 
@@ -85,6 +86,24 @@ describe('activity trace', () => {
     expect(matchesActivityTarget(setupTarget, setupTarget)).toBe(true);
     expect(matchesActivityTarget(setupTarget, { ...setupTarget, requestId: 'setup-2' })).toBe(false);
     expect(matchesActivityTarget(setupTarget, { ...setupTarget, turnIndex: 1 })).toBe(false);
+  });
+
+  it('does not duplicate a setup trace after its assistant message attaches', () => {
+    const target = { kind: 'setup' as const, requestId: 'setup-1', turnIndex: 0 };
+    const step = activity('running', {
+      target,
+      category: 'tool',
+      name: 'web-search',
+      meta: { toolName: 'web_search' },
+    });
+
+    expect(pendingSetupActivitySteps([step], target, [])).toEqual([step]);
+    expect(pendingSetupActivitySteps([step], target, [
+      { role: 'assistant', requestId: 'setup-1', turnIndex: 0 },
+    ])).toEqual([]);
+    expect(pendingSetupActivitySteps([step], target, [
+      { role: 'assistant', requestId: 'setup-2', turnIndex: 0 },
+    ])).toEqual([step]);
   });
 
   it('records browser sample work with local status and count metadata', () => {
@@ -228,6 +247,41 @@ describe('activity trace', () => {
     expect(markup).toContain('1 failed');
     expect(markup).not.toContain('Used 3 tools');
     expect(markup).toContain('activity-trace__spinner');
+  });
+
+  it('shows safe failure text on failed tool rows', () => {
+    const markup = renderToStaticMarkup(
+      <ActivityTrace steps={[
+        activity('failed', {
+          category: 'tool',
+          name: 'web-fetch',
+          meta: {
+            toolName: 'web_fetch',
+            url: 'https://example.com/role',
+            failureReason: 'HTTP 404',
+          },
+        }),
+        activity('failed', {
+          id: 'scope-1:1',
+          seq: 1,
+          category: 'tool',
+          name: 'web-search',
+          meta: { toolName: 'web_search', failureReason: 'Blocked query' },
+        }),
+        activity('failed', {
+          id: 'scope-1:2',
+          seq: 2,
+          category: 'tool',
+          name: 'web-search',
+          meta: { toolName: 'web_search', failureReason: 'private network response' },
+        }),
+      ]} />,
+    );
+
+    expect(markup).toContain('Failed (HTTP 404)');
+    expect(markup).toContain('Failed (Blocked query)');
+    expect(markup).toContain('Failed</span>');
+    expect(markup).not.toContain('private network response');
   });
 
   it('uses the required icons and labels for skills, file reads, searches, and decider', () => {

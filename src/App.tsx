@@ -56,8 +56,10 @@ import {
   ActivityTrace,
   matchesActivityTarget,
   mergeActivitySteps,
+  pendingSetupActivitySteps,
   recordLocalActivity,
 } from './activity-trace';
+import { SetupSourceSummaryRows } from './setup-source-summary';
 import { WindowControls } from './WindowControls';
 import { isFoundryReady } from './provider-readiness';
 import { composerEnterAction, insertComposerNewline } from './composer-keyboard';
@@ -612,12 +614,11 @@ function App() {
     && setupQuery !== null
     && dismissedSetupCommandQuery !== setupQuery;
   const latestCoachReply = [...coachThread].reverse().find(({ role }) => role === 'coach')?.text ?? '';
-  const setupActivitySteps = setupActivityTarget === null
-    ? []
-    : activitySteps.filter((step) => matchesActivityTarget(
-      step.target,
-      setupActivityTarget,
-    ));
+  const setupActivitySteps = pendingSetupActivitySteps(
+    activitySteps,
+    setupActivityTarget,
+    setupMessages,
+  );
   const prepareActivitySteps = prepareInterviewId === null
     ? []
     : activitySteps.filter((step) => matchesActivityTarget(
@@ -3756,25 +3757,7 @@ function App() {
                           <span className="setup-plan-tag">Interview type: {message.planInterviewType}</span>
                         </div>
                       )}
-                      {message.sources && (
-                        <div className="setup-sources" aria-label="Setup sources">
-                          {message.sources.readUrls.map((url) => (
-                            <span className="setup-source setup-source--read" key={`read-${url}`}>
-                              Read {url}
-                            </span>
-                          ))}
-                          {message.sources.unreadableUrls.map((url) => (
-                            <span className="setup-source setup-source--unreadable" key={`unread-${url}`}>
-                              Cannot read {url} — paste the job text if needed
-                            </span>
-                          ))}
-                          {message.sources.packetNames.map((name) => (
-                            <span className="setup-source setup-source--packet" key={`packet-${name}`}>
-                              Packet: {name}
-                            </span>
-                          ))}
-                        </div>
-                      )}
+                      {message.sources && <SetupSourceSummaryRows sources={message.sources} />}
                       {inlineSetupActions
                         && index === setupMessages.length - 1
                         && message.role === 'assistant'

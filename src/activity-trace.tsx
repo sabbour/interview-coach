@@ -88,6 +88,20 @@ export function matchesActivityTarget(
   }
 }
 
+export function pendingSetupActivitySteps(
+  steps: readonly ActivityStep[],
+  target: Extract<ActivityTarget, { kind: 'setup' }> | null,
+  messages: readonly { role: string; requestId?: string; turnIndex?: number }[],
+): ActivityStep[] {
+  if (!target || messages.some((message) =>
+    message.role === 'assistant'
+      && message.requestId === target.requestId
+      && message.turnIndex === target.turnIndex)) {
+    return [];
+  }
+  return steps.filter((step) => matchesActivityTarget(step.target, target));
+}
+
 export function recordLocalActivity<T>(
   target: ActivityTarget,
   name: 'sample-question' | 'local-answer-score' | 'local-review',
@@ -212,10 +226,23 @@ function ReasoningItem({ step }: { step: ActivityStep }) {
 
 function ToolItem({ step }: { step: ActivityStep }) {
   const { label, icon } = toolPresentation(step);
+  const reason = step.meta?.failureReason;
+  const safeReason = reason && /^(?:HTTP \d{3}|Fetch failed|Blocked query|Timed out|Transport error|Limit reached|Search failed)$/.test(reason)
+    ? reason
+    : undefined;
+  const failureLabel = step.status === 'failed'
+    ? `Failed${safeReason ? ` (${safeReason})` : ''}`
+    : undefined;
   return (
-    <li className={`activity-trace__tool activity-trace__tool--${step.status}`} title={label}>
+    <li
+      className={`activity-trace__tool activity-trace__tool--${step.status}`}
+      title={failureLabel ? `${label} — ${failureLabel}` : label}
+    >
       <Icon name={icon} size={15} />
-      <span>{label}</span>
+      <span className="activity-trace__tool-copy">
+        <span className="activity-trace__tool-label">{label}</span>
+        {failureLabel && <span className="activity-trace__tool-failure">{failureLabel}</span>}
+      </span>
     </li>
   );
 }

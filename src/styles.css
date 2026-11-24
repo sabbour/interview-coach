@@ -497,9 +497,26 @@ button:disabled {
 }
 
 .activity-trace__tool > span {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 6px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.activity-trace__tool-label {
+  min-width: 0;
+  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.activity-trace__tool-failure {
+  flex: 0 0 auto;
+  color: var(--danger);
+  font-weight: 600;
 }
 
 .activity-trace__tool--failed > .icon {

@@ -113,10 +113,20 @@ describe('desktop IPC contracts', () => {
     const completed = running.complete({ followUp: true });
     expect(() => assertActivityStep({
       ...completed,
-      meta: { toolName: 'web_fetch', url: 'https://example.com', fileName: 'packet.txt', pattern: 'impact' },
+      meta: {
+        toolName: 'web_fetch',
+        url: 'https://example.com',
+        fileName: 'packet.txt',
+        pattern: 'impact',
+        failureReason: 'HTTP 404',
+      },
     })).not.toThrow();
     expect(() => assertPrepareReply({ ...prepared, activities: recorder.snapshot() }, request)).not.toThrow();
     expect(() => assertActivityStep({ ...completed, meta: { filename: 'private.txt' } })).toThrow();
+    expect(() => assertActivityStep({
+      ...completed,
+      meta: { failureReason: 'raw network detail' },
+    })).toThrow();
     expect(() => assertActivityStep({ ...completed, meta: { url: 'x'.repeat(2_049) } })).toThrow();
     expect(() => assertActivityStep({ ...completed, unexpected: true })).toThrow();
   });

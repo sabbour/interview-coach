@@ -34,6 +34,7 @@ export type ActivityMeta = {
   totalCount?: number;
   followUp?: boolean;
   errorCode?: string;
+  failureReason?: string;
   heading?: string;
   body?: string;
   toolName?: string;

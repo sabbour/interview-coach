@@ -64,6 +64,34 @@ describe('Copilot SDK helpers and transport invariants', () => {
       'Not specified',
       ['I am preparing for a Product manager interview at Microsoft.'],
     )).toBe(true);
+    const careersUrl = [
+      'https://careers.microsoft.com/v2/global/en/home?query=product+manager',
+    ];
+    expect(isAllowedSetupSearch(
+      'Microsoft Product Manager interview process',
+      'Not specified',
+      careersUrl,
+    )).toBe(true);
+    expect(isAllowedSetupSearch(
+      'Microsoft Product Manager interview questions',
+      'Not specified',
+      careersUrl,
+    )).toBe(true);
+    expect(isAllowedSetupSearch(
+      'Microsoft Product Manager interview process',
+      'Not specified',
+      ['https://careers.microsoft.com/job/product-manager?pid=123&start=0&sort_by=recent&auth=abc&token=secret&key=secret&sig=secret'],
+    )).toBe(true);
+    expect(isAllowedSetupSearch(
+      'Microsoft auth interview process',
+      'Not specified',
+      ['https://careers.microsoft.com/?auth=login-id&token=opaque-token'],
+    )).toBe(false);
+    expect(isAllowedSetupSearch(
+      'Microsoft 12345678901234567890 interview process',
+      'Not specified',
+      ['https://careers.microsoft.com/?query=12345678901234567890'],
+    )).toBe(false);
     expect(isAllowedSetupSearch(
       'Acme Jane Mary Smith interview questions',
       'Acme',
@@ -405,6 +433,61 @@ describe('Copilot SDK helpers and transport invariants', () => {
     ]);
   });
 
+  it('maps tool failures to safe activity reasons', () => {
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+    } as unknown as CopilotSession;
+    const recorder = createActivityRecorder({
+      kind: 'setup',
+      requestId: 'setup-failures',
+      turnIndex: 0,
+    });
+    const bridge = attachActivityBridge(session, recorder);
+    const emit = (event: unknown) => listeners[0](event as SessionEvent);
+    const failures = [
+      ['web_fetch', { message: 'Fetch request returned HTTP 404 for page.' }, 'HTTP 404', 'http_404'],
+      ['web_fetch', { message: 'raw secret network detail' }, 'Fetch failed', 'fetch_failed'],
+      ['web_search', { message: 'private_packet_leak_blocked' }, 'Blocked query', 'blocked_query'],
+      ['web_search', { message: 'search_terms_not_allowed' }, 'Blocked query', 'blocked_query'],
+      ['web_search', { message: 'search_unavailable_http_400' }, 'HTTP 400', 'http_400'],
+      ['web_search', { message: 'search_unavailable_timeout' }, 'Timed out', 'timed_out'],
+      ['web_search', { message: 'search_unavailable_transport' }, 'Transport error', 'transport_error'],
+      ['web_search', { message: 'search_limit_reached' }, 'Limit reached', 'limit_reached'],
+      ['web_search', { message: 'raw secret network detail' }, 'Search failed', 'search_failed'],
+    ] as const;
+
+    failures.forEach(([toolName, error, failureReason], index) => {
+      const toolCallId = `failure-${index}`;
+      emit({
+        type: 'tool.execution_start',
+        data: {
+          toolCallId,
+          toolName,
+          arguments: toolName === 'web_fetch'
+            ? { url: 'https://example.com/role' }
+            : { query: 'Microsoft interview process' },
+        },
+      });
+      emit({
+        type: 'tool.execution_complete',
+        data: { toolCallId, success: false, error },
+      });
+    });
+
+    expect(recorder.snapshot().map(({ meta }) => meta?.failureReason)).toEqual(
+      failures.map(([, , failureReason]) => failureReason),
+    );
+    expect(recorder.snapshot().map(({ meta }) => meta?.errorCode)).toEqual(
+      failures.map(([, , , reasonCode]) => reasonCode),
+    );
+    expect(JSON.stringify(recorder.snapshot())).not.toContain('raw secret network detail');
+    bridge.dispose();
+  });
+
   it('does not record packet-search patterns during preparation', () => {
     const listeners: ((event: SessionEvent) => void)[] = [];
     const session = {
@@ -452,6 +535,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
         for (const [toolCallId, toolName, url, success] of [
           ['fetch-ok', 'web_fetch', 'https://example.com/read?token=secret', true],
           ['fetch-fail', 'web_fetch', 'https://example.com/fail?token=secret', false],
+          ['fetch-agent-only', 'web_fetch', 'https://example.com/discovered?token=secret', false],
           ['search-only', 'web_search', 'https://example.com/discovered', true],
         ] as const) {
           emit({
@@ -487,7 +571,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
 
     try {
       const result = await runtime.runSetupTurn({
-        messages: [{ role: 'user', text: 'Help me set up practice.' }],
+        messages: [{
+          role: 'user',
+          text: 'Review https://example.com/read?token=secret and https://example.com/fail?token=secret',
+        }],
         endpoint: 'https://resource.services.ai.azure.com/openai/v1',
         deployment: 'model',
         apiKey: 'key',
@@ -564,6 +651,9 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(setupPrompt).toContain(
         'In a `plan` message, confirm only the company, role, and interview stage. Tell the user to start practice or change the stage.',
       );
+      expect(setupPrompt).toContain(
+        'Fetch only URLs supplied by the user or returned by web_search.',
+      );
       expect(setupPrompt).toContain('Never reveal future questions, scenarios, rubric areas, competencies, or focus topics.');
       expect(setupPrompt).not.toContain('question focus');
       await runtime.runSetupTurn({
@@ -611,7 +701,12 @@ describe('Copilot SDK helpers and transport invariants', () => {
     let sessionConfig: SessionConfig | undefined;
     let feedback: unknown;
     let searchLimitResult: unknown;
-    const query = 'Microsoft PM interview process';
+    const query = 'Microsoft Product Manager interview process';
+    const queries = [
+      query,
+      'Microsoft Product Manager interview questions',
+      'Microsoft interview process',
+    ];
     const fetch = vi.fn(async () => new Response(JSON.stringify({ output: [] }), { status: 200 }));
     const session = {
       on: (listener: (event: SessionEvent) => void) => {
@@ -634,18 +729,32 @@ describe('Copilot SDK helpers and transport invariants', () => {
           resultType: 'failure',
           error: 'private_packet_leak_blocked',
         });
-        for (let index = 0; index < 3; index += 1) {
+        const disallowed = await search.handler({
+          query: 'Microsoft Product Manager interview nonsense',
+        }, {
+          sessionId: 'setup-session',
+          toolCallId: 'disallowed-search',
+          toolName: 'web_search',
+          signal: new AbortController().signal,
+        } as never);
+        expect(disallowed).toMatchObject({
+          resultType: 'failure',
+          error: 'search_terms_not_allowed',
+        });
+        for (let index = 0; index < queries.length; index += 1) {
           const toolCallId = `search-${index}`;
+          const searchQuery = queries[index];
           listeners.forEach((listener) => listener({
             type: 'tool.execution_start',
-            data: { toolName: 'web_search', toolCallId, arguments: { query } },
+            data: { toolName: 'web_search', toolCallId, arguments: { query: searchQuery } },
           } as unknown as SessionEvent));
-          await search.handler({ query }, {
+          const result = await search.handler({ query: searchQuery }, {
             sessionId: 'setup-session',
             toolCallId,
             toolName: 'web_search',
             signal: new AbortController().signal,
           } as never);
+          expect(result).toMatchObject({ resultType: 'success' });
           listeners.forEach((listener) => listener({
             type: 'tool.execution_complete',
             data: { toolCallId, success: true },
@@ -701,7 +810,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
     try {
       const result = await runtime.runSetupTurn({
         conversationId: 'setup-contract',
-        messages: [{ role: 'user', text: 'I am preparing for a PM interview at Microsoft.' }],
+        messages: [{
+          role: 'user',
+          text: 'https://careers.microsoft.com/v2/global/en/home?query=product+manager',
+        }],
         company: 'Not specified',
         excerpts: [{
           id: 'packet-1',
