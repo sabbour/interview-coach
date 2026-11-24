@@ -64,6 +64,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
     expect(parseReasoningSummary('Review the source.')).toEqual([
       { heading: 'Thinking', body: 'Review the source.' },
     ]);
+    expect(parseReasoningSummary(' \n\t  ')).toEqual([]);
   });
 
   it('keeps streamed reasoning sections stable and deduplicates SDK and transport events', () => {
@@ -259,6 +260,94 @@ describe('Copilot SDK helpers and transport invariants', () => {
     }
   });
 
+  it('awaits setup-session deletion when a multi-turn packet refresh fails', async () => {
+    const userDataPath = path.resolve('desktop', `.test-setup-packet-failure-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    let disconnected = false;
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+      sendAndWait: async () => ({
+        data: {
+          content: JSON.stringify({
+            kind: 'question',
+            message: 'Which role do you want to practice?',
+            choices: ['Product manager'],
+            optional: false,
+            role: '',
+            interviewType: '',
+          }),
+        },
+      }),
+      disconnect: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        disconnected = true;
+      },
+    };
+    const client = {
+      createSession: vi.fn(async () => session),
+      deleteSession: vi.fn(async () => []),
+    };
+    const internals = runtime as unknown as {
+      ensureClient: () => Promise<unknown>;
+      materializePackets: (sessionId: string, packets: readonly never[]) => Promise<string>;
+      client: unknown;
+      setupSessions: Map<string, unknown>;
+    };
+    internals.ensureClient = async () => client;
+    internals.client = client;
+    const originalMaterialize = internals.materializePackets.bind(runtime);
+    let materializeCount = 0;
+    let packetDirectory = '';
+    internals.materializePackets = async (sessionId, packets) => {
+      materializeCount += 1;
+      if (materializeCount === 2) throw new Error('Packet refresh failed.');
+      packetDirectory = await originalMaterialize(sessionId, packets);
+      return packetDirectory;
+    };
+    const userMessage = { role: 'user' as const, text: 'Help me set up practice.' };
+    const excerpt = { id: 'packet-1', name: 'Role notes', text: 'Role packet text.' };
+    const firstAssistantMessage = 'Which role do you want to practice?';
+
+    try {
+      const setupPrompt = (runtime as unknown as {
+        buildSetupSystemPrompt: () => string;
+      }).buildSetupSystemPrompt();
+      expect(setupPrompt).toContain(
+        'When `availablePackets` is nonempty, use `view` to read every listed path before calling `submit_setup_reply`.',
+      );
+      await runtime.runSetupTurn({
+        conversationId: 'setup-conversation',
+        messages: [userMessage],
+        excerpts: [excerpt],
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'model',
+        apiKey: 'key',
+      } as never);
+      await expect(runtime.runSetupTurn({
+        conversationId: 'setup-conversation',
+        messages: [
+          userMessage,
+          { role: 'assistant', text: firstAssistantMessage },
+          { role: 'user', text: 'Product manager.' },
+        ],
+        excerpts: [excerpt],
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'model',
+        apiKey: 'key',
+      } as never)).rejects.toThrow('Packet refresh failed.');
+      expect(disconnected).toBe(true);
+      expect(client.deleteSession).toHaveBeenCalledTimes(1);
+      expect(internals.setupSessions.has('setup-conversation')).toBe(false);
+      await expect(fs.access(packetDirectory)).rejects.toThrow();
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
   it('records each skill once, retains tool arguments, and excludes submit validators', () => {
     const listeners: ((event: SessionEvent) => void)[] = [];
     const session = {
@@ -310,6 +399,132 @@ describe('Copilot SDK helpers and transport invariants', () => {
       { category: 'tool', name: 'skill-invocation', meta: { toolName: 'skill', skillName: 'coach/observe' } },
       { category: 'tool', name: 'web-fetch', meta: { toolName: 'web_fetch', url: 'https://example.com' } },
     ]);
+    bridge.dispose();
+  });
+
+  it('completes nonempty reasoning sections with their last metadata after an empty completion', () => {
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+    } as unknown as CopilotSession;
+    const recorder = createActivityRecorder({ kind: 'review', interviewId: 'interview-1' });
+    const sessionContext: { onReasoning?: (id: string, text: string, complete: boolean) => void } = {};
+    const bridge = attachActivityBridge(session, recorder, undefined, sessionContext as never);
+
+    sessionContext.onReasoning?.('transport-empty-completion', '**Evidence**\nRead the source.', false);
+    sessionContext.onReasoning?.('transport-empty-completion', ' \n\t ', true);
+    expect(recorder.snapshot()).toMatchObject([
+      {
+        status: 'completed',
+        meta: { heading: 'Evidence', body: 'Read the source.' },
+      },
+    ]);
+
+    sessionContext.onReasoning?.('empty-completion-only', '   ', true);
+    expect(recorder.snapshot()).toHaveLength(1);
+    sessionContext.onReasoning?.('done-only', '**Plan**\nCompare the options.', true);
+    expect(recorder.snapshot()).toHaveLength(2);
+    expect(recorder.snapshot()[1]).toMatchObject({
+      status: 'completed',
+      meta: { heading: 'Plan', body: 'Compare the options.' },
+    });
+    bridge.dispose();
+  });
+
+  it('records exact skill-file reads as skill activities and deduplicates either event order', () => {
+    const skillFile = path.join(process.cwd(), 'agent-assets', 'skills', 'prepare', 'SKILL.md');
+    const wildcardPath = path.join(process.cwd(), 'agent-assets', 'skills', 'prepare', '*.md');
+    for (const invokedFirst of [false, true]) {
+      const listeners: ((event: SessionEvent) => void)[] = [];
+      const session = {
+        on: (listener: (event: SessionEvent) => void) => {
+          listeners.push(listener);
+          return () => {};
+        },
+      } as unknown as CopilotSession;
+      const recorder = createActivityRecorder({
+        kind: 'turn',
+        interviewId: 'interview-1',
+        turnId: `skill-turn-${invokedFirst}`,
+      });
+      const bridge = attachActivityBridge(session, recorder);
+      const emit = (event: unknown) => listeners[0](event as SessionEvent);
+      const invokeSkill = () => emit({
+        type: 'skill.invoked',
+        data: { name: 'prepare', content: '', path: '' },
+      });
+      const readSkill = (toolCallId: string, targetPath: string) => {
+        emit({
+          type: 'tool.execution_start',
+          data: { toolCallId, toolName: 'view', arguments: { path: targetPath } },
+        });
+        emit({ type: 'tool.execution_complete', data: { toolCallId, success: true } });
+      };
+
+      if (invokedFirst) invokeSkill();
+      readSkill('skill-file', skillFile);
+      if (!invokedFirst) invokeSkill();
+      readSkill('wildcard-file', wildcardPath);
+
+      const steps = recorder.snapshot();
+      expect(steps.filter(({ name }) => name === 'skill-invocation')).toHaveLength(1);
+      expect(steps.filter(({ name }) => name === 'read-file')).toHaveLength(1);
+      expect(steps.find(({ name }) => name === 'skill-invocation')).toMatchObject({
+        category: 'tool',
+        meta: { toolName: 'skill', skillName: 'prepare' },
+      });
+      bridge.dispose();
+    }
+  });
+
+  it('finds exact skill-file paths in every supported view argument', () => {
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+    } as unknown as CopilotSession;
+    const recorder = createActivityRecorder({
+      kind: 'turn',
+      interviewId: 'interview-1',
+      turnId: 'skill-argument-turn',
+    });
+    const bridge = attachActivityBridge(session, recorder);
+    const argumentNames = ['path', 'filePath', 'file_path', 'fileName'] as const;
+    argumentNames.forEach((argumentName, index) => {
+      const toolCallId = `skill-file-${index}`;
+      const filePath = path.join(
+        process.cwd(),
+        'agent-assets',
+        'skills',
+        `prepare-${index}`,
+        'SKILL.md',
+      );
+      listeners[0]({
+        type: 'tool.execution_start',
+        data: {
+          toolCallId,
+          toolName: 'view',
+          arguments: { [argumentName]: filePath },
+        },
+      } as SessionEvent);
+      listeners[0]({
+        type: 'tool.execution_complete',
+        data: { toolCallId, success: true },
+      } as SessionEvent);
+    });
+
+    expect(recorder.snapshot().filter(({ name }) => name === 'skill-invocation')).toMatchObject([
+      { meta: { skillName: 'prepare-0' } },
+      { meta: { skillName: 'prepare-1' } },
+      { meta: { skillName: 'prepare-2' } },
+      { meta: { skillName: 'prepare-3' } },
+    ]);
+    expect(recorder.snapshot().filter(({ name }) => name === 'read-file')).toHaveLength(0);
     bridge.dispose();
   });
 
@@ -402,7 +617,9 @@ describe('Copilot SDK helpers and transport invariants', () => {
       buildByokSessionConfig: (params: never) => { onPermissionRequest?: (
         request: PermissionRequest,
         invocation: { sessionId: string },
-      ) => Promise<PermissionRequestResult>; skillDirectories?: string[]; reasoningSummary?: string;
+      ) => Promise<PermissionRequestResult>; skillDirectories?: string[]; additionalDirectories?: string[];
+      enableSkills?: boolean; enableConfigDiscovery?: boolean; skipCustomInstructions?: boolean;
+      memory?: { enabled: boolean }; reasoningSummary?: string;
       streaming?: boolean; availableTools?: { toArray: () => string[] };
     };
     }).buildByokSessionConfig({
@@ -422,9 +639,36 @@ describe('Copilot SDK helpers and transport invariants', () => {
       path.join(assetRoot, 'skills'),
       path.join(assetRoot, 'finishing-skills'),
     ]);
+    expect(config.additionalDirectories).toEqual([
+      packetDirectory,
+      path.join(assetRoot, 'skills'),
+      path.join(assetRoot, 'finishing-skills'),
+    ]);
+    expect(new Set(config.additionalDirectories!).size).toBe(config.additionalDirectories!.length);
+    expect(config.enableSkills).toBe(true);
+    expect(config.enableConfigDiscovery).toBe(false);
+    expect(config.skipCustomInstructions).toBe(true);
+    expect(config.memory).toEqual({ enabled: false });
     expect(config.availableTools!.toArray().some((name) => name.includes('web_search'))).toBe(false);
     expect(config.availableTools!.toArray()).not.toContain('builtin:decider');
     expect(config.availableTools!.toArray()).not.toContain('custom:decider');
+    const duplicateDirectoryConfig = (runtime as unknown as {
+      buildByokSessionConfig: (params: never) => { additionalDirectories?: string[] };
+    }).buildByokSessionConfig({
+      sessionId: 'permission-duplicate-test',
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'model',
+      apiKey: 'key',
+      maxOutputTokens: 4096,
+      systemPrompt: '',
+      tools: [],
+      packetDirectory: path.join(assetRoot, 'skills'),
+      workingDirectory: path.join(assetRoot, 'skills'),
+    } as never);
+    expect(duplicateDirectoryConfig.additionalDirectories).toEqual([
+      path.join(assetRoot, 'skills'),
+      path.join(assetRoot, 'finishing-skills'),
+    ]);
     const decide = config.onPermissionRequest!;
     const invocation = { sessionId: 'permission-test' };
     const result = async (request: PermissionRequest) => decide(request, invocation);
@@ -541,6 +785,78 @@ describe('Copilot SDK helpers and transport invariants', () => {
     }
   });
 
+  it('syncs packet files without deleting the live directory and cleans staged files after a write error', async () => {
+    const userDataPath = path.resolve('desktop', `.test-packet-sync-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const materialize = (runtime as unknown as {
+      materializePackets: (sessionId: string, packets: readonly never[]) => Promise<string>;
+    }).materializePackets.bind(runtime);
+    try {
+      const directory = await materialize('packet-sync', [
+        { id: 'existing', text: 'Old contents.' },
+        { id: 'stale', text: 'Remove after refresh.' },
+      ] as never);
+      await materialize('packet-sync', [
+        { id: 'existing', text: 'Updated contents.' },
+        { id: 'new', text: 'New packet.' },
+      ] as never);
+      expect(await fs.readFile(path.join(directory, '1-existing.txt'), 'utf8'))
+        .toBe('Updated contents.');
+      await expect(fs.access(path.join(directory, '2-stale.txt'))).rejects.toThrow();
+      expect(await fs.readFile(path.join(directory, '2-new.txt'), 'utf8')).toBe('New packet.');
+
+      await expect(materialize('packet-sync', [
+        { id: 'replacement', text: 'Staged but not committed.' },
+        { id: 'invalid', text: {} },
+      ] as never)).rejects.toThrow();
+      expect(await fs.readFile(path.join(directory, '1-existing.txt'), 'utf8'))
+        .toBe('Updated contents.');
+      expect(await fs.readFile(path.join(directory, '2-new.txt'), 'utf8')).toBe('New packet.');
+      expect((await fs.readdir(directory)).some((name) => name.endsWith('.tmp'))).toBe(false);
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('rolls back every packet replacement when a later rename fails', async () => {
+    const userDataPath = path.resolve('desktop', `.test-packet-rollback-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const materialize = (runtime as unknown as {
+      materializePackets: (sessionId: string, packets: readonly never[]) => Promise<string>;
+    }).materializePackets.bind(runtime);
+    const originalRename = fs.rename.bind(fs);
+    let failSecondRename = false;
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation(async (source, destination) => {
+      if (failSecondRename
+        && path.basename(String(source)).includes('2-second.txt')
+        && path.basename(String(source)).endsWith('.tmp')) {
+        throw Object.assign(new Error('Simulated packet rename failure.'), { code: 'EIO' });
+      }
+      await originalRename(source, destination);
+    });
+    try {
+      const directory = await materialize('packet-rollback', [
+        { id: 'first', text: 'First committed version.' },
+        { id: 'second', text: 'Second committed version.' },
+      ] as never);
+
+      failSecondRename = true;
+      await expect(materialize('packet-rollback', [
+        { id: 'first', text: 'First replacement.' },
+        { id: 'second', text: 'Second replacement.' },
+      ] as never)).rejects.toThrow('Simulated packet rename failure.');
+
+      expect(await fs.readFile(path.join(directory, '1-first.txt'), 'utf8'))
+        .toBe('First committed version.');
+      expect(await fs.readFile(path.join(directory, '2-second.txt'), 'utf8'))
+        .toBe('Second committed version.');
+      expect((await fs.readdir(directory)).sort()).toEqual(['1-first.txt', '2-second.txt']);
+    } finally {
+      renameSpy.mockRestore();
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
   it('registers the decider only for coach observations and hides provider details', async () => {
     const userDataPath = path.resolve('desktop', `.test-decider-tool-${randomUUID()}`);
     const runtime = new CopilotSdkRuntime({ userDataPath });
@@ -562,7 +878,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
         anchorId: 'context',
         label: 'Context',
         choice: 'covered' as const,
-        confidence: 0.9,
+        ['confidence']: 0.9,
         coveredProbability: 0.9,
       }],
     };
@@ -810,5 +1126,73 @@ describe('Copilot SDK helpers and transport invariants', () => {
     expect(second.status).toBe(200);
     expect(bodies).toHaveLength(3);
     expect(bodies[2]).not.toHaveProperty('reasoning');
+  });
+
+  it('preserves an existing reasoning summary in the outgoing request', async () => {
+    let outgoing: Record<string, unknown> | undefined;
+    const handler = new FoundryCopilotRequestHandler();
+    handler.registerSession('session-reasoning-summary', {
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'test-deployment',
+      apiKey: 'test-key',
+      minOutputTokens: 4096,
+      deadlineMs: 10_000,
+      reasoningEffort: 'low',
+      fetch: vi.fn(async (_input, init?: RequestInit) => {
+        outgoing = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(JSON.stringify({ status: 'completed', output: [] }), {
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    } as never);
+
+    const response = await (handler as unknown as {
+      sendRequest: (req: Request, ctx: { sessionId?: string }) => Promise<Response>;
+    }).sendRequest(
+      new Request('https://resource.services.ai.azure.com/openai/v1/responses', {
+        method: 'POST',
+        headers: { accept: 'application/json' },
+        body: JSON.stringify({ reasoning: { summary: 'detailed' } }),
+      }),
+      { sessionId: 'session-reasoning-summary' },
+    );
+    expect(response.status).toBe(200);
+    expect(outgoing?.reasoning).toEqual({ summary: 'detailed', effort: 'low' });
+  });
+
+  it('uses streamed transport reasoning when the completed output item has an empty summary', async () => {
+    const onReasoning = vi.fn();
+    const handler = new FoundryCopilotRequestHandler();
+    handler.registerSession('session-sse-reasoning', {
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'test-deployment',
+      apiKey: 'test-key',
+      minOutputTokens: 4096,
+      deadlineMs: 10_000,
+      onReasoning,
+      fetch: vi.fn(async () => new Response([
+        'data: {"type":"response.reasoning_summary_text.delta","item_id":"reasoning-sse","delta":"**Plan**\\nRead the source."}',
+        'data: {"type":"response.output_item.done","output_index":0,"item":{"id":"reasoning-sse","type":"reasoning","summary":[]}}',
+        'data: {"type":"response.completed","response":{"status":"completed"}}',
+        '',
+      ].join('\n'), { headers: { 'content-type': 'text/event-stream' } })),
+    } as never);
+
+    const response = await (handler as unknown as {
+      sendRequest: (req: Request, ctx: { sessionId?: string }) => Promise<Response>;
+    }).sendRequest(
+      new Request('https://resource.services.ai.azure.com/openai/v1/responses', {
+        method: 'POST',
+        headers: { accept: 'text/event-stream' },
+        body: JSON.stringify({}),
+      }),
+      { sessionId: 'session-sse-reasoning' },
+    );
+    await response.text();
+    expect(onReasoning).toHaveBeenLastCalledWith(
+      'reasoning-sse',
+      '**Plan**\nRead the source.',
+      true,
+    );
   });
 });

@@ -61,6 +61,17 @@ import { WindowControls } from './WindowControls';
 import { isFoundryReady } from './provider-readiness';
 import { composerEnterAction, insertComposerNewline } from './composer-keyboard';
 import {
+  activityTraceRevision,
+  callPaneAttributes,
+  isNearBottom,
+  paneModeAfterKey,
+  selectCallActivitySteps,
+  type ActivePrefetchIdentity,
+  type ActiveTurnIdentity,
+  type PaneMode,
+} from './call-activity';
+import { MarkdownText, stripMarkdownForSpeech } from './markdown';
+import {
   microphoneChoices,
   selectedMicrophoneMissing,
   type MicrophoneChoice,
@@ -306,6 +317,9 @@ function App() {
   const setupConversationIdRef = useRef<string>(crypto.randomUUID());
   const setupChatPendingRef = useRef(false);
   const setupTranscriptRef = useRef<HTMLDivElement>(null);
+  const setupScrollNearBottomRef = useRef(true);
+  const setupPendingWasRef = useRef(false);
+  const paneSelectionSequenceRef = useRef(0);
   const setupDraftElementRef = useRef<HTMLTextAreaElement>(null);
   const [setupDictationNote, setSetupDictationNote] = useState('Type anytime or start local dictation.');
   const [setupDictationListening, setSetupDictationListening] = useState(false);
@@ -360,6 +374,8 @@ function App() {
   const answerDraftRef = useRef('');
   const coachDraftRef = useRef('');
   const [assessmentPending, setAssessmentPending] = useState(false);
+  const [activeTurn, setActiveTurn] = useState<ActiveTurnIdentity | null>(null);
+  const [activePrefetch, setActivePrefetch] = useState<ActivePrefetchIdentity | null>(null);
   const [assessmentError, setAssessmentError] = useState('');
   const [turnSubmissionFailed, setTurnSubmissionFailed] = useState(false);
   const [questionGenerationPending, setQuestionGenerationPending] = useState(false);
@@ -385,6 +401,8 @@ function App() {
   const addButtonRef = useRef<HTMLButtonElement>(null);
   const answerRef = useRef<HTMLTextAreaElement>(null);
   const coachMessageRef = useRef<HTMLTextAreaElement>(null);
+  const interviewTabRef = useRef<HTMLButtonElement>(null);
+  const coachTabRef = useRef<HTMLButtonElement>(null);
   const settingsCloseRef = useRef<HTMLButtonElement>(null);
   const settingsOpenerRef = useRef<HTMLElement | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -490,6 +508,7 @@ function App() {
   };
 
   const currentQuestion = session?.questions[session.currentIndex] ?? null;
+  const paneAttributes = callPaneAttributes(isDesktopApp);
   const setupActivitySteps = setupActivityTarget === null
     ? []
     : activitySteps.filter((step) => matchesActivityTarget(
@@ -514,10 +533,26 @@ function App() {
       && !setupDictationPending
       && !speechCapturePending
     : !setupPending;
+  const savedAnswer = currentQuestion ? session?.answers[currentQuestion.id] : undefined;
   const callActivitySteps = session
-    ? activitySteps.filter(({ target }) => target.kind !== 'setup'
-      && target.interviewId === session.id
-      && (target.kind === 'prepare' || target.kind === 'turn' || target.kind === 'prefetch'))
+    ? (() => {
+        if (!currentQuestion) return [];
+        const currentQuestionIndex = session.questions.findIndex(({ id }) => id === currentQuestion.id);
+        const baseQuestion = isFollowUpQuestion(currentQuestion)
+          ? [...session.questions.slice(0, Math.max(0, currentQuestionIndex))]
+            .reverse().find((question) => !isFollowUpQuestion(question))
+          : currentQuestion;
+        const baseAnswer = baseQuestion ? session.answers[baseQuestion.id] : undefined;
+        return selectCallActivitySteps(activitySteps, {
+          interviewId: session.id,
+          questionId: currentQuestion.id,
+          savedAnswerTurnId: savedAnswer?.turnId,
+          activeTurn,
+          baseQuestionId: baseQuestion?.id ?? currentQuestion.id,
+          hasSavedBaseAnswer: Boolean(baseAnswer),
+          activePrefetch,
+        });
+      })()
     : [];
   const coachActivitySteps = session && coachActivityRequestId
     ? activitySteps.filter((step) => matchesActivityTarget(
@@ -531,7 +566,6 @@ function App() {
       { kind: 'review', interviewId: session.id },
     ))
     : [];
-  const savedAnswer = currentQuestion ? session?.answers[currentQuestion.id] : undefined;
   const liveCovered = currentQuestion
     ? savedAnswer?.covered ?? (isDesktopApp ? [] : scoreAnswer(answerDraft, currentQuestion))
     : [];
@@ -1433,9 +1467,11 @@ function App() {
 
   const playFeedbackAudio = async () => {
     if (!session || !currentQuestion) return;
+    const speechText = stripMarkdownForSpeech(currentQuestion.feedback);
+    if (!speechText) return;
     const playback = playRoleAudio(
       'coach',
-      currentQuestion.feedback,
+      speechText,
       feedbackAudioRef.current,
       session.settings,
       session.providerSettings ?? providerSettings,
@@ -1447,26 +1483,43 @@ function App() {
     if (!played) setAudioNote('Feedback audio could not start. The coach note is available below.');
   };
 
-  const openAskCoach = async () => {
-    if (desktopCaptureRef.current) await cancelDesktopCapture();
-    stopRecognition(true);
-    stopAudio();
-    composerDestinationRef.current = 'coach';
-    setComposerDestination('coach');
-    setCoachRequestError('');
-    setMicNote('Type a question for Coach, or use the local microphone.');
-    window.requestAnimationFrame(() => coachMessageRef.current?.focus());
+  const selectPaneMode = async (mode: PaneMode): Promise<boolean> => {
+    if (mode === 'coach' && (assessmentPending || assessmentPendingRef.current)) return false;
+    if (composerDestinationRef.current === mode) return true;
+    const selectionSequence = ++paneSelectionSequenceRef.current;
+    const micStatus = mode === 'coach'
+      ? 'Microphone stopped. You can keep editing.'
+      : 'Microphone stopped. Type your answer below.';
+    try {
+      if (desktopCaptureRef.current) await cancelDesktopCapture();
+      else stopRecognition(true);
+    } catch {
+      if (selectionSequence === paneSelectionSequenceRef.current) {
+        setMicNote('Microphone did not stop. Use the microphone control before switching panes.');
+      }
+      return false;
+    }
+    if (selectionSequence !== paneSelectionSequenceRef.current) return false;
+    if (mode === 'coach' && (assessmentPending || assessmentPendingRef.current)) return false;
+    composerDestinationRef.current = mode;
+    setComposerDestination(mode);
+    setMicNote(micStatus);
+    return true;
   };
 
-  const backToAnswer = async () => {
-    coachRequestGenerationRef.current += 1;
-    if (desktopCaptureRef.current) await cancelDesktopCapture();
-    stopRecognition(true);
-    stopAudio();
-    composerDestinationRef.current = 'interviewer';
-    setComposerDestination('interviewer');
-    setCoachRequestPending(false);
-    setMicNote('Your interview draft is unchanged. Continue your answer.');
+  const handlePaneTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    current: PaneMode,
+  ) => {
+    const next = paneModeAfterKey(current, event.key, assessmentPending);
+    if (!next) return;
+    event.preventDefault();
+    void selectPaneMode(next).then((selected) => {
+      if (!selected) return;
+      window.requestAnimationFrame(() => {
+        (next === 'interviewer' ? interviewTabRef.current : coachTabRef.current)?.focus();
+      });
+    });
   };
 
   const handleComposerKeyDown = (
@@ -1504,6 +1557,9 @@ function App() {
     const requestId = crypto.randomUUID();
     const questionKey = `${session.id}:${currentQuestion.id}`;
     const generation = ++coachRequestGenerationRef.current;
+    const isCurrentRequest = () => generation === coachRequestGenerationRef.current
+      && sessionRef.current?.id === session.id
+      && `${sessionRef.current.id}:${sessionRef.current.questions[sessionRef.current.currentIndex]?.id}` === questionKey;
     setCoachActivityRequestId(requestId);
     stopAudio();
     setCoachReply('');
@@ -1521,33 +1577,38 @@ function App() {
         message,
       });
       mergeActivities(reply.activities);
-      if (generation !== coachRequestGenerationRef.current
-        || composerDestinationRef.current !== 'coach'
-        || screenRef.current !== 'call'
-        || sessionRef.current?.id !== session.id
-        || `${sessionRef.current.id}:${sessionRef.current.questions[sessionRef.current.currentIndex]?.id}` !== questionKey) {
-        return;
-      }
+      if (!isCurrentRequest()) return;
       setCoachReply(reply.text);
     } catch {
-      if (generation === coachRequestGenerationRef.current) {
+      if (isCurrentRequest()) {
         setCoachRequestError('Coach could not reply. Your message is still here.');
       }
     } finally {
-      if (generation === coachRequestGenerationRef.current) setCoachRequestPending(false);
+      if (isCurrentRequest()) setCoachRequestPending(false);
     }
   };
 
   const hearCoachReply = async () => {
+    if (feedbackPlaying || feedbackPlaybackPending) {
+      stopAudio();
+      return;
+    }
     if (!session || !coachReply) return;
-    const played = await playRoleAudio(
+    const speechText = stripMarkdownForSpeech(coachReply);
+    if (!speechText) return;
+    const playback = playRoleAudio(
       'coach',
-      coachReply,
+      speechText,
       null,
       session.settings,
       session.providerSettings ?? providerSettings,
       session.id,
     );
+    const generation = localSpeechGenerationRef.current;
+    setFeedbackPlaybackPending(true);
+    const played = await playback;
+    if (generation !== localSpeechGenerationRef.current) return;
+    setFeedbackPlaybackPending(false);
     if (!played) setCoachRequestError('The reply is ready. Audio could not start.');
   };
 
@@ -1557,6 +1618,11 @@ function App() {
   ) => {
     const existing = prefetchRef.current;
     if (existing?.interviewId === target.id && existing.afterQuestionId === afterQuestion.id) {
+      setActivePrefetch({
+        interviewId: existing.interviewId,
+        afterQuestionId: existing.afterQuestionId,
+        sequence: existing.sequence,
+      });
       return existing.promise;
     }
     if (!window.interviewCoach
@@ -1609,19 +1675,64 @@ function App() {
       sequence,
       promise,
     };
+    setActivePrefetch({
+      interviewId: target.id,
+      afterQuestionId: afterQuestion.id,
+      sequence,
+    });
     return promise;
   };
 
   useLayoutEffect(() => {
     const transcript = setupTranscriptRef.current;
-    if (transcript) transcript.scrollTop = transcript.scrollHeight;
-  }, [setupMessages, setupChatPending, draft]);
+    const pending = setupPending || setupChatPending;
+    const pendingStarted = pending && !setupPendingWasRef.current;
+    setupPendingWasRef.current = pending;
+    if (!transcript) return;
+    if (setupScrollNearBottomRef.current && (pendingStarted || setupMessages.length > 0)) {
+      transcript.scrollTop = transcript.scrollHeight;
+      setupScrollNearBottomRef.current = true;
+    }
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (setupScrollNearBottomRef.current && setupTranscriptRef.current) {
+        setupTranscriptRef.current.scrollTop = setupTranscriptRef.current.scrollHeight;
+      }
+    });
+    const observed = new Set<Element>([
+      ...Array.from(transcript.children),
+      ...Array.from(transcript.querySelectorAll(
+        '.setup-chat-message--assistant, .activity-trace',
+      )),
+    ]);
+    for (const child of observed) observer.observe(child);
+    return () => observer.disconnect();
+  }, [
+    setupMessages,
+    setupPending,
+    setupChatPending,
+    activityTraceRevision(setupActivitySteps),
+    activityTraceRevision(prepareActivitySteps),
+  ]);
 
   useLayoutEffect(() => {
-    if (!session || !currentQuestion) return;
-    const questionKey = `${session.id}:${currentQuestion.id}`;
+    const questionKey = session && currentQuestion ? `${session.id}:${currentQuestion.id}` : '';
     if (currentQuestionKeyRef.current !== questionKey) {
       currentQuestionKeyRef.current = questionKey;
+      setActiveTurn(null);
+      setActivePrefetch((current) => {
+        if (!session || !currentQuestion || !current || current.interviewId !== session.id) return null;
+        const index = session.questions.findIndex(({ id }) => id === currentQuestion.id);
+        const baseQuestion = isFollowUpQuestion(currentQuestion)
+          ? [...session.questions.slice(0, Math.max(0, index))]
+            .reverse().find((question) => !isFollowUpQuestion(question))
+          : currentQuestion;
+        return baseQuestion?.id === current.afterQuestionId ? current : null;
+      });
+      if (!session || !currentQuestion) {
+        coachRequestGenerationRef.current += 1;
+        return;
+      }
       answerDraftRef.current = session.draft;
       setAnswerDraft(session.draft);
       setFeedback(freshFeedback());
@@ -1644,6 +1755,14 @@ function App() {
       setCoachRequestError('');
     }
   }, [session?.id, currentQuestion?.id]);
+
+  useLayoutEffect(() => {
+    if (assessmentPending && composerDestination === 'coach') {
+      void selectPaneMode('interviewer').then((selected) => {
+        if (selected) interviewTabRef.current?.focus();
+      });
+    }
+  }, [assessmentPending, composerDestination]);
 
   useEffect(() => {
     if (screen !== 'call' || !session || !currentQuestion) {
@@ -2163,6 +2282,8 @@ function App() {
       || (!answerDraft.trim() && !activeDesktopCapture)) return;
     assessmentPendingRef.current = true;
     setAssessmentPending(true);
+    let activeTurnIdentity: ActiveTurnIdentity | null = null;
+    try {
     let captureResult = null;
     if (activeDesktopCapture) {
       captureResult = await finishDesktopCapture();
@@ -2196,6 +2317,10 @@ function App() {
     const sessionId = session.id;
     const turnId = isDesktopApp || session.sampleMode ? crypto.randomUUID() : undefined;
     const answerVersion = isDesktopApp ? crypto.randomUUID() : undefined;
+    if (turnId) {
+      activeTurnIdentity = { interviewId: sessionId, questionId: question.id, turnId };
+      setActiveTurn(activeTurnIdentity);
+    }
     let covered: string[];
     if (isDesktopApp) {
       covered = [];
@@ -2258,26 +2383,54 @@ function App() {
         // Audio cues are optional when the browser blocks audio playback.
       }
     }
+    } finally {
+      assessmentPendingRef.current = false;
+      setAssessmentPending(false);
+      if (activeTurnIdentity) {
+        const finishedTurn = activeTurnIdentity;
+        setActiveTurn((current) => current
+          && current.interviewId === finishedTurn.interviewId
+          && current.questionId === finishedTurn.questionId
+          && current.turnId === finishedTurn.turnId
+          ? null
+          : current);
+      }
+    }
   };
 
   const retryDesktopAnswer = async () => {
     if (!session || !currentQuestion || !isDesktopApp || assessmentPendingRef.current) return;
     const saved = session.answers[currentQuestion.id];
     if (!saved?.turnId || !saved.answerRevision) return;
+    const activeTurnIdentity: ActiveTurnIdentity = {
+      interviewId: session.id,
+      questionId: currentQuestion.id,
+      turnId: saved.turnId,
+    };
+    setActiveTurn(activeTurnIdentity);
     assessmentPendingRef.current = true;
     setAssessmentPending(true);
     setAssessmentError('');
-    const pendingTurn = submitDesktopAnswer(
-      session,
-      currentQuestion,
-      saved.turnId,
-      saved.answerRevision,
-      saved.answer,
-    );
-    pendingTurnRef.current = { questionId: currentQuestion.id, promise: pendingTurn };
-    await pendingTurn;
-    assessmentPendingRef.current = false;
-    setAssessmentPending(false);
+    try {
+      const pendingTurn = submitDesktopAnswer(
+        session,
+        currentQuestion,
+        saved.turnId,
+        saved.answerRevision,
+        saved.answer,
+      );
+      pendingTurnRef.current = { questionId: currentQuestion.id, promise: pendingTurn };
+      await pendingTurn;
+    } finally {
+      assessmentPendingRef.current = false;
+      setAssessmentPending(false);
+      setActiveTurn((current) => current
+        && current.interviewId === activeTurnIdentity.interviewId
+        && current.questionId === activeTurnIdentity.questionId
+        && current.turnId === activeTurnIdentity.turnId
+        ? null
+        : current);
+    }
   };
 
   const requestDesktopReview = (target: InterviewSession) => {
@@ -2346,6 +2499,7 @@ function App() {
         sequence: ++prefetchSequenceRef.current,
       });
       prefetchRef.current = null;
+      setActivePrefetch(null);
     }
   };
 
@@ -2428,6 +2582,7 @@ function App() {
       : currentQuestion;
     if (!prefetchAnchor) return;
     prefetchRef.current = null;
+    setActivePrefetch(null);
     setQuestionGenerationError(false);
     setQuestionGenerationPending(true);
     const result = await prefetchNextBase(session, prefetchAnchor);
@@ -3039,7 +3194,19 @@ function App() {
               <p>Share the role and interview type. Add a packet if you have one.</p>
             </div>
             {setupMessages.length > 0 && (
-              <div ref={setupTranscriptRef} className="setup-transcript" aria-label="Setup conversation">
+              <div
+                ref={setupTranscriptRef}
+                className="setup-transcript"
+                aria-label="Setup conversation"
+                onScroll={(event) => {
+                  const element = event.currentTarget;
+                  setupScrollNearBottomRef.current = isNearBottom(
+                    element.scrollTop,
+                    element.clientHeight,
+                    element.scrollHeight,
+                  );
+                }}
+              >
                 {setupMessages.map((message, index) => {
                   const turnSteps = message.role === 'assistant'
                     && message.requestId !== undefined
@@ -3099,6 +3266,15 @@ function App() {
                 })}
                 {setupChatPending && <p className="setup-chat-wait">Preparing your setup…</p>}
                 <ActivityTrace label="Setup activity" steps={setupActivitySteps} />
+                {(setupPending || prepareActivitySteps.length > 0) && (
+                  <div className="setup-chat-message setup-chat-message--assistant">
+                    <strong className="setup-chat-author">Interview Coach</strong>
+                    {setupPending && (
+                      <p className="setup-chat-wait">Preparing your interview…</p>
+                    )}
+                    <ActivityTrace label="Interview preparation" steps={prepareActivitySteps} />
+                  </div>
+                )}
               </div>
             )}
             <form className="setup-form" onSubmit={submitSetup}>
@@ -3154,7 +3330,9 @@ function App() {
                   <span className="setup-plan-hint">Send a message below to change the plan.</span>
                 </div>
               )}
-              <ActivityTrace label="Interview preparation" steps={prepareActivitySteps} />
+              {setupMessages.length === 0 && (
+                <ActivityTrace label="Interview preparation" steps={prepareActivitySteps} />
+              )}
               {setupChatFailed && (
                 <button type="button" className="setup-action setup-retry-button" disabled={setupChatPending}
                   onClick={() => void requestSetupReply(setupMessages, packet)}>Retry</button>
@@ -3375,35 +3553,88 @@ function App() {
                 {!session.dynamicQuestions && ` of ${session.questions.length}`}
               </span>
             </div>
-            <div className={`portrait-wrap ${speakerState ? 'portrait-wrap--speaking' : ''}`}>
-              <img src="/interviewer.jpg" alt="Your interviewer" />
+            <div className="interview-stage-inner">
+              <div className={`portrait-wrap ${speakerState ? 'portrait-wrap--speaking' : ''}`}>
+                <img src="/interviewer.jpg" alt="Your interviewer" />
+              </div>
+              <div className="speaker-status">
+                <span className="speaker-dot" />
+                {speakerState ? 'Interviewer speaking' : 'Interviewer ready'}
+              </div>
+              <h1
+                id="question-title"
+                data-length={currentQuestion.text.length <= 95
+                  ? 'short'
+                  : currentQuestion.text.length <= 190 ? 'medium' : 'long'}
+              >
+                {currentQuestion.text}
+              </h1>
+              <button
+                className="play-question"
+                type="button"
+                onClick={() => void playQuestion()}
+                disabled={feedbackPlaying || feedbackPlaybackPending}
+              >
+                <Icon name="play" size={16} />
+                Play again
+              </button>
+              <p className="audio-note" aria-live="polite">{audioNote}</p>
+              <audio
+                ref={questionAudioRef}
+                src={currentQuestion.audio}
+                onPlay={() => setSpeakerState(true)}
+                onEnded={() => setSpeakerState(false)}
+                onPause={() => setSpeakerState(false)}
+                onError={() => setSpeakerState(false)}
+              />
             </div>
-            <div className="speaker-status">
-              <span className="speaker-dot" />
-              {speakerState ? 'Interviewer speaking' : 'Interviewer ready'}
-            </div>
-            <h1 id="question-title">{currentQuestion.text}</h1>
-            <button
-              className="play-question"
-              type="button"
-              onClick={() => void playQuestion()}
-              disabled={feedbackPlaying || feedbackPlaybackPending}
-            >
-              <Icon name="play" size={16} />
-              Play again
-            </button>
-            <p className="audio-note" aria-live="polite">{audioNote}</p>
-            <audio
-              ref={questionAudioRef}
-              src={currentQuestion.audio}
-              onPlay={() => setSpeakerState(true)}
-              onEnded={() => setSpeakerState(false)}
-              onPause={() => setSpeakerState(false)}
-              onError={() => setSpeakerState(false)}
-            />
           </section>
 
-          <aside className="answer-pane" aria-label="Answer guide and response">
+          <aside className="answer-pane" aria-label="Interview and Coach">
+            {paneAttributes.tabListLabel && (
+              <div
+                className="character-options pane-mode-bar"
+                role="tablist"
+                aria-label={paneAttributes.tabListLabel}
+              >
+                <button
+                  id="pane-tab-interview"
+                  ref={interviewTabRef}
+                  type="button"
+                  role="tab"
+                  data-mode="interviewer"
+                  aria-selected={composerDestination === 'interviewer'}
+                  aria-controls="pane-panel-interview"
+                  tabIndex={composerDestination === 'interviewer' ? 0 : -1}
+                  className={composerDestination === 'interviewer' ? 'is-selected' : ''}
+                  onClick={() => void selectPaneMode('interviewer')}
+                  onKeyDown={(event) => handlePaneTabKeyDown(event, 'interviewer')}
+                >
+                  Interview
+                </button>
+                <button
+                  id="pane-tab-coach"
+                  ref={coachTabRef}
+                  type="button"
+                  role="tab"
+                  data-mode="coach"
+                  aria-selected={composerDestination === 'coach'}
+                  aria-controls="pane-panel-coach"
+                  tabIndex={composerDestination === 'coach' ? 0 : -1}
+                  className={composerDestination === 'coach' ? 'is-selected' : ''}
+                  disabled={assessmentPending}
+                  onClick={() => void selectPaneMode('coach')}
+                  onKeyDown={(event) => handlePaneTabKeyDown(event, 'coach')}
+                >
+                  Coach
+                </button>
+              </div>
+            )}
+            <section
+              className="answer-panel answer-panel--interview"
+              {...paneAttributes.interviewPanel}
+              hidden={isDesktopApp && composerDestination !== 'interviewer'}
+            >
             <div className="answer-content">
               <div className="pane-heading">
                 <h2>Answer guide</h2>
@@ -3473,21 +3704,10 @@ function App() {
                   </div>
                 </div>
               )}
-              {isDesktopApp && !savedAnswer && (
-                <div className="ask-coach-row">
-                  <span>Ask Coach about this question without sending your answer.</span>
-                  <button
-                    className="ask-coach-button"
-                    type="button"
-                    aria-pressed={composerDestination === 'coach'}
-                    onClick={() => void openAskCoach()}
-                    disabled={composerDestination === 'coach' || assessmentPending}
-                  >
-                    Ask coach
-                  </button>
-                </div>
-              )}
-              <div className={`feedback-cue${feedbackPlaying ? ' feedback-cue--speaking' : ''}`}>
+              <div className={`feedback-cue${feedbackPlaying || feedbackPlaybackPending
+                ? ' feedback-cue--speaking'
+                : ''}`}
+              >
                 <div className="coach-identity">
                   <span className="coach-avatar">
                     <img src="/coach-avatar.jpg" alt="" />
@@ -3528,7 +3748,7 @@ function App() {
               {savedAnswer && feedback.played && (
                 <div className="answer-feedback" aria-live="polite">
                   <strong>Coach note</strong>
-                  <p>{currentQuestion.feedback}</p>
+                  <MarkdownText text={currentQuestion.feedback} />
                 </div>
               )}
             </div>
@@ -3538,100 +3758,6 @@ function App() {
                 <span className={listening ? 'listening-dot' : ''} />
                 <p>{micNote}</p>
               </div>
-              {composerDestination === 'coach' ? (
-                <div className="answer-composer coach-composer" aria-label="Ask coach">
-                  <div className="coach-composer-heading">
-                    <h3>Ask coach</h3>
-                    <button
-                      className="coach-back"
-                      type="button"
-                      onClick={() => void backToAnswer()}
-                    >
-                      <Icon name="arrow-left" size={16} />
-                      Back to answer
-                    </button>
-                  </div>
-                  <label className="sr-only" htmlFor="coach-message">Message to Coach</label>
-                  <textarea
-                    id="coach-message"
-                    ref={coachMessageRef}
-                    value={coachDraft}
-                    onKeyDown={(event) => {
-                      handleComposerKeyDown(
-                        event,
-                        () => void sendCoachMessage(),
-                        (value) => {
-                          coachDraftRef.current = value;
-                          setCoachDraft(value);
-                          setCoachReply('');
-                          setCoachRequestError('');
-                        },
-                        !(coachRequestPending || !coachDraft.trim()
-                          || speechCapturePending
-                          || (listening && !desktopCaptureRef.current)),
-                      );
-                    }}
-                    onChange={(event) => {
-                      if (coachReply) stopAudio();
-                      coachDraftRef.current = event.target.value;
-                      setCoachDraft(event.target.value);
-                      setCoachReply('');
-                      setCoachRequestError('');
-                    }}
-                    placeholder="Ask Coach about this question"
-                    rows={4}
-                    disabled={coachRequestPending}
-                  />
-                  <div className="composer-actions">
-                    <button
-                      className="mic-link"
-                      type="button"
-                      onClick={listening
-                        ? () => desktopCaptureRef.current
-                          ? void finishDesktopCapture()
-                          : stopRecognition(false, 'Microphone stopped. You can keep editing.')
-                        : startRecognition}
-                      disabled={coachRequestPending || speechCapturePending
-                        || (!micAvailable && !speechCaptureStatus?.ready && !listening)}
-                    >
-                      <Icon name="mic" />
-                      {listening ? 'Stop microphone' : 'Use microphone'}
-                    </button>
-                    <button
-                      className="primary-button"
-                      type="button"
-                      onClick={() => void sendCoachMessage()}
-                      disabled={coachRequestPending || !coachDraft.trim()
-                        || speechCapturePending
-                        || (listening && !desktopCaptureRef.current)}
-                    >
-                      {coachRequestPending ? 'Sending…' : 'Send to coach'}
-                    </button>
-                  </div>
-                  {coachRequestError && (
-                    <p className="assessment-error" role="alert">{coachRequestError}</p>
-                  )}
-                  <ActivityTrace label="Coach activity" steps={coachActivitySteps} />
-                  {coachReply && (
-                    <section className="coach-reply" aria-live="polite">
-                      <div className="coach-reply-heading">
-                        <img src="/coach-avatar.jpg" alt="" />
-                        <strong>Coach reply</strong>
-                      </div>
-                      <p>{coachReply}</p>
-                      <button
-                        className="secondary-button"
-                        type="button"
-                        onClick={() => void hearCoachReply()}
-                        disabled={feedbackPlaying || feedbackPlaybackPending}
-                      >
-                        <Icon name="play" size={16} />
-                        Hear reply
-                      </button>
-                    </section>
-                  )}
-                </div>
-              ) : (
               <div className="answer-composer">
                 <label className="sr-only" htmlFor="answer-draft">Type your answer</label>
                 <textarea
@@ -3734,8 +3860,131 @@ function App() {
                   </button>
                 </div>
               </div>
-              )}
             </div>
+            </section>
+
+            {paneAttributes.coachPanel && (
+              <section
+                {...paneAttributes.coachPanel}
+                className="answer-panel coach-pane"
+                hidden={composerDestination !== 'coach'}
+              >
+              <div className="coach-scroll">
+                <div className={`coach-identity${feedbackPlaying || feedbackPlaybackPending
+                  ? ' coach-identity--speaking'
+                  : ''}`}
+                >
+                  <span className="coach-avatar">
+                    <img src="/coach-avatar.jpg" alt="" />
+                    <span className="coach-voice-bars" aria-hidden="true">
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                  </span>
+                  <span className="coach-role">
+                    <strong>Coach</strong>
+                    <span aria-live="polite">
+                      {feedbackPlaying ? 'Speaking' : feedbackPlaybackPending ? 'Preparing' : 'Ready'}
+                    </span>
+                  </span>
+                </div>
+                <p className="coach-pane-copy">
+                  Ask Coach about this question or the answer guide. Your interview draft stays unchanged.
+                </p>
+                {coachRequestPending && (
+                  <p className="coach-request-status" role="status">Coach is preparing a reply…</p>
+                )}
+                <ActivityTrace label="Coach activity" steps={coachActivitySteps} />
+                {coachRequestError && (
+                  <p className="assessment-error" role="alert">{coachRequestError}</p>
+                )}
+                {coachReply && (
+                  <section className="coach-reply" aria-live="polite">
+                    <div className="coach-reply-heading">
+                      <img src="/coach-avatar.jpg" alt="" />
+                      <strong>Coach reply</strong>
+                    </div>
+                    <MarkdownText text={coachReply} />
+                    <button
+                      className="secondary-button"
+                      type="button"
+                      onClick={() => void hearCoachReply()}
+                      aria-pressed={feedbackPlaying || feedbackPlaybackPending}
+                    >
+                      <Icon name={feedbackPlaying || feedbackPlaybackPending ? 'stop' : 'play'} size={16} />
+                      {feedbackPlaying || feedbackPlaybackPending ? 'Stop reply' : 'Hear reply'}
+                    </button>
+                  </section>
+                )}
+              </div>
+              <div className="answer-compose-wrap coach-compose-wrap">
+                <div className="mic-status">
+                  <span className={listening ? 'listening-dot' : ''} />
+                  <p>{micNote}</p>
+                </div>
+                <div className="answer-composer coach-composer" aria-label="Ask Coach">
+                  <label className="sr-only" htmlFor="coach-message">Message to Coach</label>
+                  <textarea
+                    id="coach-message"
+                    ref={coachMessageRef}
+                    value={coachDraft}
+                    onKeyDown={(event) => {
+                      handleComposerKeyDown(
+                        event,
+                        () => void sendCoachMessage(),
+                        (value) => {
+                          coachDraftRef.current = value;
+                          setCoachDraft(value);
+                          setCoachReply('');
+                          setCoachRequestError('');
+                        },
+                        !(coachRequestPending || !coachDraft.trim()
+                          || speechCapturePending
+                          || (listening && !desktopCaptureRef.current)),
+                      );
+                    }}
+                    onChange={(event) => {
+                      if (coachReply) stopAudio();
+                      coachDraftRef.current = event.target.value;
+                      setCoachDraft(event.target.value);
+                      setCoachReply('');
+                      setCoachRequestError('');
+                    }}
+                    placeholder="Ask Coach about this question"
+                    rows={4}
+                    disabled={coachRequestPending}
+                  />
+                  <div className="composer-actions">
+                    <button
+                      className="mic-link"
+                      type="button"
+                      onClick={listening
+                        ? () => desktopCaptureRef.current
+                          ? void finishDesktopCapture()
+                          : stopRecognition(false, 'Microphone stopped. You can keep editing.')
+                        : startRecognition}
+                      disabled={coachRequestPending || speechCapturePending
+                        || (!micAvailable && !speechCaptureStatus?.ready && !listening)}
+                    >
+                      <Icon name="mic" />
+                      {listening ? 'Stop microphone' : 'Use microphone'}
+                    </button>
+                    <button
+                      className="primary-button"
+                      type="button"
+                      onClick={() => void sendCoachMessage()}
+                      disabled={coachRequestPending || !coachDraft.trim()
+                        || speechCapturePending
+                        || (listening && !desktopCaptureRef.current)}
+                    >
+                      {coachRequestPending ? 'Sending…' : 'Send to coach'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              </section>
+            )}
             <audio
               ref={feedbackAudioRef}
               src={currentQuestion.feedbackAudio}
@@ -3779,7 +4028,7 @@ function App() {
                   <h3>{label}</h3>
                   {items.map((text, index) => (
                     <article className="review-row" key={`${label}-${index}`}>
-                      <p>{text}</p>
+                      <MarkdownText text={text} />
                     </article>
                   ))}
                 </div>

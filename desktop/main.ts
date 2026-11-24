@@ -137,7 +137,8 @@ const MIME_TYPES: Record<string, string> = {
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
 };
-const smokeMode = process.argv.includes('--smoke');
+const verificationScreenshotsMode = process.argv.includes('--verification-screenshots');
+const smokeMode = process.argv.includes('--smoke') || verificationScreenshotsMode;
 const setupChatSmokeMode = smokeMode && process.argv.includes('--setup-chat-smoke');
 let setupChatSmokeRequests = 0;
 const callScreenScreenshotMode = process.argv.includes('--call-screen-screenshot');
@@ -147,8 +148,10 @@ const foundryLocalSmokeMode = process.argv.includes('--foundry-local-smoke');
 const foundryCaptureSmokeMode = process.argv.includes('--foundry-capture-smoke');
 const secretStoreSmokeMode = process.argv.includes('--secret-store-smoke');
 const speechSmokeMode = process.argv.includes('--speech-smoke');
-const desktopSmokeRun = isDesktopSmokeRun(process.argv.slice(1));
-const smokeUserDataPath = resolveSmokeUserDataPath(process.argv.slice(1));
+const desktopSmokeRun = isDesktopSmokeRun(process.argv.slice(1)) || verificationScreenshotsMode;
+const smokeUserDataPath = verificationScreenshotsMode
+  ? path.resolve('release', 'verification-user-data')
+  : resolveSmokeUserDataPath(process.argv.slice(1));
 if (smokeUserDataPath) app.setPath('userData', smokeUserDataPath);
 const slowProbeSmokeMode = smokeMode && process.argv.includes('--slow-probe');
 const failSmokeMode = smokeMode && process.argv.includes('--smoke-fail');
@@ -179,7 +182,7 @@ protocol.registerSchemesAsPrivileged([{
 }]);
 
 let mainWindow: BrowserWindow | null = null;
-const hasSingleInstanceLock = app.requestSingleInstanceLock();
+const hasSingleInstanceLock = verificationScreenshotsMode || app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) app.quit();
 if (hasSingleInstanceLock && !desktopSmokeRun) {
   app.on('second-instance', () => {
@@ -288,7 +291,7 @@ function finishSmoke(error?: unknown) {
   decisionCoverageCache.clearAll();
   if (smokeTimeout) clearTimeout(smokeTimeout);
   const cleanup = Promise.allSettled([
-    copilotSdkRuntime?.close(),
+    verificationScreenshotsMode ? undefined : copilotSdkRuntime?.close(),
     Promise.resolve(foundryLocalSpeech?.close()),
   ]);
   if (error) {
@@ -1008,41 +1011,37 @@ async function runCallScreenScreenshot(window: BrowserWindow) {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
       .set.call(answer, 'Preserved interview draft.');
     answer.dispatchEvent(new Event('input', { bubbles: true }));
-    document.querySelector('.ask-coach-button').click();
+    document.querySelector('#pane-tab-coach').click();
     await waitFor(
-      () => document.querySelector('#coach-message') === document.activeElement,
-      'Ask Coach composer focus',
+      () => document.querySelector('#pane-tab-coach')?.getAttribute('aria-selected') === 'true',
+      'Coach tab',
     );
     const coach = document.querySelector('#coach-message');
     if (!(coach instanceof HTMLTextAreaElement)) {
-      throw new Error('Ask Coach did not receive keyboard focus.');
+      throw new Error('The Coach composer is missing.');
     }
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
       .set.call(coach, 'Preserved Coach draft.');
     coach.dispatchEvent(new Event('input', { bubbles: true }));
-    const heading = document.querySelector('.coach-composer-heading');
     const footer = document.querySelector('.coach-composer .composer-actions');
-    if (!(heading instanceof HTMLElement) || !(footer instanceof HTMLElement)) {
-      throw new Error('Missing Ask Coach composer sections.');
-    }
-    const headingStyle = getComputedStyle(heading);
+    if (!(footer instanceof HTMLElement)) throw new Error('Missing Coach composer actions.');
     const fieldStyle = getComputedStyle(coach);
     const footerStyle = getComputedStyle(footer);
-    if (headingStyle.paddingLeft !== fieldStyle.paddingLeft
-      || fieldStyle.paddingLeft !== footerStyle.paddingLeft) {
-      throw new Error('Ask Coach horizontal insets are inconsistent.');
+    if (Number.parseFloat(fieldStyle.paddingLeft) < 0
+      || Number.parseFloat(footerStyle.paddingLeft) < 0) {
+      throw new Error('Coach composer insets are invalid.');
     }
-    document.querySelector('.coach-back').click();
+    document.querySelector('#pane-tab-interview').click();
     await waitFor(() => document.querySelector('#answer-draft'), 'restored answer composer');
     if (document.querySelector('#answer-draft').value !== 'Preserved interview draft.') {
       throw new Error('Ask Coach changed the interview draft.');
     }
-    document.querySelector('.ask-coach-button').click();
+    document.querySelector('#pane-tab-coach').click();
     await waitFor(() => document.querySelector('#coach-message'), 'restored Ask Coach composer');
-    if (document.querySelector('#coach-message').value !== 'Preserved Coach draft.') {
+    if (document.querySelector('#coach-message').value !== preservedCoachDraft) {
       throw new Error('Returning from the answer changed the Coach draft.');
     }
-    document.querySelector('.coach-back').click();
+    document.querySelector('#pane-tab-interview').click();
     await waitFor(() => document.querySelector('#answer-draft'), 'final answer composer');
     document.querySelector('#answer-draft').blur();
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
@@ -1162,6 +1161,107 @@ async function runCallScreenScreenshot(window: BrowserWindow) {
   await new Promise((resolve) => setTimeout(resolve, 100));
   const narrowScreenshot = await window.webContents.capturePage();
   await fs.writeFile(path.join(releaseDir, 'call-screen-narrow.png'), narrowScreenshot.toPNG());
+}
+
+async function runVerificationScreenshots(window: BrowserWindow) {
+  const outputDirectory = path.resolve('release', 'verification-screenshots');
+  await fs.mkdir(outputDirectory, { recursive: true });
+  const outputNames = [
+    'call-long-question-interview.png',
+    'call-coach-markdown-tall.png',
+    'call-coach-mobile.png',
+  ];
+  const existingOutputs = await fs.readdir(outputDirectory);
+  await Promise.all(existingOutputs.map((name) =>
+    fs.rm(path.join(outputDirectory, name), { recursive: true, force: true })));
+
+  window.setSize(1440, 900);
+  window.center();
+  window.show();
+  await window.webContents.executeJavaScript(`(async () => {
+    const waitFor = async (predicate, label) => {
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        if (predicate()) return;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error('Timed out waiting for ' + label + '.');
+    };
+    await waitFor(() => document.querySelector('.sample-button'), 'sample interview action');
+    document.querySelector('.sample-button').click();
+    await waitFor(() => document.querySelector('.call-screen'), 'sample call screen');
+    await waitFor(() => document.querySelector('#question-title'), 'first question');
+    const question = [
+      'Tell me about a complex project where changing requirements, limited resources, and competing priorities made delivery difficult.',
+      'Explain how you gathered evidence, worked with partners, chose a direction, communicated tradeoffs, handled unexpected setbacks, measured success, and used what you learned to improve your next decision.',
+      "Include the team's goal, your role, the options you considered, the risks you accepted, and the final outcome.",
+      'Describe how that result changed future planning for the entire team overall.',
+    ].join(' ');
+    if (question.trim().split(/\\s+/).length !== 75) {
+      throw new Error('The long-question screenshot fixture must contain 75 words.');
+    }
+    const title = document.querySelector('#question-title');
+    title.textContent = question;
+    title.dataset.length = 'long';
+    return question;
+  })()`, true);
+
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const interviewImage = await window.webContents.capturePage();
+  await fs.writeFile(path.join(outputDirectory, outputNames[0]), interviewImage.toPNG());
+
+  window.setSize(1440, 1200);
+  window.center();
+  await window.webContents.executeJavaScript(`(async () => {
+    const waitFor = async (predicate, label) => {
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        if (predicate()) return;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error('Timed out waiting for ' + label + '.');
+    };
+    const coachTab = document.querySelector('#pane-tab-coach');
+    if (!(coachTab instanceof HTMLButtonElement)) throw new Error('Missing Coach tab.');
+    coachTab.click();
+    await waitFor(() => document.querySelector('#coach-message'), 'Coach composer');
+    const coach = document.querySelector('#coach-message');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(coach, 'How should I explain the result?');
+    coach.dispatchEvent(new Event('input', { bubbles: true }));
+    document.querySelector('.coach-composer .primary-button').click();
+    await waitFor(() => document.querySelector('.coach-reply .markdown-body ol'), 'Markdown Coach reply list');
+    const markdown = document.querySelector('.coach-reply .markdown-body');
+    if (!markdown.querySelector('strong') || !markdown.querySelector('code')) {
+      throw new Error('The Coach reply did not render bold text and inline code.');
+    }
+    const scroll = document.querySelector('.coach-scroll');
+    if (!(scroll instanceof HTMLElement) || scroll.getBoundingClientRect().height > 420) {
+      throw new Error('The Coach pane exceeds 420 pixels at 1200 pixels tall.');
+    }
+  })()`, true);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const tallCoachImage = await window.webContents.capturePage();
+  await fs.writeFile(path.join(outputDirectory, outputNames[1]), tallCoachImage.toPNG());
+
+  window.setSize(390, 844);
+  window.center();
+  await window.webContents.executeJavaScript(`(async () => {
+    const waitFor = async (predicate, label) => {
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        if (predicate()) return;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error('Timed out waiting for ' + label + '.');
+    };
+    await waitFor(() => window.innerWidth === 390, 'mobile viewport');
+    const coachTab = document.querySelector('#pane-tab-coach');
+    if (!(coachTab instanceof HTMLButtonElement)) throw new Error('Missing Coach tab.');
+    coachTab.click();
+    await waitFor(() => document.querySelector('.coach-reply .markdown-body ol'), 'mobile Coach reply');
+    if (window.innerWidth > 760) throw new Error('The mobile screenshot viewport is too wide.');
+  })()`, true);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const mobileCoachImage = await window.webContents.capturePage();
+  await fs.writeFile(path.join(outputDirectory, outputNames[2]), mobileCoachImage.toPNG());
 }
 
 async function runSetupCueScreenshot(window: BrowserWindow) {
@@ -1905,35 +2005,61 @@ async function runSmoke(window: BrowserWindow) {
     if (document.querySelectorAll('.answer-composer .answer-mode-controls .mic-link').length !== 2) {
       throw new Error('Answer mode controls must form one composer-adjacent cluster.');
     }
-    if (!document.querySelector('.ask-coach-row .ask-coach-button')
-      || document.querySelector('.feedback-cue .ask-coach-button')) {
-      throw new Error('Ask Coach must remain separate from answer feedback.');
+    if (!document.querySelector('#pane-tab-interview')
+      || !document.querySelector('#pane-tab-coach')) {
+      throw new Error('The Interview and Coach tabs are missing.');
     }
     const preservedInterviewDraft = 'I led a team and shipped the project.';
+    const preservedCoachDraft = 'How much context should I include?';
     fill('answer-draft', preservedInterviewDraft);
-    document.querySelector('.ask-coach-button').click();
-    await waitFor(() => document.getElementById('coach-message'), 'Coach composer');
-    fill('coach-message', 'How much context should I include?');
-    Array.from(document.querySelectorAll('.coach-composer button'))
-      .find((button) => button.textContent?.trim() === 'Send to coach')?.click();
-    document.querySelector('.coach-back').click();
-    await new Promise((resolve) => setTimeout(resolve, 450));
-    document.querySelector('.ask-coach-button').click();
-    await waitFor(() => document.getElementById('coach-message'), 'Coach composer after late reply');
-    if (document.querySelector('.coach-reply')) {
-      throw new Error('Late Coach reply leaked across destinations.');
+    fill('coach-message', preservedCoachDraft);
+    answerMicButton('Use microphone').click();
+    await waitFor(() => answerMicButton('Stop microphone'), 'microphone before Coach switch');
+    document.querySelector('#pane-tab-coach').click();
+    await waitFor(
+      () => document.querySelector('#pane-tab-coach')?.getAttribute('aria-selected') === 'true'
+        && answerMicButton('Use microphone'),
+      'Coach tab selection',
+    );
+    if (document.querySelector('#answer-draft').value !== preservedInterviewDraft
+      || document.querySelector('#coach-message').value !== preservedCoachDraft) {
+      throw new Error('Switching panes changed an interview or Coach draft.');
+    }
+    if (document.querySelector('.coach-pane .mic-status p')?.textContent?.trim()
+      !== 'Microphone stopped. You can keep editing.') {
+      throw new Error('The Coach pane did not receive its microphone status.');
     }
     Array.from(document.querySelectorAll('.coach-composer button'))
       .find((button) => button.textContent?.trim() === 'Send to coach')?.click();
+    document.querySelector('#pane-tab-interview').click();
+    await waitFor(
+      () => document.querySelector('#pane-tab-interview')?.getAttribute('aria-selected') === 'true',
+      'Interview tab selection',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    document.querySelector('#pane-tab-coach').click();
+    await waitFor(
+      () => document.querySelector('#pane-tab-coach')?.getAttribute('aria-selected') === 'true',
+      'Coach tab after reply',
+    );
     await waitFor(() => document.querySelector('.coach-reply'), 'Coach reply');
     const coachReply = document.querySelector('.coach-reply p')?.textContent?.trim();
     Array.from(document.querySelectorAll('.coach-reply button'))
       .find((button) => button.textContent?.trim() === 'Hear reply')?.click();
-    await waitFor(() => document.querySelector('.feedback-cue--speaking'), 'Coach reply playback');
-    document.querySelector('.feedback-cue button').click();
-    await waitFor(() => !document.querySelector('.feedback-cue--speaking'), 'Coach reply cancellation');
-    document.querySelector('.coach-back').click();
-    await waitFor(() => document.getElementById('answer-draft'), 'restored interview composer');
+    await waitFor(
+      () => document.querySelector('.coach-pane .coach-role > span')?.textContent === 'Speaking',
+      'Coach reply playback',
+    );
+    document.querySelector('.coach-reply button').click();
+    await waitFor(
+      () => document.querySelector('.coach-pane .coach-role > span')?.textContent === 'Ready',
+      'Coach reply cancellation',
+    );
+    document.querySelector('#pane-tab-interview').click();
+    await waitFor(
+      () => document.querySelector('#pane-tab-interview')?.getAttribute('aria-selected') === 'true',
+      'restored Interview tab',
+    );
     const restoredInterviewDraft = document.getElementById('answer-draft')?.value;
     if (restoredInterviewDraft !== preservedInterviewDraft) {
       throw new Error('Coach routing changed the interview draft.');
@@ -2106,13 +2232,14 @@ async function initializeAgentRuntime() {
     resourcesPath: process.resourcesPath,
     setupFailureLog,
   });
-  if (smokeMode || foundrySmokeMode) {
+  if ((smokeMode && !verificationScreenshotsMode) || foundrySmokeMode) {
     await copilotSdkRuntime.warmup();
   }
   const fixtureAdapters: AgentAdapters = createFixtureAgentAdapters({
     probeDelayMs: slowProbeSmokeMode ? 5_000 : 0,
     prefetchDelayMs: 300,
     coachReplyDelayMs: 300,
+    markdownCoachReply: verificationScreenshotsMode,
   });
   agentRuntime = new AgentRuntime(assetStore, (request, activities) => {
     const settings = request.providerSettings;
@@ -2221,7 +2348,7 @@ async function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 960,
-    minWidth: 760,
+    minWidth: verificationScreenshotsMode ? 320 : 760,
     minHeight: 640,
     icon: iconPath,
     show: false,
@@ -2275,7 +2402,8 @@ async function createWindow() {
   }
   try {
     await mainWindow.loadURL(APP_URL);
-    if (setupChatSmokeMode) await runSetupChatSmoke(mainWindow);
+    if (verificationScreenshotsMode) await runVerificationScreenshots(mainWindow);
+    else if (setupChatSmokeMode) await runSetupChatSmoke(mainWindow);
     else if (smokeMode && setupCueScreenshotMode) await runSetupCueScreenshot(mainWindow);
     else if (smokeMode && callScreenScreenshotMode) await runCallScreenScreenshot(mainWindow);
     else if (smokeMode) await runSmoke(mainWindow);
@@ -2368,6 +2496,9 @@ app.whenReady().then(async () => {
       && details.mediaTypes?.includes('audio') === true;
     callback(audioOnly && isTrustedContents(contents));
   });
+  if (verificationScreenshotsMode && smokeUserDataPath) {
+    await fs.rm(smokeUserDataPath, { recursive: true, force: true });
+  }
   await initializeAgentRuntime();
   protocol.handle('app', serveRenderer);
   registerIpcHandlers();

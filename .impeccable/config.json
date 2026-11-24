@@ -21,6 +21,24 @@
         "value": "24px",
         "createdAt": "2026-11-20T08:37:18.199Z",
         "reason": "Approved in DESIGN.md"
+      },
+      {
+        "rule": "design-system-font-size",
+        "value": "1.65rem",
+        "createdAt": "2026-11-24T04:31:28.822Z",
+        "reason": "User specified this Call question short-text endpoint exactly"
+      },
+      {
+        "rule": "design-system-font-size",
+        "value": "1.35rem",
+        "createdAt": "2026-11-24T04:31:28.924Z",
+        "reason": "User specified this Call question medium-text endpoint exactly"
+      },
+      {
+        "rule": "design-system-font-size",
+        "value": "1.375rem",
+        "createdAt": "2026-11-24T04:31:29.019Z",
+        "reason": "User specified this Call question long-text endpoint exactly"
       }
     ]
   }

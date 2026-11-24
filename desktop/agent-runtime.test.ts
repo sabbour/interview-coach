@@ -836,6 +836,11 @@ describe('agent runtime acceptance', () => {
       expect(modelInput).toContain(question.anchors[0].coveredWhen);
       expect(modelInput).not.toContain('committedAnswer');
       expect(modelInput).not.toContain('privateExcerpts');
+      const asideRequest = requests.find(({ input }) => input.includes('How much context should I give?'));
+      expect(asideRequest?.instructions).toContain(
+        'Format your answer in concise Markdown. Put numbered or bulleted items on separate lines and use bold for key terms. Do not use HTML.',
+      );
+      expect(asideRequest?.maxOutputTokens).toBe(900);
       runtime.closeInterview(prepared.interviewId);
       await expect(runtime.askCoach(aside)).rejects.toThrow('stale');
     } finally {

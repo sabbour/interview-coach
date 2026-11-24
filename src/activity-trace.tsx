@@ -134,7 +134,7 @@ function toolPresentation(step: ActivityStep) {
   const toolName = step.meta?.toolName;
   const meta = step.meta;
   if (toolName === 'skill' || step.name === 'skill-invocation') {
-    return { label: `Reading skill '${meta?.skillName ?? 'skill'}'`, icon: 'wrench' as const };
+    return { label: `Invoking skill '${meta?.skillName ?? 'skill'}'`, icon: 'wrench' as const };
   }
   switch (toolName) {
     case 'web_fetch':
@@ -170,6 +170,17 @@ function ActivityItem({ step }: { step: ActivityStep }) {
 
 function ReasoningItem({ step }: { step: ActivityStep }) {
   const [manualOpen, setManualOpen] = useState<boolean>();
+  const heading = step.meta?.heading || 'Thinking';
+  if (!step.meta?.body?.trim()) {
+    return (
+      <li className={`activity-trace__step activity-trace__step--${step.status}`}>
+        <span className="activity-trace__row" title={heading}>
+          <span className="activity-trace__icon"><Icon name="sparkles" size={15} /></span>
+          <strong className="activity-trace__step-copy">{heading}</strong>
+        </span>
+      </li>
+    );
+  }
   const open = manualOpen ?? (step.status === 'running');
   return (
     <li className={`activity-trace__step activity-trace__step--${step.status}`}>
@@ -178,11 +189,11 @@ function ReasoningItem({ step }: { step: ActivityStep }) {
           type="button"
           className="activity-trace__row activity-trace__reasoning-toggle"
           aria-expanded={open}
-          title={step.meta?.heading || 'Thinking'}
+          title={heading}
           onClick={() => setManualOpen(!open)}
         >
           <span className="activity-trace__icon"><Icon name="sparkles" size={15} /></span>
-          <strong className="activity-trace__step-copy">{step.meta?.heading || 'Thinking'}</strong>
+          <strong className="activity-trace__step-copy">{heading}</strong>
           <Icon name="chevron" size={14} />
         </button>
         {open && step.meta?.body && <p className="activity-trace__reasoning">{step.meta.body}</p>}

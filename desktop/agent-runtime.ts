@@ -903,7 +903,7 @@ export class AgentRuntime {
         bundleRevision: session.bundle.revision,
         evidenceRevision: session.evidenceRevision,
       },
-      instructions: `${session.bundle.roles.coach.instructions}\n\n${session.bundle.skills.review.instructions}\n\nThis is a private coaching question. Answer the explicit message in plain text. Use only the supplied question and frozen guide. Do not score an answer, invent evidence, or include the interview draft.`,
+      instructions: `${session.bundle.roles.coach.instructions}\n\n${session.bundle.skills.review.instructions}\n\nThis is a private coaching question. Format your answer in concise Markdown. Put numbered or bulleted items on separate lines and use bold for key terms. Do not use HTML. Use only the supplied question and frozen guide. Do not score an answer, invent evidence, or include the interview draft.`,
       input: JSON.stringify({
         message: input.message,
         question: { id: question.id, text: question.text },
@@ -928,7 +928,7 @@ export class AgentRuntime {
           },
         },
       },
-      maxOutputTokens: 500,
+      maxOutputTokens: 900,
       store: false,
     };
     const text = await runActivity(activities, 'coach/ask-coach', async () => {

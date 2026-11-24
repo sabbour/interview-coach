@@ -140,6 +140,22 @@ describe('activity trace', () => {
     expect(markup).not.toContain('simple-english');
   });
 
+  it('renders empty reasoning as a plain row without a disclosure control', () => {
+    const markup = renderToStaticMarkup(
+      <ActivityTrace steps={[activity('completed', {
+        category: 'reasoning',
+        name: 'thinking',
+        meta: { heading: 'Reasoning complete', body: ' \n\t ' },
+      })]} />,
+    );
+
+    expect(markup).toContain('<span class="activity-trace__row" title="Reasoning complete">');
+    expect(markup).toContain('<strong class="activity-trace__step-copy">Reasoning complete</strong>');
+    expect(markup).not.toContain('<button');
+    expect(markup).not.toContain('activity-trace__reasoning-toggle');
+    expect(markup).not.toContain('chevron');
+  });
+
   it('auto-expands the active reasoning section and shows the active tool label', () => {
     const markup = renderToStaticMarkup(
       <ActivityTrace steps={[
@@ -202,7 +218,7 @@ describe('activity trace', () => {
       }),
     ];
     const markup = renderToStaticMarkup(<ActivityTrace steps={steps} />);
-    expect(markup).toContain('Reading skill &#x27;coach/observe&#x27;');
+    expect(markup).toContain('Invoking skill &#x27;coach/observe&#x27;');
     expect(markup).toContain('Reading 1-resume.txt');
     expect(markup).not.toContain('AppData');
     expect(markup).toContain('Searching packets for &quot;launch metrics&quot;');

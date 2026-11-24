@@ -18,7 +18,12 @@ function readInput(request: ResponsesRequest): JsonRecord {
   return value;
 }
 
-function fixtureOutput(operation: AgentOperation, input: JsonRecord, includeFrameworkClaims = false) {
+function fixtureOutput(
+  operation: AgentOperation,
+  input: JsonRecord,
+  includeFrameworkClaims = false,
+  markdownCoachReply = false,
+) {
   if (operation === 'research') {
     const context = isRecord(input.publicContext) ? input.publicContext : {};
     return {
@@ -148,7 +153,9 @@ function fixtureOutput(operation: AgentOperation, input: JsonRecord, includeFram
   if (operation === 'review') {
     if (typeof input.message === 'string') {
       return {
-        text: 'Start with one short sentence about the team, problem, and goal. Then focus on your own decision and the result.',
+        text: markdownCoachReply
+          ? '**Start with a clear result.** Then explain the decision.\n\n1. Name the evidence.\n2. Add the outcome with `metrics`.'
+          : 'Start with one short sentence about the team, problem, and goal. Then focus on your own decision and the result.',
       };
     }
     const observations = Array.isArray(input.observations) ? input.observations : [];
@@ -175,6 +182,7 @@ export function createFixtureResponsesAdapter(options: {
   probeDelayMs?: number;
   prefetchDelayMs?: number;
   coachReplyDelayMs?: number;
+  markdownCoachReply?: boolean;
 } = {}): ResponsesAdapter {
   return {
     async create(request) {
@@ -199,6 +207,7 @@ export function createFixtureResponsesAdapter(options: {
           request.operation === 'research'
             && isRecord(request.text.format.schema.properties)
             && Object.hasOwn(request.text.format.schema.properties, 'frameworkClaims'),
+          options.markdownCoachReply,
         )),
         providerVersion: 'fixture-v1',
       };
@@ -211,6 +220,7 @@ export function createFixtureAgentAdapters(
     probeDelayMs?: number;
     prefetchDelayMs?: number;
     coachReplyDelayMs?: number;
+    markdownCoachReply?: boolean;
   } = {},
 ): AgentAdapters {
   return {
