@@ -150,7 +150,7 @@ const secretStoreSmokeMode = process.argv.includes('--secret-store-smoke');
 const speechSmokeMode = process.argv.includes('--speech-smoke');
 const desktopSmokeRun = isDesktopSmokeRun(process.argv.slice(1)) || verificationScreenshotsMode;
 const smokeUserDataPath = verificationScreenshotsMode
-  ? path.resolve('release', 'verification-user-data')
+  ? path.resolve('release', `verification-user-data-${randomUUID()}`)
   : resolveSmokeUserDataPath(process.argv.slice(1));
 if (smokeUserDataPath) app.setPath('userData', smokeUserDataPath);
 const slowProbeSmokeMode = smokeMode && process.argv.includes('--slow-probe');
@@ -2496,9 +2496,6 @@ app.whenReady().then(async () => {
       && details.mediaTypes?.includes('audio') === true;
     callback(audioOnly && isTrustedContents(contents));
   });
-  if (verificationScreenshotsMode && smokeUserDataPath) {
-    await fs.rm(smokeUserDataPath, { recursive: true, force: true });
-  }
   await initializeAgentRuntime();
   protocol.handle('app', serveRenderer);
   registerIpcHandlers();
