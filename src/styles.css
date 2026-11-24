@@ -96,7 +96,11 @@ button:disabled {
 }
 
 .app {
-  min-height: 100vh;
+  display: flex;
+  height: 100dvh;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
   background: var(--workspace);
 }
 
@@ -104,12 +108,19 @@ button:disabled {
   position: relative;
   z-index: 10;
   display: flex;
+  flex: 0 0 auto;
   min-height: 65px;
   align-items: center;
   gap: 20px;
   padding: 0 34px;
   border-bottom: 1px solid var(--divider);
   background: var(--surface);
+}
+
+.app-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .brand {
@@ -279,7 +290,7 @@ button:disabled {
 
 .setup-screen {
   display: grid;
-  min-height: calc(100vh - 65px);
+  min-height: 100%;
   place-items: center;
   padding: 56px 24px 80px;
 }
@@ -289,7 +300,7 @@ button:disabled {
 }
 
 .setup-screen--chat {
-  height: calc(100dvh - 65px);
+  height: 100%;
   min-height: 0;
   align-items: end;
   padding-top: 24px;
@@ -1178,7 +1189,7 @@ button:disabled {
 
 .call-screen {
   display: grid;
-  height: calc(100dvh - 65px);
+  height: 100%;
   min-height: 0;
   overflow: hidden;
   grid-template-columns: minmax(0, 1.75fr) minmax(340px, 0.9fr);
@@ -2694,7 +2705,7 @@ button:disabled {
   }
 
   .setup-screen {
-    min-height: calc(100vh - 58px);
+    min-height: 100%;
     align-items: start;
     padding: 70px 18px 44px;
   }
@@ -2859,7 +2870,7 @@ button:disabled {
 
   .call-screen {
     height: auto;
-    min-height: 0;
+    min-height: 100%;
     overflow: visible;
     grid-template-columns: 1fr;
   }
@@ -2882,15 +2893,18 @@ button:disabled {
   }
 
   .answer-pane {
-    height: min(76dvh, 720px);
-    min-height: 460px;
-    overflow: hidden;
+    display: block;
+    height: auto;
+    min-height: 0;
+    overflow: visible;
     border-top: 1px solid var(--divider);
     border-left: 0;
   }
 
   .answer-content {
-    overflow-y: auto;
+    min-height: auto;
+    flex: none;
+    overflow: visible;
     padding: 28px 20px;
   }
 

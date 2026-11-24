@@ -2410,6 +2410,74 @@ async function runSmoke(window: BrowserWindow) {
     assert.equal(rendererFlow.question, 'What did you decide, and why?');
   }
   assert.equal(rendererFlow.coachReview, 'Coach review');
+  window.setMinimumSize(760, 0);
+  window.setSize(1280, 520);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const shortReviewLayout = await window.webContents.executeJavaScript(`(() => {
+    const header = document.querySelector('.brand-bar');
+    const controls = document.querySelector('.brand-bar .window-controls');
+    const content = document.querySelector('.app-content');
+    if (!(header instanceof HTMLElement)
+      || !(controls instanceof HTMLElement)
+      || !(content instanceof HTMLElement)) {
+      return { error: 'Review title bar, window controls, or content area is missing.' };
+    }
+    if (innerHeight >= 600) {
+      return { error: 'Review smoke did not use a short window height.', viewportHeight: innerHeight };
+    }
+    if (content.scrollHeight <= content.clientHeight) {
+      return {
+        error: 'Review content does not scroll at a short window height.',
+        viewportHeight: innerHeight,
+        contentScrollHeight: content.scrollHeight,
+        contentClientHeight: content.clientHeight,
+      };
+    }
+    content.scrollTop = content.scrollHeight;
+    const headerRect = header.getBoundingClientRect();
+    const controlsRect = controls.getBoundingClientRect();
+    if (Math.abs(headerRect.top) > 1 || headerRect.bottom > innerHeight) {
+      return {
+        error: 'The review title bar moved out of view while content scrolled.',
+        headerTop: headerRect.top,
+        headerBottom: headerRect.bottom,
+        viewportHeight: innerHeight,
+      };
+    }
+    if (controlsRect.top < 0 || controlsRect.bottom > headerRect.bottom
+      || controlsRect.bottom > innerHeight) {
+      return {
+        error: 'Window controls moved out of view while review content scrolled.',
+        controlsTop: controlsRect.top,
+        controlsBottom: controlsRect.bottom,
+        headerBottom: headerRect.bottom,
+        viewportHeight: innerHeight,
+      };
+    }
+    if (content.scrollTop <= 0 || document.scrollingElement?.scrollTop !== 0) {
+      return {
+        error: 'Review content did not scroll inside the app shell.',
+        contentScrollTop: content.scrollTop,
+        documentScrollTop: document.scrollingElement?.scrollTop,
+      };
+    }
+    const layout = {
+      viewportHeight: innerHeight,
+      headerTop: headerRect.top,
+      controlsTop: controlsRect.top,
+      contentScrollTop: content.scrollTop,
+    };
+    content.scrollTop = 0;
+    return layout;
+  })()`, true);
+  assert.equal(shortReviewLayout.error, undefined, JSON.stringify(shortReviewLayout));
+  assert.ok(shortReviewLayout.viewportHeight < 600);
+  assert.ok(Math.abs(shortReviewLayout.headerTop) <= 1);
+  assert.ok(shortReviewLayout.controlsTop >= 0);
+  assert.ok(shortReviewLayout.contentScrollTop > 0);
+  window.setMinimumSize(760, 640);
+  window.setSize(1440, 960);
+  await new Promise((resolve) => setTimeout(resolve, 150));
   const secondStartWorked = await window.webContents.executeJavaScript(`(async () => {
     const waitFor = async (predicate, label) => {
       for (let attempt = 0; attempt < 400; attempt += 1) {

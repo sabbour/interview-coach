@@ -266,7 +266,7 @@ describe('activity trace', () => {
           seq: 1,
           category: 'tool',
           name: 'web-search',
-          meta: { toolName: 'web_search', failureReason: 'Blocked query' },
+          meta: { toolName: 'web_search', failureReason: 'Search failed' },
         }),
         activity('failed', {
           id: 'scope-1:2',
@@ -279,7 +279,7 @@ describe('activity trace', () => {
     );
 
     expect(markup).toContain('Failed (HTTP 404)');
-    expect(markup).toContain('Failed (Blocked query)');
+    expect(markup).toContain('Failed (Search failed)');
     expect(markup).toContain('Failed</span>');
     expect(markup).not.toContain('private network response');
   });

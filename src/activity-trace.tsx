@@ -227,7 +227,7 @@ function ReasoningItem({ step }: { step: ActivityStep }) {
 function ToolItem({ step }: { step: ActivityStep }) {
   const { label, icon } = toolPresentation(step);
   const reason = step.meta?.failureReason;
-  const safeReason = reason && /^(?:HTTP \d{3}|Fetch failed|Blocked query|Timed out|Transport error|Limit reached|Search failed)$/.test(reason)
+  const safeReason = reason && /^(?:HTTP \d{3}|Fetch failed|Timed out|Transport error|Limit reached|Search failed)$/.test(reason)
     ? reason
     : undefined;
   const failureLabel = step.status === 'failed'

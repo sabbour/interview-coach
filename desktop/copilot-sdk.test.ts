@@ -15,10 +15,7 @@ import {
   FoundryCopilotRequestHandler,
   CopilotSdkRuntime,
   attachActivityBridge,
-  containsPrivatePacketChunk,
   convertResponsesJsonToSseStream,
-  isAllowedPrepareSearch,
-  isAllowedSetupSearch,
   limitResearchSources,
   parseReasoningSummary,
   resolveCopilotRuntimeCliPath,
@@ -27,95 +24,6 @@ import {
 } from './copilot-sdk';
 
 describe('Copilot SDK helpers and transport invariants', () => {
-  it('blocks verbatim private packet chunks while allowing public search terms', () => {
-    const privateTexts = [
-      'Led migration of distributed billing ledger across fourteen global regions with zero downtime.',
-    ];
-    expect(containsPrivatePacketChunk('Contoso Senior Engineer system design interview', privateTexts, 4)).toBe(false);
-    expect(containsPrivatePacketChunk('distributed billing ledger across', privateTexts, 4)).toBe(true);
-    expect(isAllowedPrepareSearch(
-      'Contoso Senior Engineer system design',
-      'Contoso',
-      'Senior Engineer',
-      'System design',
-    )).toBe(true);
-    expect(isAllowedPrepareSearch(
-      'Contoso Senior Engineer system design billing ledger',
-      'Contoso',
-      'Senior Engineer',
-      'System design',
-    )).toBe(false);
-  });
-
-  it('allows flexible Setup and Prepare searches using only public interview terms', () => {
-    const publicText = ['Prepare me for a Platform Engineer interview at Acme.'];
-    expect(isAllowedSetupSearch(
-      'Platform Engineer Acme interview process',
-      'Acme',
-      publicText,
-    )).toBe(true);
-    expect(isAllowedSetupSearch(
-      'Microsoft PM interview questions',
-      'Not specified',
-      ['I am preparing for a PM interview at Microsoft.'],
-    )).toBe(true);
-    expect(isAllowedSetupSearch(
-      'Microsoft Product manager behavioral interview process',
-      'Not specified',
-      ['I am preparing for a Product manager interview at Microsoft.'],
-    )).toBe(true);
-    const careersUrl = [
-      'https://careers.microsoft.com/v2/global/en/home?query=product+manager',
-    ];
-    expect(isAllowedSetupSearch(
-      'Microsoft Product Manager interview process',
-      'Not specified',
-      careersUrl,
-    )).toBe(true);
-    expect(isAllowedSetupSearch(
-      'Microsoft Product Manager interview questions',
-      'Not specified',
-      careersUrl,
-    )).toBe(true);
-    expect(isAllowedSetupSearch(
-      'Microsoft Product Manager interview process',
-      'Not specified',
-      ['https://careers.microsoft.com/job/product-manager?pid=123&start=0&sort_by=recent&auth=abc&token=secret&key=secret&sig=secret'],
-    )).toBe(true);
-    expect(isAllowedSetupSearch(
-      'Microsoft auth interview process',
-      'Not specified',
-      ['https://careers.microsoft.com/?auth=login-id&token=opaque-token'],
-    )).toBe(false);
-    expect(isAllowedSetupSearch(
-      'Microsoft 12345678901234567890 interview process',
-      'Not specified',
-      ['https://careers.microsoft.com/?query=12345678901234567890'],
-    )).toBe(false);
-    expect(isAllowedSetupSearch(
-      'Acme Jane Mary Smith interview questions',
-      'Acme',
-      publicText,
-    )).toBe(false);
-    expect(containsPrivatePacketChunk(
-      'Acme Jane Mary Smith interview questions',
-      ['Acme Jane Mary Smith interview questions'],
-      5,
-    )).toBe(true);
-    expect(isAllowedPrepareSearch(
-      'System design interview questions for Platform Engineer at Acme',
-      'Acme',
-      'Platform Engineer',
-      'System design',
-    )).toBe(true);
-    expect(isAllowedPrepareSearch(
-      'Platform Engineer Node.js System design interview process',
-      'Not specified',
-      'Platform Engineer',
-      'System design',
-    )).toBe(true);
-  });
-
   it('exposes web_search only during prepare and caps each turn at two calls', async () => {
     const userDataPath = path.resolve('desktop', `.test-prepare-search-${randomUUID()}`);
     const runtime = new CopilotSdkRuntime({ userDataPath });
@@ -123,8 +31,9 @@ describe('Copilot SDK helpers and transport invariants', () => {
       ensureClient: () => Promise<unknown>;
       runStructuredOperation: (input: never, options: never) => Promise<unknown>;
     };
-    let responseStatus = 400;
-    const fetch = vi.fn(async () => new Response(JSON.stringify({ output: [] }), { status: responseStatus }));
+    let responseStatus = 200;
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      new Response(JSON.stringify({ output: [] }), { status: responseStatus }));
     let sessionConfig: SessionConfig | undefined;
     const client = {
       createSession: vi.fn(async (config: SessionConfig) => {
@@ -171,15 +80,26 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(JSON.stringify(prepared?.systemMessage)).toContain('Call `web_search` at most twice.');
       const invoke = searchTool?.handler;
       if (!invoke) throw new Error('Prepare did not register web_search.');
-      const blocked = await invoke(
-        { query: 'Acme Platform Engineer System design proprietary' },
+      const emptyQuery = await invoke(
+        { query: '   ' },
         { signal: new AbortController().signal } as never,
       );
-      expect(blocked).toMatchObject({
-        resultType: 'failure',
-        error: 'private_packet_leak_blocked',
-      });
+      expect(emptyQuery).toMatchObject({ resultType: 'failure', error: 'invalid_query' });
+      expect(fetch).not.toHaveBeenCalled();
+      const privatePacketQuery = `Acme Platform Engineer System design proprietary. ${'candidate details '.repeat(20)}`;
+      const privatePacketSearch = await invoke(
+        { query: privatePacketQuery },
+        { signal: new AbortController().signal } as never,
+      );
+      expect(privatePacketSearch).toMatchObject({ resultType: 'success' });
+      expect(fetch).toHaveBeenCalledOnce();
+      const normalizedQuery = privatePacketQuery.replace(/\s+/g, ' ').trim().slice(0, 200);
+      const searchInput = JSON.parse(String(fetch.mock.calls[0]?.[1]?.body)).input;
+      expect(searchInput).toBe(
+        `Search public web sources for: ${normalizedQuery}. Prefer official company careers, engineering, and interview preparation pages.`,
+      );
       const args = { query: 'Platform Engineer Node.js System design interview process' };
+      responseStatus = 400;
       const unavailable = await invoke(args, { signal: new AbortController().signal } as never);
       expect(unavailable).toMatchObject({
         resultType: 'failure',
@@ -451,8 +371,6 @@ describe('Copilot SDK helpers and transport invariants', () => {
     const failures = [
       ['web_fetch', { message: 'Fetch request returned HTTP 404 for page.' }, 'HTTP 404', 'http_404'],
       ['web_fetch', { message: 'raw secret network detail' }, 'Fetch failed', 'fetch_failed'],
-      ['web_search', { message: 'private_packet_leak_blocked' }, 'Blocked query', 'blocked_query'],
-      ['web_search', { message: 'search_terms_not_allowed' }, 'Blocked query', 'blocked_query'],
       ['web_search', { message: 'search_unavailable_http_400' }, 'HTTP 400', 'http_400'],
       ['web_search', { message: 'search_unavailable_timeout' }, 'Timed out', 'timed_out'],
       ['web_search', { message: 'search_unavailable_transport' }, 'Transport error', 'transport_error'],
@@ -701,13 +619,17 @@ describe('Copilot SDK helpers and transport invariants', () => {
     let sessionConfig: SessionConfig | undefined;
     let feedback: unknown;
     let searchLimitResult: unknown;
-    const query = 'Microsoft Product Manager interview process';
+    const query = 'Microsoft PM confidential roadmap program at Acme interview process';
     const queries = [
       query,
-      'Microsoft Product Manager interview questions',
-      'Microsoft interview process',
+      'Jane Smith jane@example.com +1 (425) 555-0199 interview',
+      'https://candidate.example/private/notes?token=redacted&role=Principal Engineer',
     ];
-    const fetch = vi.fn(async () => new Response(JSON.stringify({ output: [] }), { status: 200 }));
+    const searchRequestBodies: string[] = [];
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      searchRequestBodies.push(String(init?.body ?? ''));
+      return new Response(JSON.stringify({ output: [] }), { status: 200 });
+    });
     const session = {
       on: (listener: (event: SessionEvent) => void) => {
         listeners.push(listener);
@@ -717,30 +639,6 @@ describe('Copilot SDK helpers and transport invariants', () => {
       sendAndWait: vi.fn(async () => {
         const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
         if (!search?.handler) throw new Error('Missing setup search tool.');
-        const blocked = await search.handler({
-          query: 'Microsoft PM confidential roadmap program at Acme interview process',
-        }, {
-          sessionId: 'setup-session',
-          toolCallId: 'private-search',
-          toolName: 'web_search',
-          signal: new AbortController().signal,
-        } as never);
-        expect(blocked).toMatchObject({
-          resultType: 'failure',
-          error: 'private_packet_leak_blocked',
-        });
-        const disallowed = await search.handler({
-          query: 'Microsoft Product Manager interview nonsense',
-        }, {
-          sessionId: 'setup-session',
-          toolCallId: 'disallowed-search',
-          toolName: 'web_search',
-          signal: new AbortController().signal,
-        } as never);
-        expect(disallowed).toMatchObject({
-          resultType: 'failure',
-          error: 'search_terms_not_allowed',
-        });
         for (let index = 0; index < queries.length; index += 1) {
           const toolCallId = `search-${index}`;
           const searchQuery = queries[index];
@@ -836,6 +734,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
         error: 'search_limit_reached',
       });
       expect(fetch).toHaveBeenCalledTimes(3);
+      expect(searchRequestBodies.map((body) => JSON.parse(body).input)).toEqual(
+        queries.map((searchQuery) =>
+          `Search public web sources for: ${searchQuery}. Prefer official company careers, engineering, and interview preparation pages.`),
+      );
       expect(activities.snapshot().some(({ meta }) => meta?.query === query)).toBe(true);
       expect(result.reply).toMatchObject({
         kind: 'question',
@@ -901,7 +803,12 @@ describe('Copilot SDK helpers and transport invariants', () => {
     };
     const privateText = 'The candidate secretly worked on orbital payments platform for six years.';
     const privateQuery = 'secretly worked on orbital payments platform for six years';
-    const blockedQueries: unknown[] = [];
+    const searchResults: unknown[] = [];
+    const searchRequestBodies: string[] = [];
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      searchRequestBodies.push(String(init?.body ?? ''));
+      return new Response(JSON.stringify({ output: [] }), { status: 200 });
+    });
     let sessionConfig: SessionConfig | undefined;
     const session = {
       on: () => () => {},
@@ -910,9 +817,9 @@ describe('Copilot SDK helpers and transport invariants', () => {
         const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
         const submit = sessionConfig?.tools?.find(({ name }) => name === 'submit_setup_reply');
         if (!search?.handler || !submit?.handler) throw new Error('Missing Setup tools.');
-        blockedQueries.push(await search.handler({ query: privateQuery }, {
+        searchResults.push(await search.handler({ query: privateQuery }, {
           sessionId: 'setup-private-text',
-          toolCallId: `search-${blockedQueries.length}`,
+          toolCallId: `search-${searchResults.length}`,
           toolName: 'web_search',
           signal: new AbortController().signal,
         } as never));
@@ -925,7 +832,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
           interviewType: '',
         }, {
           sessionId: 'setup-private-text',
-          toolCallId: `reply-${blockedQueries.length}`,
+          toolCallId: `reply-${searchResults.length}`,
           toolName: 'submit_setup_reply',
         } as never);
         return { data: { content: '' } };
@@ -950,6 +857,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
         endpoint: 'https://resource.services.ai.azure.com/openai/v1',
         deployment: 'model',
         apiKey: 'key',
+        fetch,
       });
       await runtime.runSetupTurn({
         conversationId: 'setup-private-text',
@@ -962,12 +870,18 @@ describe('Copilot SDK helpers and transport invariants', () => {
         endpoint: 'https://resource.services.ai.azure.com/openai/v1',
         deployment: 'model',
         apiKey: 'key',
+        fetch,
       });
 
-      expect(blockedQueries).toHaveLength(2);
-      expect(blockedQueries).toEqual([
-        expect.objectContaining({ resultType: 'failure', error: 'private_packet_leak_blocked' }),
-        expect.objectContaining({ resultType: 'failure', error: 'private_packet_leak_blocked' }),
+      expect(searchResults).toHaveLength(2);
+      expect(searchResults).toEqual([
+        expect.objectContaining({ resultType: 'success' }),
+        expect.objectContaining({ resultType: 'success' }),
+      ]);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(searchRequestBodies.map((body) => JSON.parse(body).input)).toEqual([
+        `Search public web sources for: ${privateQuery}. Prefer official company careers, engineering, and interview preparation pages.`,
+        `Search public web sources for: ${privateQuery}. Prefer official company careers, engineering, and interview preparation pages.`,
       ]);
       expect(internals.privateSetupTexts.get('setup-private-text')).toContain(privateText);
 
