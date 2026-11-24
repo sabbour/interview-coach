@@ -175,3 +175,13 @@ export function createActivityRecorder(
     snapshot: () => steps.map((step) => ({ ...step, target: { ...step.target }, meta: step.meta && { ...step.meta } })),
   };
 }
+
+export function runDeciderActivity<T>(
+  activities: ActivityRecorder,
+  operation: () => T | Promise<T>,
+): Promise<T> {
+  if (activities.snapshot().some((step) => step.name === 'decider')) {
+    return Promise.resolve().then(operation);
+  }
+  return activities.run('tool', 'decider', operation);
+}

@@ -1,4 +1,8 @@
+// @vitest-environment happy-dom
+
+import { act } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
 import type { ActivityStep } from '../desktop/activity';
 import {
@@ -30,6 +34,39 @@ function activity(
 }
 
 describe('activity trace', () => {
+  it('expands while running, collapses on completion, and reopens on click', async () => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    const running = activity('running', {
+      category: 'reasoning',
+      name: 'thinking',
+      meta: { heading: 'Evidence', body: 'Review the source.' },
+    });
+
+    try {
+      await act(async () => root.render(<ActivityTrace steps={[running]} />));
+      const button = container.querySelector('button');
+      expect(button?.getAttribute('aria-expanded')).toBe('true');
+      expect(container.querySelector('.activity-trace__reasoning')).not.toBeNull();
+
+      await act(async () => root.render(
+        <ActivityTrace steps={[{ ...running, status: 'completed', durationMs: 42 }]} />,
+      ));
+      expect(button?.getAttribute('aria-expanded')).toBe('false');
+      expect(container.querySelector('.activity-trace__reasoning')).toBeNull();
+
+      await act(async () => button?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      expect(button?.getAttribute('aria-expanded')).toBe('true');
+      expect(container.querySelector('.activity-trace__reasoning')).not.toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
+    }
+  });
+
   it('replaces running steps with terminal snapshots by id', () => {
     const running = activity();
     const completed = activity('completed');
@@ -91,10 +128,10 @@ describe('activity trace', () => {
     );
 
     expect(markup).toContain('Plan');
-    expect(markup).toContain('Read the source before drafting.');
-    expect(markup).not.toContain('activity-trace__reasoning-item" open');
+    expect(markup).not.toContain('Read the source before drafting.');
+    expect(markup).toContain('aria-expanded="false"');
     expect(markup).toContain('<details class="activity-trace__tools">');
-    expect(markup).toContain('Used 1 tools');
+    expect(markup).toContain('Used 1 tool');
     expect(markup).toContain('Fetching https://example.com/role');
     expect(markup).not.toContain('Needs attention');
     expect(markup).not.toContain('In progress');
@@ -127,7 +164,7 @@ describe('activity trace', () => {
         }),
       ]} />,
     );
-    expect(markup).toContain('activity-trace__reasoning-item" open');
+    expect(markup).toContain('aria-expanded="true"');
     expect(markup).toContain('Searching &quot;product manager interview&quot;');
     expect(markup).toContain('1 failed');
     expect(markup).not.toContain('Used 3 tools');
@@ -147,7 +184,7 @@ describe('activity trace', () => {
         seq: 1,
         category: 'tool',
         name: 'read-file',
-        meta: { toolName: 'view', fileName: 'packets/1-resume.txt' },
+        meta: { toolName: 'view', fileName: 'C:\\Users\\candidate\\AppData\\InterviewCoach\\1-resume.txt' },
       }),
       activity('completed', {
         id: 'scope-1:2',
@@ -166,7 +203,8 @@ describe('activity trace', () => {
     ];
     const markup = renderToStaticMarkup(<ActivityTrace steps={steps} />);
     expect(markup).toContain('Reading skill &#x27;coach/observe&#x27;');
-    expect(markup).toContain('Reading packets/1-resume.txt');
+    expect(markup).toContain('Reading 1-resume.txt');
+    expect(markup).not.toContain('AppData');
     expect(markup).toContain('Searching packets for &quot;launch metrics&quot;');
     expect(markup).toContain('Assessing rubric coverage with decider');
   });

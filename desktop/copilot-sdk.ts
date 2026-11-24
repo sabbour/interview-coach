@@ -27,6 +27,7 @@ import {
   type AgentIssue,
   type JsonSchema,
   type PrivateExcerpt,
+  type RubricAnchor,
   type ResponsesRequest,
   type RoleBrief,
   type SourceExcerpt,
@@ -35,6 +36,7 @@ import {
 } from '@agent-core';
 import { OPERATION_DEADLINES } from './agent-assets';
 import type { ActivityMeta, ActivityName, ActivityRecorder } from './activity';
+import type { DecisionCoverageCache } from './decision-coverage';
 import {
   FoundryResponseError,
   OBSERVE_QUOTE_RULE,
@@ -129,7 +131,7 @@ function createPermissionHandler(
     if (request.kind === 'custom-tool' && request.toolName === 'skill') {
       return { kind: 'approve-once' };
     }
-    if (request.kind === 'url') {
+    if (request.kind === 'url' && request.requestSandboxBypass !== true) {
       try {
         const url = new URL(request.url);
         if (url.protocol === 'https:' && url.hostname && !url.username && !url.password) {
@@ -140,6 +142,7 @@ function createPermissionHandler(
       }
     }
     if (request.kind === 'read'
+      && request.requestSandboxBypass !== true
       && await isPathWithin(request.resolvedPath ?? request.path, [packetDirectory, ...skillDirectories])) {
       return { kind: 'approve-once' };
     }
@@ -1090,7 +1093,48 @@ function mapToolActivityName(toolName: string): ActivityName | null {
   }
 }
 
-function toolActivityMeta(toolName: string, args: unknown): ActivityMeta {
+function packetDisplayNames(packets: readonly PacketItem[]) {
+  return new Map(packets.map((packet, index) => [
+    `${index + 1}-${packet.id.replace(/[^a-z0-9._-]/gi, '_')}.txt`,
+    packet.name,
+  ]));
+}
+
+function isRubricAnchor(value: unknown): value is RubricAnchor {
+  return isRecord(value)
+    && typeof value.id === 'string'
+    && typeof value.label === 'string'
+    && typeof value.coveredWhen === 'string'
+    && typeof value.partialWhen === 'string';
+}
+
+function parseDecisionTurn(raw: string) {
+  try {
+    const payload = JSON.parse(raw) as unknown;
+    if (!isRecord(payload) || !isRecord(payload.turn)) return null;
+    const { turn } = payload;
+    if (!isRecord(turn.question)
+      || typeof turn.question.text !== 'string'
+      || !isRecord(turn.committedAnswer)
+      || typeof turn.committedAnswer.text !== 'string'
+      || !Array.isArray(turn.rubric)) return null;
+    const anchors = turn.rubric.filter(isRubricAnchor);
+    if (!anchors.length || anchors.length !== turn.rubric.length) return null;
+    return {
+      question: turn.question.text,
+      answer: turn.committedAnswer.text,
+      anchors,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function toolActivityMeta(
+  toolName: string,
+  args: unknown,
+  packetNames?: ReadonlyMap<string, string>,
+): ActivityMeta {
   const meta: ActivityMeta = { toolName: toolName.slice(0, 100) };
   if (!isRecord(args)) return meta;
   const argument = (...keys: string[]) => {
@@ -1106,7 +1150,11 @@ function toolActivityMeta(toolName: string, args: unknown): ActivityMeta {
   if (toolName === 'skill') add('skillName', argument('skillName', 'name', 'skill'), 160);
   if (toolName === 'web_fetch') add('url', argument('url'), 2_048);
   if (toolName === 'web_search') add('query', argument('query'), 1_000);
-  if (toolName === 'view') add('fileName', argument('fileName', 'file_path', 'filePath', 'path'), 1_000);
+  if (toolName === 'view') {
+    const fileName = argument('fileName', 'file_path', 'filePath', 'path');
+    const baseName = fileName ? path.basename(fileName) : undefined;
+    add('fileName', baseName ? packetNames?.get(baseName) ?? baseName : undefined, 1_000);
+  }
   if (toolName === 'rg' || toolName === 'grep' || toolName === 'glob') {
     add('pattern', argument('pattern', 'query', 'glob'), 1_000);
   }
@@ -1126,6 +1174,7 @@ export function attachActivityBridge(
   sourceCollector?: (source: { id: string; content: string; title?: string; url?: string }) => void,
   sessionCtx?: SessionTransportContext,
   urlStatusCollector?: (url: string, success: boolean) => void,
+  packetNames?: ReadonlyMap<string, string>,
 ) {
   const openHandles = new Map<string, {
     handle?: ReturnType<ActivityRecorder['start']>;
@@ -1221,8 +1270,10 @@ export function attachActivityBridge(
       const toolName = event.data.toolName;
       if (toolName === 'skill' || toolName.startsWith('submit_')) return;
       const activityName = mapToolActivityName(event.data.toolName);
-      const meta = toolActivityMeta(toolName, event.data.arguments);
-      const handle = activities && activityName
+      const meta = toolActivityMeta(toolName, event.data.arguments, packetNames);
+      const recordedDecider = toolName === 'decider'
+        && activities?.snapshot().some((step) => step.name === 'decider');
+      const handle = activities && activityName && !recordedDecider
         ? activities.start('tool', activityName, meta)
         : undefined;
       if (handle || (toolName === 'web_fetch' && meta.url)) {
@@ -1666,6 +1717,13 @@ export type CopilotAdapterOptions = {
   deployment: string;
   apiKey: string;
   activities?: ActivityRecorder;
+  decider?: {
+    scopeId: string;
+    endpoint: string;
+    model: string;
+    apiKey: string;
+    cache: DecisionCoverageCache;
+  };
   fetch?: Fetch;
 };
 
@@ -1777,7 +1835,6 @@ export class CopilotSdkRuntime {
     packetDirectory: string;
     workingDirectory: string;
     skillRoot?: string;
-    enableDecider?: boolean;
     reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
   }): SessionConfig {
     const baseUrl = foundrySdkBaseUrl(params.endpoint);
@@ -1791,7 +1848,6 @@ export class CopilotSdkRuntime {
       'view',
       'rg',
       'glob',
-      ...(params.enableDecider ? ['decider'] : []),
     ]);
     for (const tool of params.tools) availableTools.addCustom(tool.name);
     return {
@@ -2205,6 +2261,7 @@ export class CopilotSdkRuntime {
               unreadableUrls.add(url);
             }
           },
+          packetDisplayNames(packets),
         );
         let errorCode: string | undefined;
         try {
@@ -2457,7 +2514,7 @@ export class CopilotSdkRuntime {
           text: source.content.slice(0, 12_000),
           contentHash: createHash('sha256').update(source.content).digest('hex'),
         });
-      }, sessionCtx);
+      }, sessionCtx, undefined, packetDisplayNames(packets));
       bridge.dispose = liveBridge.dispose;
 
       const promptInput = {
@@ -2614,6 +2671,50 @@ export class CopilotSdkRuntime {
       },
     });
 
+    const decider = input.operation === 'observe' && input.roleId === 'coach'
+      ? options.decider
+      : undefined;
+    const deciderTool = decider && defineTool('decider', {
+      description: 'Classify the committed answer against each rubric anchor.',
+      skipPermission: true,
+      defer: 'never',
+      parameters: {
+        type: 'object',
+        properties: {},
+        required: [],
+        additionalProperties: false,
+      },
+      handler: async (): Promise<ToolResultObject> => {
+        try {
+          const turn = parseDecisionTurn(input.input);
+          if (!turn) throw new Error('Invalid turn input.');
+          const result = await decider.cache.classify({
+            scopeId: decider.scopeId,
+            endpoint: decider.endpoint,
+            model: decider.model,
+            apiKey: decider.apiKey,
+            question: turn.question,
+            answer: turn.answer,
+            anchors: turn.anchors,
+          });
+          return {
+            resultType: 'success',
+            textResultForLlm: JSON.stringify({
+              coveredAnchorIds: result.coveredAnchorIds,
+              anchors: result.anchors,
+            }),
+          };
+        } catch {
+          return {
+            resultType: 'failure',
+            textResultForLlm: 'Advisory rubric coverage signal is unavailable. Assess anchors directly from committedAnswer.text.',
+            error: 'decider_unavailable',
+          };
+        }
+      },
+    });
+    const tools = [submitTool, ...(deciderTool ? [deciderTool] : [])];
+
     const operationRules = input.operation === 'observe'
       ? [OBSERVE_QUOTE_RULE]
       : input.operation === 'research'
@@ -2626,6 +2727,9 @@ export class CopilotSdkRuntime {
       input.instructions,
       ...operationRules,
       `On your first tool turn, invoke the \`dehedge\`, \`simple-english\`, and \`${input.skillId}\` skills in parallel.`,
+      ...(deciderTool
+        ? ['Call `decider` once to inspect advisory rubric coverage signals before calling `submit_observations`.']
+        : []),
       'If a single-page app returns sparse markdown from `web_fetch`, retry the same URL with `raw: true` and `max_length: 20000`.',
       `Call \`${submitToolName}\` with the final JSON object matching this schema: ${JSON.stringify(input.text.format.schema)}`,
     ].join('\n\n');
@@ -2643,11 +2747,10 @@ export class CopilotSdkRuntime {
         apiKey: options.apiKey,
         maxOutputTokens: maxTokens,
         systemPrompt,
-        tools: [submitTool],
+        tools,
         skillRoot: pinnedSkillRoot(this.options.assetRoot, input.bundleRevision),
         packetDirectory,
         workingDirectory: packetDirectory,
-        enableDecider: input.operation === 'observe' && input.roleId === 'coach',
         ...(input.operation === 'proposeProbe' || input.operation === 'observe'
           ? { reasoningEffort: 'low' as const }
           : {}),

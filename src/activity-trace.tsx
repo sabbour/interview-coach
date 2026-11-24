@@ -141,8 +141,10 @@ function toolPresentation(step: ActivityStep) {
       return { label: `Fetching ${meta?.url ?? 'URL'}`, icon: 'globe' as const };
     case 'web_search':
       return { label: `Searching "${meta?.query ?? ''}"`, icon: 'globe' as const };
-    case 'view':
-      return { label: `Reading ${meta?.fileName ?? 'file'}`, icon: 'file' as const };
+    case 'view': {
+      const fileName = meta?.fileName?.split(/[\\/]/).pop() || 'file';
+      return { label: `Reading ${fileName}`, icon: 'file' as const };
+    }
     case 'rg':
     case 'grep':
     case 'glob':
@@ -171,18 +173,20 @@ function ReasoningItem({ step }: { step: ActivityStep }) {
   const open = manualOpen ?? (step.status === 'running');
   return (
     <li className={`activity-trace__step activity-trace__step--${step.status}`}>
-      <details
-        className="activity-trace__reasoning-item"
-        open={open}
-        onToggle={(event) => setManualOpen(event.currentTarget.open)}
-      >
-        <summary className="activity-trace__row" title={step.meta?.heading || 'Thinking'}>
+      <div className="activity-trace__reasoning-item">
+        <button
+          type="button"
+          className="activity-trace__row activity-trace__reasoning-toggle"
+          aria-expanded={open}
+          title={step.meta?.heading || 'Thinking'}
+          onClick={() => setManualOpen(!open)}
+        >
           <span className="activity-trace__icon"><Icon name="sparkles" size={15} /></span>
           <strong className="activity-trace__step-copy">{step.meta?.heading || 'Thinking'}</strong>
           <Icon name="chevron" size={14} />
-        </summary>
-        {step.meta?.body && <p className="activity-trace__reasoning">{step.meta.body}</p>}
-      </details>
+        </button>
+        {open && step.meta?.body && <p className="activity-trace__reasoning">{step.meta.body}</p>}
+      </div>
     </li>
   );
 }
@@ -227,7 +231,7 @@ export function ActivityTrace({
             {activeTool
               ? <span className="activity-trace__spinner" aria-hidden="true" />
               : <Icon name="check" size={15} />}
-            <span>{activeTool ? activeToolLabel : `Used ${tools.length} tools`}</span>
+            <span>{activeTool ? activeToolLabel : `Used ${tools.length} ${tools.length === 1 ? 'tool' : 'tools'}`}</span>
             {failedCount > 0 && (
               <span className="activity-trace__failure">{`${failedCount} failed`}</span>
             )}

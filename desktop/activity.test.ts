@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createActivityRecorder } from './activity';
+import { createActivityRecorder, runDeciderActivity } from './activity';
 
 const target = { kind: 'turn' as const, interviewId: 'interview-1', turnId: 'turn-1' };
 
@@ -56,6 +56,20 @@ describe('activity recorder', () => {
       category: 'tool',
       name: 'decider',
     });
+  });
+
+  it('reuses an existing decider activity in the shared recorder', async () => {
+    const recorder = createActivityRecorder(target);
+    const first = vi.fn(async () => 'first');
+    const second = vi.fn(async () => 'second');
+
+    await expect(runDeciderActivity(recorder, first)).resolves.toBe('first');
+    await expect(runDeciderActivity(recorder, second)).resolves.toBe('second');
+
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).toHaveBeenCalledOnce();
+    expect(recorder.snapshot()).toHaveLength(1);
+    expect(recorder.snapshot()[0]).toMatchObject({ name: 'decider', status: 'completed' });
   });
 
   it('rejects a tool category for a skill name and prevents a second terminal state', () => {

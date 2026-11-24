@@ -57,7 +57,7 @@ import {
   type ProviderSettings,
   type SpeechSettings,
 } from './contracts';
-import { createDecisionCoverageClient } from './decision-coverage';
+import { createDecisionCoverageCache } from './decision-coverage';
 import {
   captureInterviewSecrets,
   ConnectionKeyError,
@@ -85,7 +85,7 @@ import {
   assertSetupRequest,
   assertSetupResult,
 } from './setup-chat';
-import { createActivityRecorder, type ActivityTarget } from './activity';
+import { createActivityRecorder, runDeciderActivity, type ActivityTarget } from './activity';
 import { createSpeechAdapter, speechErrorMessage } from './speech';
 import { SpeechCaptureManager, fixtureStreamFactory, foundryLocalStreamFactory } from './speech-recognition';
 import { FoundryLocalSpeech, readPcm16Wav, runFoundryLocalSpike } from './foundry-local';
@@ -207,6 +207,7 @@ const smokeSpeechRequests: {
   interviewId: boolean;
 }[] = [];
 const activeConnectionSecrets = new Map<string, ActiveConnectionSecrets>();
+const decisionCoverageCache = createDecisionCoverageCache();
 const turnActivityRecorders = new Map<string, ReturnType<typeof createActivityRecorder>>();
 const smokePrefetches: {
   afterQuestionId: string;
@@ -284,6 +285,7 @@ function finishSmoke(error?: unknown) {
   if ((!smokeMode && !foundrySmokeMode && !foundryLocalSmokeMode && !foundryCaptureSmokeMode
     && !secretStoreSmokeMode && !speechSmokeMode) || smokeFinished) return;
   smokeFinished = true;
+  decisionCoverageCache.clearAll();
   if (smokeTimeout) clearTimeout(smokeTimeout);
   const cleanup = Promise.allSettled([
     copilotSdkRuntime?.close(),
@@ -694,15 +696,19 @@ function registerIpcHandlers() {
       assertCoverageReply(reply, request);
       return reply;
     }
-    const decisionKey = connection?.coverageEnabled ? connection.key : undefined;
-    if (connection?.coverageEnabled && decisionKey) {
+    if (connection?.coverageEnabled && connection.key && connection.endpoint && connection.deployment) {
+      const decisionKey = connection.key;
       try {
-        const result = await activities.run('tool', 'decider', () =>
-          createDecisionCoverageClient({
+        const result = await runDeciderActivity(activities, () =>
+          decisionCoverageCache.classify({
+            scopeId: request.interviewId,
             endpoint: connection.endpoint,
             model: connection.deployment,
             apiKey: decisionKey,
-          }).classify(validated.turn.committedAnswer.text, validated.anchors));
+            question: validated.turn.question.text,
+            answer: validated.turn.committedAnswer.text,
+            anchors: validated.anchors,
+          }));
         agentRuntime.validateCoverageTurn(request);
         const reply = {
           ...identity,
@@ -789,6 +795,7 @@ function registerIpcHandlers() {
     assertCloseRequest(request);
     agentRuntime.closeInterview(request.interviewId);
     activeConnectionSecrets.delete(request.interviewId);
+    decisionCoverageCache.clearScope(request.interviewId);
     for (const key of turnActivityRecorders.keys()) {
       if (key.startsWith(`${request.interviewId}:`)) turnActivityRecorders.delete(key);
     }
@@ -2111,12 +2118,24 @@ async function initializeAgentRuntime() {
     const settings = request.providerSettings;
     if (!smokeMode && !request.sample && settings.responsesEndpoint && settings.responsesDeployment && copilotSdkRuntime) {
       const captured = activeConnectionSecrets.get(request.interviewId)?.foundry;
+      const decision = activeConnectionSecrets.get(request.interviewId)?.decision;
       return {
         adapters: copilotSdkRuntime.createAgentAdapters({
           endpoint: captured?.endpoint ?? settings.responsesEndpoint,
           deployment: captured?.deployment ?? settings.responsesDeployment,
           apiKey: captured?.key ?? (foundrySmokeMode ? process.env.INTERVIEW_COACH_FOUNDRY_API_KEY ?? '' : ''),
           activities,
+          ...(decision?.coverageEnabled && decision.key && decision.endpoint && decision.deployment
+            ? {
+                decider: {
+                  scopeId: request.interviewId,
+                  endpoint: decision.endpoint,
+                  model: decision.deployment,
+                  apiKey: decision.key,
+                  cache: decisionCoverageCache,
+                },
+              }
+            : {}),
         }),
         backend: 'foundry',
       };
@@ -2380,6 +2399,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', (event) => {
+  decisionCoverageCache.clearAll();
   if (copilotSdkRuntime && !copilotQuitDone) {
     event.preventDefault();
     copilotQuitDone = true;

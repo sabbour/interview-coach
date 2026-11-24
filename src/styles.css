@@ -375,14 +375,22 @@ button:disabled {
   gap: 8px;
 }
 
-.activity-trace__reasoning-item summary {
+.activity-trace__reasoning-toggle {
   grid-template-columns: 22px minmax(0, 1fr) 16px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
-  list-style: none;
+  appearance: none;
 }
 
-.activity-trace__reasoning-item summary::-webkit-details-marker {
-  display: none;
+.activity-trace__reasoning-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
 }
 
 .activity-trace__icon {
@@ -413,14 +421,14 @@ button:disabled {
   white-space: nowrap;
 }
 
-.activity-trace__reasoning-item summary > .icon,
+.activity-trace__reasoning-toggle > .icon,
 .activity-trace__tools summary > .icon:last-child {
   color: var(--muted);
   transform: rotate(-90deg);
   transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.activity-trace__reasoning-item[open] summary > .icon,
+.activity-trace__reasoning-toggle[aria-expanded="true"] > .icon,
 .activity-trace__tools[open] summary > .icon:last-child {
   transform: rotate(0);
 }
@@ -507,7 +515,7 @@ button:disabled {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .activity-trace__reasoning-item summary > .icon,
+  .activity-trace__reasoning-toggle > .icon,
   .activity-trace__tools summary > .icon:last-child {
     transition: none;
   }

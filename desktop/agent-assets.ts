@@ -91,6 +91,22 @@ function inside(root: string, candidate: string) {
     || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
+async function renameSnapshot(pending: string, snapshot: string) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      await rename(pending, snapshot);
+      return;
+    } catch (error) {
+      if (!isRecord(error)
+        || !['EACCES', 'EBUSY', 'EPERM'].includes(String(error.code))
+        || attempt === 3) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
+    }
+  }
+}
+
 function hash(value: string) {
   return createHash('sha256').update(value).digest('hex');
 }
@@ -340,9 +356,7 @@ export class AgentAssetStore {
     try {
       const current = await this.loadPinned(bundle.revision);
       if (current.revision === bundle.revision) return current;
-    } catch {
-      await rm(snapshot, { recursive: true, force: true });
-    }
+    } catch {}
 
     await mkdir(this.snapshotRoot, { recursive: true });
     const pending = path.join(this.snapshotRoot, `.pending-${randomUUID()}`);
@@ -355,10 +369,15 @@ export class AgentAssetStore {
         await writeFile(destination, contents, 'utf8');
       }
       try {
-        await rename(pending, snapshot);
+        await renameSnapshot(pending, snapshot);
       } catch {
-        const existing = await this.loadPinned(bundle.revision);
-        if (existing.revision !== bundle.revision) throw new Error('Pinned agent bundle changed.');
+        try {
+          const existing = await this.loadPinned(bundle.revision);
+          if (existing.revision !== bundle.revision) throw new Error('Pinned agent bundle changed.');
+        } catch {
+          await rm(snapshot, { recursive: true, force: true });
+          await renameSnapshot(pending, snapshot);
+        }
       }
       const pinned = await this.loadPinned(bundle.revision);
       if (pinned.revision !== bundle.revision) throw new Error('Pinned agent bundle could not be verified.');

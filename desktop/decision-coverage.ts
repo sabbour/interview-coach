@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { RubricAnchor } from './contracts';
 import {
   DecisionShadowError,
@@ -10,9 +11,21 @@ type JsonRecord = Record<string, unknown>;
 type Choice = 'covered' | 'missing';
 type Fetch = typeof globalThis.fetch;
 
+export type DecisionAnchorClassification = {
+  anchorId: string;
+  label: string;
+  choice: Choice;
+  confidence: number;
+  coveredProbability: number;
+};
+
 export type DecisionCoverageResult = {
   coveredAnchorIds: string[];
   model: string;
+};
+
+export type DecisionCoverageSummary = DecisionCoverageResult & {
+  anchors: DecisionAnchorClassification[];
 };
 
 const TIMEOUT_MS = 15_000;
@@ -78,7 +91,7 @@ function validateCoverageReply(
   value: unknown,
   model: string,
   anchors: readonly RubricAnchor[],
-): DecisionCoverageResult {
+): DecisionCoverageSummary {
   if (!isRecord(value)
     || !exactKeys(value, ['model', 'answers', 'usage'])
     || typeof value.model !== 'string'
@@ -100,11 +113,23 @@ function validateCoverageReply(
     || !keys.every((key) => validChoiceAnswer(answers[key]))) {
     throw new DecisionShadowError('Decision-1 coverage response is incomplete.');
   }
+  const classifiedAnchors: DecisionAnchorClassification[] = anchors.map((anchor, index) => {
+    const answerRecord = answers[keys[index]] as JsonRecord;
+    const probabilities = answerRecord.probabilities as JsonRecord;
+    return {
+      anchorId: anchor.id,
+      label: anchor.label,
+      choice: answerRecord.choice as Choice,
+      confidence: answerRecord.confidence as number,
+      coveredProbability: probabilities.covered as number,
+    };
+  });
   return {
     model: value.model,
-    coveredAnchorIds: anchors.filter((_, index) =>
-      (answers[keys[index]] as JsonRecord).choice === 'covered')
-      .map(({ id }) => id),
+    coveredAnchorIds: classifiedAnchors
+      .filter((anchor) => anchor.choice === 'covered')
+      .map((anchor) => anchor.anchorId),
+    anchors: classifiedAnchors,
   };
 }
 
@@ -153,48 +178,121 @@ export function createDecisionCoverageClient(options: {
 }) {
   const url = normalizeDecisionEndpoint(options.endpoint);
   const fetcher = options.fetch ?? globalThis.fetch;
+  async function classifyDetailed(
+    answer: string,
+    anchors: readonly RubricAnchor[],
+  ): Promise<DecisionCoverageSummary> {
+    const body = JSON.stringify(buildCoveragePayload(options.model, answer, anchors));
+    if (new TextEncoder().encode(body).byteLength > MAX_DECISION_REQUEST_BYTES) {
+      throw new DecisionShadowError('Decision-1 coverage request exceeds the size limit.');
+    }
+    if (!options.apiKey) {
+      throw new DecisionShadowError('Decision-1 API key is required.', 'key_required');
+    }
+    let response: Response;
+    try {
+      response = await fetcher(url, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+        headers: {
+          'api-key': options.apiKey,
+          'Content-Type': 'application/json',
+        },
+        body,
+      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'TimeoutError') {
+        throw new DecisionShadowError('Decision-1 coverage request timed out.', 'timeout');
+      }
+      const cause = error && typeof error === 'object'
+        ? (error as { cause?: unknown }).cause
+        : undefined;
+      if ([error, cause].some((value) =>
+        value instanceof Error && /redirect/i.test(value.message))) {
+        throw new DecisionShadowError('Decision-1 redirect was rejected.', 'redirect_rejected');
+      }
+      throw new DecisionShadowError('Decision-1 coverage request failed.');
+    }
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        throw new DecisionShadowError('Decision-1 API key was rejected.', 'key_required');
+      }
+      if (response.status === 429) throw new DecisionShadowError('Decision-1 is rate limited.', 'rate_limited');
+      throw new DecisionShadowError('Decision-1 coverage is unavailable.');
+    }
+    return validateCoverageReply(await readBoundedJson(response), options.model, anchors);
+  }
   return {
-    async classify(answer: string, anchors: readonly RubricAnchor[]) {
-      const body = JSON.stringify(buildCoveragePayload(options.model, answer, anchors));
-      if (new TextEncoder().encode(body).byteLength > MAX_DECISION_REQUEST_BYTES) {
-        throw new DecisionShadowError('Decision-1 coverage request exceeds the size limit.');
+    classifyDetailed,
+    async classify(answer: string, anchors: readonly RubricAnchor[]): Promise<DecisionCoverageResult> {
+      const summary = await classifyDetailed(answer, anchors);
+      return { model: summary.model, coveredAnchorIds: summary.coveredAnchorIds };
+    },
+  };
+}
+
+export type DecisionCoverageCacheRequest = {
+  scopeId: string;
+  endpoint: string;
+  model: string;
+  apiKey: string;
+  question: string;
+  answer: string;
+  anchors: readonly RubricAnchor[];
+  fetch?: Fetch;
+};
+
+export type DecisionCoverageCache = ReturnType<typeof createDecisionCoverageCache>;
+
+function buildCoverageCacheKey(input: DecisionCoverageCacheRequest) {
+  const normalizedUrl = normalizeDecisionEndpoint(input.endpoint);
+  const digest = createHash('sha256')
+    .update(JSON.stringify([
+      input.scopeId,
+      normalizedUrl,
+      input.model.trim().toLowerCase(),
+      input.question,
+      input.answer,
+      input.anchors.map((anchor) => [anchor.id, anchor.label, anchor.coveredWhen]),
+    ]))
+    .digest('hex');
+  return `${input.scopeId}:${digest}`;
+}
+
+export function createDecisionCoverageCache() {
+  const entries = new Map<string, { scopeId: string; promise: Promise<DecisionCoverageSummary> }>();
+  const closedScopes = new Set<string>();
+  return {
+    classify(input: DecisionCoverageCacheRequest): Promise<DecisionCoverageSummary> {
+      if (closedScopes.has(input.scopeId)) {
+        return Promise.reject(new DecisionShadowError('Decision coverage scope is closed.'));
       }
-      if (!options.apiKey) {
-        throw new DecisionShadowError('Decision-1 API key is required.', 'key_required');
+      const key = buildCoverageCacheKey(input);
+      const existing = entries.get(key);
+      if (existing) return existing.promise;
+      const client = createDecisionCoverageClient({
+        endpoint: input.endpoint,
+        model: input.model,
+        apiKey: input.apiKey,
+        fetch: input.fetch,
+      });
+      const promise = client.classifyDetailed(input.answer, input.anchors).catch((error: unknown) => {
+        if (entries.get(key)?.promise === promise) entries.delete(key);
+        throw error;
+      });
+      entries.set(key, { scopeId: input.scopeId, promise });
+      return promise;
+    },
+    clearScope(scopeId: string) {
+      closedScopes.add(scopeId);
+      for (const [key, entry] of entries.entries()) {
+        if (entry.scopeId === scopeId) entries.delete(key);
       }
-      let response: Response;
-      try {
-        response = await fetcher(url, {
-          method: 'POST',
-          redirect: 'error',
-          signal: AbortSignal.timeout(TIMEOUT_MS),
-          headers: {
-            'api-key': options.apiKey,
-            'Content-Type': 'application/json',
-          },
-          body,
-        });
-      } catch (error) {
-        if (error instanceof DOMException && error.name === 'TimeoutError') {
-          throw new DecisionShadowError('Decision-1 coverage request timed out.', 'timeout');
-        }
-        const cause = error && typeof error === 'object'
-          ? (error as { cause?: unknown }).cause
-          : undefined;
-        if ([error, cause].some((value) =>
-          value instanceof Error && /redirect/i.test(value.message))) {
-          throw new DecisionShadowError('Decision-1 redirect was rejected.', 'redirect_rejected');
-        }
-        throw new DecisionShadowError('Decision-1 coverage request failed.');
-      }
-      if (!response.ok) {
-        if (response.status === 401 || response.status === 403) {
-          throw new DecisionShadowError('Decision-1 API key was rejected.', 'key_required');
-        }
-        if (response.status === 429) throw new DecisionShadowError('Decision-1 is rate limited.', 'rate_limited');
-        throw new DecisionShadowError('Decision-1 coverage is unavailable.');
-      }
-      return validateCoverageReply(await readBoundedJson(response), options.model, anchors);
+    },
+    clearAll() {
+      for (const entry of entries.values()) closedScopes.add(entry.scopeId);
+      entries.clear();
     },
   };
 }
