@@ -827,23 +827,53 @@ describe('agent runtime acceptance', () => {
   });
 
   it('binds Coach coverage fallback to the accepted turn identity', async () => {
-    const { root, runtime } = await setupRuntime();
+    const fixture = createFixtureResponsesAdapter();
+    let releaseCoach!: () => void;
+    const coachGate = new Promise<void>((resolve) => { releaseCoach = resolve; });
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        if (input.operation === 'observe') await coachGate;
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
     try {
       const prepared = await runtime.prepare(request('coverage-fallback', 1));
       const turn = submittedTurn(prepared, 0, 'coverage-turn', 'coverage-answer');
-      const accepted = await runtime.submitTurn(turn);
+      const activities = createActivityRecorder({
+        kind: 'turn',
+        interviewId: prepared.interviewId,
+        turnId: turn.turnId,
+      });
+      const accepted = await runtime.submitTurn(turn, activities);
       expect(accepted.status).toBe('completed');
       expect(() => runtime.validateCoverageTurn(turn)).not.toThrow();
-      await expect(runtime.coachCoverage(turn)).resolves.toEqual(expect.arrayContaining([
+      let coverageResolved = false;
+      const coverage = runtime.coachCoverage(turn).then((result) => {
+        coverageResolved = true;
+        return result;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(coverageResolved).toBe(false);
+      releaseCoach();
+      await expect(coverage).resolves.toEqual(expect.arrayContaining([
         prepared.questions[0].anchors[0].id,
         prepared.questions[0].anchors[1].id,
         prepared.questions[0].anchors[2].id,
+      ]));
+      expect(activities.snapshot()).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          name: 'coach/observe',
+          status: 'completed',
+          target: { kind: 'turn', interviewId: prepared.interviewId, turnId: turn.turnId },
+        }),
       ]));
       expect(() => runtime.validateCoverageTurn({
         ...turn,
         committedAnswer: { ...turn.committedAnswer, version: 'wrong-version' },
       })).toThrow('committed turn');
     } finally {
+      releaseCoach();
       await rm(root, { recursive: true, force: true });
     }
   });

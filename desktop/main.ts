@@ -1305,28 +1305,29 @@ async function runVerificationScreenshots(window: BrowserWindow) {
       throw new Error('The call composer is missing.');
     }
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    const answeredQuestion = document.querySelector('#question-title')?.textContent?.trim();
     setter.call(coach, 'I compared the options, measured the risk, and explained the trade-off.');
     coach.dispatchEvent(new Event('input', { bubbles: true }));
     document.querySelector('.answer-composer .primary-button').click();
     await waitFor(
-      () => Array.from(document.querySelectorAll('.feedback-actions button'))
-        .some((button) => button.textContent?.includes('Hear feedback')),
-      'saved answer feedback',
+      () => document.querySelector('#question-title')?.textContent?.trim() !== answeredQuestion,
+      'automatic Interviewer progression',
     );
-    const feedbackButton = Array.from(document.querySelectorAll('.feedback-actions button'))
-      .find((button) => button.textContent?.includes('Hear feedback'));
-    feedbackButton.click();
+    await waitFor(() => {
+      const status = document.querySelector('.coach-evaluation [role="status"]')?.textContent ?? '';
+      return status.includes('Coach evaluated your response')
+        && document.querySelectorAll('.coach-evaluation .activity-trace__step').length > 0;
+    }, 'Coach evaluation activity');
+    recipient.click();
     await waitFor(
       () => recipient.textContent?.trim() === 'To: Coach'
         && recipient.getAttribute('aria-label')
           === 'Current recipient: Coach. Switch recipient to Interviewer.',
-      'Coach recipient after feedback playback starts',
+      'Coach recipient after evaluation',
     );
-    await waitFor(() => document.querySelector('.answer-feedback'), 'Coach feedback note');
-    const nextButton = Array.from(document.querySelectorAll('.answer-composer button'))
-      .find((button) => ['Next question', 'Review interview'].includes(button.textContent?.trim()));
-    if (!nextButton) {
-      throw new Error('The saved answer does not offer a next-question action.');
+    if (Array.from(document.querySelectorAll('.answer-composer button'))
+      .some((button) => ['Next question', 'Review interview'].includes(button.textContent?.trim()))) {
+      throw new Error('The composer still asks the user to advance an answered question.');
     }
     const scroll = document.querySelector('.answer-content');
     if (!(scroll instanceof HTMLElement) || getComputedStyle(scroll).overflowY !== 'auto') {
@@ -1336,7 +1337,7 @@ async function runVerificationScreenshots(window: BrowserWindow) {
   })()`, true);
   await new Promise((resolve) => setTimeout(resolve, 150));
   await fs.writeFile(
-    path.join(outputDirectory, 'call-coach-feedback-toggle.png'),
+    path.join(outputDirectory, 'call-coach-evaluation.png'),
     (await window.webContents.capturePage()).toPNG(),
   );
 
@@ -2087,12 +2088,41 @@ async function runSmoke(window: BrowserWindow) {
     document.querySelector('.setup-form').requestSubmit();
     await waitFor(() => document.querySelector('.setup-chat-message--user'), 'setup transcript');
     await waitFor(() => document.querySelector('.setup-choice'), 'setup choices');
+    const setupActionGap = (() => {
+      const transcript = document.querySelector('.setup-transcript');
+      const assistant = Array.from(document.querySelectorAll('.setup-chat-message--assistant')).at(-1);
+      const actions = document.querySelector('.setup-inline-actions');
+      const content = assistant?.querySelector('.setup-sources')
+        ?? assistant?.querySelector('.setup-plan-tags')
+        ?? assistant?.querySelector('p');
+      if (!transcript || !assistant || !actions || !content || actions.parentElement !== assistant) {
+        throw new Error('Setup choices must follow the latest assistant response in the transcript.');
+      }
+      return actions.getBoundingClientRect().top - content.getBoundingClientRect().bottom;
+    })();
+    if (setupActionGap < 0 || setupActionGap >= 80) {
+      throw new Error('Setup choices are too far from the latest assistant response: ' + setupActionGap);
+    }
     const selectedChoice = document.querySelector('.setup-choice');
     const selectedChoiceText = selectedChoice.textContent?.trim();
     selectedChoice.click();
     await waitFor(() => document.getElementById('setup-draft').value === selectedChoiceText, 'choice filled setup draft');
     document.querySelector('.setup-form').requestSubmit();
     await waitFor(() => document.querySelector('.setup-plan .setup-action'), 'setup plan');
+    const setupPlanGap = (() => {
+      const assistant = Array.from(document.querySelectorAll('.setup-chat-message--assistant')).at(-1);
+      const actions = document.querySelector('.setup-inline-actions');
+      const content = assistant?.querySelector('.setup-sources')
+        ?? assistant?.querySelector('.setup-plan-tags')
+        ?? assistant?.querySelector('p');
+      if (!assistant || !actions || !content || actions.parentElement !== assistant) {
+        throw new Error('The Setup plan must follow the latest assistant response in the transcript.');
+      }
+      return actions.getBoundingClientRect().top - content.getBoundingClientRect().bottom;
+    })();
+    if (setupPlanGap < 0 || setupPlanGap >= 80) {
+      throw new Error('The Setup plan is too far from the latest assistant response: ' + setupPlanGap);
+    }
     const setupPlanText = Array.from(document.querySelectorAll('.setup-chat-message--assistant'))
       .at(-1)?.textContent?.trim() ?? '';
     if (!/Product manager/i.test(setupPlanText) || !/Behavioral interview/i.test(setupPlanText)) {
@@ -2235,46 +2265,54 @@ async function runSmoke(window: BrowserWindow) {
     }
     const firstSendButton = document.querySelector('.answer-composer .primary-button');
     const firstSendStartedAt = performance.now();
-    firstSendButton.click();
-    await waitFor(() => {
-      const button = document.querySelector('.answer-composer .primary-button');
-      return document.querySelector('.coverage-status')
-        && button instanceof HTMLButtonElement && !button.disabled;
-    }, 'saved answer and completed interviewer response');
+    const firstQuestion = document.querySelector('#question-title')?.textContent?.trim();
+    const expectedFirstAdvance = slowProbeMode
+      ? 'Tell me about a difficult trade-off.'
+      : 'What did you decide, and why?';
+    let activeCaptureSubmitted = false;
+    if (slowProbeMode) {
+      fill('answer-draft', '');
+      installCaptureFixture(true, true);
+      answerMicButton('Use microphone').click();
+      await waitFor(() => answerMicButton('Stop microphone'), 'active microphone before Submit');
+      firstSendButton.click();
+      await waitFor(
+        () => document.querySelector('#question-title')?.textContent?.trim() === firstQuestion
+          && document.querySelector('#answer-draft')?.value?.includes(
+            'Fixture transcript from ordered PCM frames.',
+          ),
+        'active microphone transcript submitted as the answer draft',
+      );
+      activeCaptureSubmitted = true;
+    } else {
+      firstSendButton.click();
+    }
+    await waitFor(
+      () => document.querySelector('#question-title')?.textContent?.trim() === expectedFirstAdvance,
+      'automatic Interviewer progression',
+    );
     const firstSendElapsedMs = performance.now() - firstSendStartedAt;
-    const answerSaved = Boolean(document.querySelector('.coverage-status'));
+    const answerSaved = Boolean(document.querySelector('.coach-evaluation'));
     if (!slowProbeMode) {
-      await waitFor(() => document.querySelector('.feedback-cue button'), 'post-answer feedback action');
-      document.querySelector('.feedback-cue button').click();
-      await waitFor(() => document.querySelector('.answer-feedback'), 'Coach answer feedback');
-      await waitFor(() => document.querySelector('.coverage-status')?.textContent?.includes('Decision-1'), 'Decision coverage');
-      const coveredCount = document.querySelectorAll('.answer-points li.covered').length;
-      if (coveredCount < 1) throw new Error('Decision coverage did not update the Answer Guide.');
+      await waitFor(() => {
+        const status = document.querySelector('.coach-evaluation [role="status"]')?.textContent ?? '';
+        const steps = document.querySelectorAll('.coach-evaluation .activity-trace__step');
+        return status.includes('Coach evaluated your response') && steps.length > 0;
+      }, 'Coach evaluation activity');
+      await waitFor(() => document.querySelector('.portrait-wrap--speaking'), 'automatic follow-up playback');
     }
     if (slowProbeMode) {
       if (firstSendElapsedMs >= 3000) throw new Error('Send-to-Next exceeded 3000ms.');
-      const firstQuestion = document.querySelector('#question-title')?.textContent?.trim();
-      firstSendButton.click();
-      await waitFor(
-        () => document.querySelector('#question-title')?.textContent?.trim() === 'Tell me about a difficult trade-off.',
-        'next base question after deadline probe',
-      );
       fill('answer-draft', 'I compared delivery time and reliability, then chose the safer rollout.');
       const secondSendButton = document.querySelector('.answer-composer .primary-button');
       const secondSendStartedAt = performance.now();
       secondSendButton.click();
-      await waitFor(() => {
-        const button = document.querySelector('.answer-composer .primary-button');
-        return document.querySelector('.coverage-status')
-          && button instanceof HTMLButtonElement && !button.disabled;
-      }, 'second saved answer and enabled Next');
-      const secondSendElapsedMs = performance.now() - secondSendStartedAt;
-      if (secondSendElapsedMs >= 3000) throw new Error('Second Send-to-Next exceeded 3000ms.');
-      secondSendButton.click();
       await waitFor(
         () => document.querySelector('#question-title')?.textContent?.trim() === 'How did you handle conflicting feedback?',
-        'third base question after second answer',
+        'automatic base-question progression after second answer',
       );
+      const secondSendElapsedMs = performance.now() - secondSendStartedAt;
+      if (secondSendElapsedMs >= 3000) throw new Error('Second Send-to-Next exceeded 3000ms.');
       const question = document.querySelector('#question-title')?.textContent?.trim();
       document.querySelector('button.toolbar-button--danger').click();
       await waitFor(() => document.querySelector('#desktop-review-title'), 'Coach review');
@@ -2287,21 +2325,19 @@ async function runSmoke(window: BrowserWindow) {
         secondBaseQuestion: 'Tell me about a difficult trade-off.',
         firstSendElapsedMs,
         secondSendElapsedMs,
+        activeCaptureSubmitted,
         question,
         coachReview: document.querySelector('#desktop-review-title')?.textContent?.trim(),
         coachReply,
         restoredInterviewDraft,
       };
     }
-    const nextQuestionAction = () => Array.from(
-      document.querySelectorAll('.answer-composer button'),
-    ).find((button) => ['Next question', 'Review interview'].includes(button.textContent?.trim()));
-    await waitFor(() => {
-      const button = nextQuestionAction();
-      return button instanceof HTMLButtonElement && !button.disabled;
-    }, 'enabled Next question');
-    nextQuestionAction()?.click();
     await waitFor(() => document.querySelector('#question-title')?.textContent?.trim() === 'What did you decide, and why?', 'Interviewer probe');
+    await waitFor(() => {
+      const status = document.querySelector('.coach-evaluation [role="status"]')?.textContent ?? '';
+      return status.includes('Coach evaluated your response')
+        && document.querySelectorAll('.coach-evaluation .activity-trace__step').length > 0;
+    }, 'Coach evaluation activity');
     await waitFor(() => document.querySelector('.portrait-wrap--speaking'), 'next question autoplay');
     document.querySelector('.play-question').click();
     await waitFor(() => document.querySelector('.portrait-wrap--speaking'), 'manual question replay');
@@ -2322,11 +2358,12 @@ async function runSmoke(window: BrowserWindow) {
   assert.equal(rendererFlow.speechStatusText, 'Fixture voice');
   assert.equal(rendererFlow.maiVoiceAvailable, true);
   assert.equal(rendererFlow.answerSaved, true);
+  if (slowProbeSmokeMode) assert.equal(rendererFlow.activeCaptureSubmitted, true);
   assert.match(rendererFlow.coachReply, /short sentence/);
   assert.ok(rendererFlow.restoredInterviewDraft.startsWith('I led a team and shipped the project.'));
   assert.ok(rendererFlow.restoredInterviewDraft.includes('Fixture transcript from ordered PCM frames.'));
   assert.equal(rendererFlow.playButtonText, 'Play again');
-  assert.ok(smokePrefetches.length > 0, 'The question buffer must start before Next.');
+  assert.ok(smokePrefetches.length > 0, 'The question buffer must start before automatic advancement.');
   assert.equal(smokePrefetches[0].status, 'completed');
   assert.ok(smokeSpeechRequests.some(({ voice, text, interviewId }) =>
     voice === 'en-US-Harper:MAI-Voice-2.1'
@@ -2353,7 +2390,7 @@ async function runSmoke(window: BrowserWindow) {
     assert.ok(rendererFlow.firstSendElapsedMs < 3000);
     assert.ok(rendererFlow.secondSendElapsedMs < 3000);
     console.log(
-      `Slow-probe Send-to-Next: ${rendererFlow.firstSendElapsedMs.toFixed(1)} ms first, ` +
+      `Slow-probe automatic progression: ${rendererFlow.firstSendElapsedMs.toFixed(1)} ms first, ` +
       `${rendererFlow.secondSendElapsedMs.toFixed(1)} ms second.`,
     );
     await fs.mkdir(path.join(process.cwd(), 'release'), { recursive: true });
@@ -2385,9 +2422,25 @@ async function runSmoke(window: BrowserWindow) {
     await waitFor(() => document.querySelector('.app--setup'), 'Setup after the first interview');
     await waitFor(() => document.querySelector('.sample-button'), 'sample interview action');
     document.querySelector('.sample-button').click();
-    return waitFor(() => document.querySelector('.call-screen'), 'second interview start');
+    await waitFor(() => document.querySelector('.call-screen'), 'second interview start');
+    const title = document.querySelector('#question-title')?.textContent?.trim();
+    const skip = Array.from(document.querySelectorAll('.answer-composer button'))
+      .find((button) => button.textContent?.trim() === 'Skip question');
+    if (!(skip instanceof HTMLButtonElement) || skip.disabled) {
+      throw new Error('An unanswered question must offer an explicit Skip question action.');
+    }
+    if (Array.from(document.querySelectorAll('.answer-composer button'))
+      .some((button) => button.textContent?.trim() === 'Next question')) {
+      throw new Error('The composer must not ask the user to advance an answered question.');
+    }
+    skip.click();
+    await waitFor(
+      () => document.querySelector('#question-title')?.textContent?.trim() !== title,
+      'explicit Skip question progression',
+    );
+    return true;
   })()`, true);
-  assert.equal(secondStartWorked, true, 'A successful start must release the Setup start lock.');
+  assert.equal(secondStartWorked, true, 'A successful start must release Setup and preserve explicit Skip.');
 }
 
 async function initializeAgentRuntime() {

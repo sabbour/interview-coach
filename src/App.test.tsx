@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   activityTraceRevision,
+  canSkipQuestion,
   isNearBottom,
   recipientSwitchMicNote,
   selectCallActivitySteps,
-  shouldBlockNextQuestion,
+  selectCoachEvaluationSteps,
 } from './call-activity';
 import type { ActivityStep } from '../desktop/activity';
 
@@ -74,6 +75,25 @@ describe('call activity selection', () => {
 });
 
 describe('call pane keyboard and scroll helpers', () => {
+  it('keeps the submitted turn’s Coach observation activity visible after advancing', () => {
+    const observation = step('coach-observation', {
+      kind: 'turn',
+      interviewId: 'interview-1',
+      turnId: 'saved-turn',
+    });
+    const otherTurn = step('other-coach-observation', {
+      kind: 'turn',
+      interviewId: 'interview-1',
+      turnId: 'active-turn',
+    });
+    const selected = selectCoachEvaluationSteps([
+      { ...observation, name: 'coach/observe' },
+      { ...otherTurn, name: 'coach/observe' },
+    ], { interviewId: 'interview-1', turnId: 'saved-turn' });
+
+    expect(selected.map(({ id }) => id)).toEqual(['coach-observation']);
+  });
+
   it('updates the setup trace revision when delayed trace content arrives', () => {
     const pending = {
       ...step('setup-reasoning', { kind: 'setup', requestId: 'setup-1', turnIndex: 1 }),
@@ -105,20 +125,17 @@ describe('call pane keyboard and scroll helpers', () => {
     );
   });
 
-  it('blocks Next during feedback, coach requests, and speech capture', () => {
+  it('allows Skip only for an unanswered question when no submission or capture is pending', () => {
     const idle = {
-      turnSubmissionFailed: false,
+      hasSavedAnswer: false,
+      assessmentPending: false,
       questionGenerationPending: false,
       coachRequestPending: false,
-      assessmentPending: false,
-      feedbackPlaying: false,
-      feedbackPlaybackPending: false,
       speechCapturePending: false,
-      capturing: false,
     };
-    expect(shouldBlockNextQuestion(idle)).toBe(false);
+    expect(canSkipQuestion(idle)).toBe(true);
     for (const key of Object.keys(idle) as (keyof typeof idle)[]) {
-      expect(shouldBlockNextQuestion({ ...idle, [key]: true })).toBe(true);
+      expect(canSkipQuestion({ ...idle, [key]: true })).toBe(false);
     }
   });
 });

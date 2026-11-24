@@ -5,7 +5,11 @@ import type {
   SpeechCaptureSession,
 } from '../desktop/contracts';
 import { appendDictationText } from './dictation';
-import { createDesktopCaptureLifecycle, isCompletedEmptyCapture } from './speech-capture';
+import {
+  appendMissingCaptureText,
+  createDesktopCaptureLifecycle,
+  isCompletedEmptyCapture,
+} from './speech-capture';
 
 function createCaptureStub() {
   const listeners = new Set<(event: SpeechCaptureEvent) => void>();
@@ -57,6 +61,21 @@ function createCaptureStub() {
 }
 
 describe('Home and call speech capture lifecycle', () => {
+  it('adds finished capture text to the draft without duplicating emitted final segments', () => {
+    expect(appendMissingCaptureText('', '', 'captured words from microphone'))
+      .toBe('captured words from microphone');
+    expect(appendMissingCaptureText(
+      'Typed words. captured',
+      'Typed words. ',
+      'captured words from microphone',
+    )).toBe('Typed words. captured words from microphone');
+    expect(appendMissingCaptureText(
+      'Typed words. captured words from microphone',
+      'Typed words. ',
+      'captured words from microphone',
+    )).toBe('Typed words. captured words from microphone');
+  });
+
   it('identifies completed captures that contain no speech', () => {
     expect(isCompletedEmptyCapture({
       status: 'completed',

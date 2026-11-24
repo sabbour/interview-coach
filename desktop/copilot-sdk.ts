@@ -191,6 +191,53 @@ function normalizeWordsForLeakCheck(text: string): string[] {
     .filter((word) => word.length >= 2);
 }
 
+const SEARCH_STOP_WORDS = new Set([
+  'a', 'an', 'and', 'at', 'for', 'from', 'in', 'of', 'on', 'or', 'the', 'to', 'with',
+]);
+const INTERVIEW_SEARCH_TERMS = [
+  'interview', 'process', 'questions', 'round', 'screen', 'behavioral', 'technical',
+  'system', 'design', 'coding', 'hiring', 'manager', 'recruiter', 'panel', 'onsite',
+  'loop', 'assessment', 'node', 'js',
+];
+
+function isPublicCompanyValue(value: string): boolean {
+  const normalized = value.trim();
+  return Boolean(normalized) && !/^not specified$/i.test(normalized);
+}
+
+function sanitizePublicSearchText(text: string): string {
+  return text
+    .replace(/\b[^\s@]+@[^\s@]+\.[^\s@]+\b/g, ' ')
+    .replace(/(?:https?:\/\/|www\.)\S+|\b(?:[a-z0-9-]+\.)+[a-z]{2,}\/\S*/gi, ' ')
+    .replace(/(?:\+?\d[\d\s().-]{7,}\d)/g, ' ');
+}
+
+function searchWordVariants(word: string): string[] {
+  const variants = new Set([word]);
+  if (word.endsWith('ies') && word.length > 4) variants.add(`${word.slice(0, -3)}y`);
+  if (word.endsWith('ing') && word.length > 5) {
+    const stem = word.slice(0, -3);
+    variants.add(stem);
+    if (stem.length > 2 && stem.at(-1) === stem.at(-2)) variants.add(stem.slice(0, -1));
+  }
+  if (word.endsWith('ed') && word.length > 4) variants.add(word.slice(0, -2));
+  if (word.endsWith('es') && word.length > 4) variants.add(word.slice(0, -2));
+  if (word.endsWith('s') && word.length > 3) variants.add(word.slice(0, -1));
+  return [...variants];
+}
+
+function publicSearchTerms(texts: readonly string[]): Set<string> {
+  return new Set(texts.flatMap((text) => normalizeWordsForLeakCheck(
+    sanitizePublicSearchText(text),
+  )).filter((word) => !SEARCH_STOP_WORDS.has(word)));
+}
+
+function hasOnlyAllowedSearchTerms(query: string, allowedTerms: ReadonlySet<string>): boolean {
+  const words = normalizeWordsForLeakCheck(query).filter((word) => !SEARCH_STOP_WORDS.has(word));
+  return words.length > 0 && words.every((word) =>
+    searchWordVariants(word).some((variant) => allowedTerms.has(variant)));
+}
+
 export function containsPrivatePacketChunk(
   query: string,
   privateTexts: readonly string[],
@@ -215,17 +262,13 @@ export function isAllowedPrepareSearch(
   role: string,
   interviewType: string,
 ): boolean {
-  const queryWords = normalizeWordsForLeakCheck(query);
-  const companyWords = normalizeWordsForLeakCheck(company);
-  const roleWords = new Set(normalizeWordsForLeakCheck(role));
-  const stageWords = normalizeWordsForLeakCheck(interviewType);
-  if (!companyWords.length || !stageWords.length
-    || queryWords.length < companyWords.length + stageWords.length
-    || !companyWords.every((word, index) => queryWords[index] === word)) return false;
-  const stageOffset = queryWords.length - stageWords.length;
-  if (!stageWords.every((word, index) => queryWords[stageOffset + index] === word)) return false;
-  const roleTerms = queryWords.slice(companyWords.length, stageOffset);
-  return roleTerms.length <= 3 && roleTerms.every((word) => roleWords.has(word));
+  const contextTexts = [
+    ...(isPublicCompanyValue(company) ? [company] : []),
+    role,
+    interviewType,
+  ];
+  const allowedTerms = publicSearchTerms([...contextTexts, ...INTERVIEW_SEARCH_TERMS]);
+  return hasOnlyAllowedSearchTerms(query, allowedTerms);
 }
 
 export function isAllowedSetupSearch(
@@ -233,19 +276,12 @@ export function isAllowedSetupSearch(
   company: string,
   publicUserText: readonly string[],
 ): boolean {
-  const suffix = query.match(/\binterview\s+(?:process|questions)$/i);
-  if (!suffix || suffix.index === undefined) return false;
-  const companyWords = normalizeWordsForLeakCheck(company);
-  const prefixWords = normalizeWordsForLeakCheck(query.slice(0, suffix.index));
-  if (!companyWords.length
-    || prefixWords.length < companyWords.length
-    || prefixWords.length > companyWords.length + 3
-    || !companyWords.every((word, index) => prefixWords[index] === word)) return false;
-  const roleWords = prefixWords.slice(companyWords.length);
-  const publicWords = new Set(publicUserText
-    .map((text) => text.replace(/https?:\/\/\S+|\S+@\S+\.\S+/gi, ' '))
-    .flatMap(normalizeWordsForLeakCheck));
-  return roleWords.every((word) => publicWords.has(word));
+  const publicTexts = [
+    ...(isPublicCompanyValue(company) ? [company] : []),
+    ...publicUserText,
+    ...INTERVIEW_SEARCH_TERMS,
+  ];
+  return hasOnlyAllowedSearchTerms(query, publicSearchTerms(publicTexts));
 }
 
 export function limitResearchSources(
@@ -1048,14 +1084,6 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
       required: ['query'],
     },
     handler: async (args, invocation): Promise<ToolResultObject> => {
-      if (tracker.callCount >= tracker.maxCalls) {
-        return {
-          resultType: 'failure',
-          textResultForLlm: `web_search call limit (${tracker.maxCalls}) reached for this turn. Proceed with the gathered sources.`,
-          error: 'search_limit_reached',
-        };
-      }
-      tracker.callCount += 1;
       if (!isRecord(args) || typeof args.query !== 'string' || !args.query.trim()) {
         return {
           resultType: 'failure',
@@ -1064,20 +1092,20 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
         };
       }
       const rawQuery = args.query.replace(/\s+/g, ' ').trim().slice(0, 200);
-      const query = rawQuery.replace(/https?:\/\/\S+/gi, ' ').trim();
-      if (!query) {
-        return {
-          resultType: 'failure',
-          textResultForLlm: 'Provide public company, role, or interview type terms rather than raw URLs.',
-          error: 'invalid_query',
-        };
-      }
-      if (/\S+@\S+\.\S+/.test(rawQuery)
-        || /(?:https?:\/\/|www\.)\S+|\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/\S*)?/i.test(rawQuery)
+      const query = rawQuery;
+      if (/\b[^\s@]+@[^\s@]+\.[^\s@]+\b/.test(rawQuery)
+        || /(?:https?:\/\/|www\.)\S+|\b(?:[a-z0-9-]+\.)+[a-z]{2,}\/\S*/i.test(rawQuery)
         || /(?:\+?\d[\d\s().-]{7,}\d)/.test(rawQuery)) {
         return {
           resultType: 'failure',
           textResultForLlm: 'Query blocked because it contains contact details or a URL. Search using public company and role terms.',
+          error: 'private_packet_leak_blocked',
+        };
+      }
+      if (containsPrivatePacketChunk(query, tracker.privateTexts, 5)) {
+        return {
+          resultType: 'failure',
+          textResultForLlm: 'Query blocked because it contains verbatim text from a private packet. Search using only public company, role, and interview type terms.',
           error: 'private_packet_leak_blocked',
         };
       }
@@ -1089,13 +1117,14 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
           error: 'private_packet_leak_blocked',
         };
       }
-      if (!allowedInterviewSearch && containsPrivatePacketChunk(query, tracker.privateTexts, 5)) {
+      if (tracker.callCount >= tracker.maxCalls) {
         return {
           resultType: 'failure',
-          textResultForLlm: 'Query blocked because it contains verbatim text from a private packet. Search using only public company, role, and interview type terms.',
-          error: 'private_packet_leak_blocked',
+          textResultForLlm: `web_search call limit (${tracker.maxCalls}) reached for this turn. Proceed with the gathered sources.`,
+          error: 'search_limit_reached',
         };
       }
+      tracker.callCount += 1;
       try {
         const result = await executeFoundryWebSearch(tracker, query, invocation.signal);
         for (const source of result.sources) {
@@ -1133,7 +1162,15 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
               : 'No matching public URLs were found.',
           }),
         };
-      } catch {
+      } catch (error) {
+        const statusMatch = error instanceof Error
+          ? error.message.match(/Foundry web_search returned HTTP (\d{3})\./)
+          : null;
+        const errorCode = statusMatch
+          ? `search_unavailable_http_${statusMatch[1]}`
+          : error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name)
+            ? 'search_unavailable_timeout'
+            : 'search_unavailable_transport';
         tracker.warnings.push({
           code: 'source_unavailable',
           message: 'Public web search is unavailable.',
@@ -1142,7 +1179,7 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
         return {
           resultType: 'failure',
           textResultForLlm: 'Public web search is unavailable right now. Continue using supplied sources or general knowledge.',
-          error: 'search_unavailable',
+          error: errorCode,
         };
       }
     },
@@ -2886,17 +2923,13 @@ export class CopilotSdkRuntime {
         })))
       : [];
     const searchContext = options.searchContext;
-    const hasPublicCompany = Boolean(
-      searchContext?.company.trim()
-      && !/^not specified$/i.test(searchContext.company.trim()),
-    );
     const prepareSearchTracker: WebSearchTracker | undefined = input.operation === 'prepare'
       ? {
           endpoint: options.endpoint,
           deployment: options.deployment,
           apiKey: options.apiKey,
           privateTexts: packets.map(({ text }) => text),
-          allowedQuery: (query) => Boolean(searchContext && hasPublicCompany
+          allowedQuery: (query) => Boolean(searchContext
             && isAllowedPrepareSearch(
               query,
               searchContext.company,

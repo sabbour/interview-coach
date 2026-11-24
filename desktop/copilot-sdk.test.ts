@@ -47,12 +47,22 @@ describe('Copilot SDK helpers and transport invariants', () => {
     )).toBe(false);
   });
 
-  it('limits generic Setup searches to company and role words from the public messages', () => {
+  it('allows flexible Setup and Prepare searches using only public interview terms', () => {
     const publicText = ['Prepare me for a Platform Engineer interview at Acme.'];
     expect(isAllowedSetupSearch(
-      'Acme Platform Engineer interview process',
+      'Platform Engineer Acme interview process',
       'Acme',
       publicText,
+    )).toBe(true);
+    expect(isAllowedSetupSearch(
+      'Microsoft PM interview questions',
+      'Not specified',
+      ['I am preparing for a PM interview at Microsoft.'],
+    )).toBe(true);
+    expect(isAllowedSetupSearch(
+      'Microsoft Product manager behavioral interview process',
+      'Not specified',
+      ['I am preparing for a Product manager interview at Microsoft.'],
     )).toBe(true);
     expect(isAllowedSetupSearch(
       'Acme Jane Mary Smith interview questions',
@@ -64,6 +74,18 @@ describe('Copilot SDK helpers and transport invariants', () => {
       ['Acme Jane Mary Smith interview questions'],
       5,
     )).toBe(true);
+    expect(isAllowedPrepareSearch(
+      'System design interview questions for Platform Engineer at Acme',
+      'Acme',
+      'Platform Engineer',
+      'System design',
+    )).toBe(true);
+    expect(isAllowedPrepareSearch(
+      'Platform Engineer Node.js System design interview process',
+      'Not specified',
+      'Platform Engineer',
+      'System design',
+    )).toBe(true);
   });
 
   it('exposes web_search only during prepare and caps each turn at two calls', async () => {
@@ -73,7 +95,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
       ensureClient: () => Promise<unknown>;
       runStructuredOperation: (input: never, options: never) => Promise<unknown>;
     };
-    const fetch = vi.fn(async () => new Response(JSON.stringify({ output: [] }), { status: 200 }));
+    let responseStatus = 400;
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ output: [] }), { status: responseStatus }));
     let sessionConfig: SessionConfig | undefined;
     const client = {
       createSession: vi.fn(async (config: SessionConfig) => {
@@ -89,7 +112,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       apiKey: 'key',
       fetch,
       searchContext: {
-        company: 'Acme',
+        company: 'Not specified',
         role: 'Platform Engineer',
         interviewType: 'System design',
       },
@@ -120,8 +143,22 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(JSON.stringify(prepared?.systemMessage)).toContain('Call `web_search` at most twice.');
       const invoke = searchTool?.handler;
       if (!invoke) throw new Error('Prepare did not register web_search.');
-      const args = { query: 'Acme Platform Engineer System design' };
-      await invoke(args, { signal: new AbortController().signal } as never);
+      const blocked = await invoke(
+        { query: 'Acme Platform Engineer System design proprietary' },
+        { signal: new AbortController().signal } as never,
+      );
+      expect(blocked).toMatchObject({
+        resultType: 'failure',
+        error: 'private_packet_leak_blocked',
+      });
+      const args = { query: 'Platform Engineer Node.js System design interview process' };
+      const unavailable = await invoke(args, { signal: new AbortController().signal } as never);
+      expect(unavailable).toMatchObject({
+        resultType: 'failure',
+        error: 'search_unavailable_http_400',
+        textResultForLlm: 'Public web search is unavailable right now. Continue using supplied sources or general knowledge.',
+      });
+      responseStatus = 200;
       await invoke(args, { signal: new AbortController().signal } as never);
       const capped = await invoke(args, { signal: new AbortController().signal } as never);
       expect(capped).toMatchObject({
@@ -574,7 +611,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
     let sessionConfig: SessionConfig | undefined;
     let feedback: unknown;
     let searchLimitResult: unknown;
-    const query = 'Acme Platform Engineer interview process';
+    const query = 'Microsoft PM interview process';
     const fetch = vi.fn(async () => new Response(JSON.stringify({ output: [] }), { status: 200 }));
     const session = {
       on: (listener: (event: SessionEvent) => void) => {
@@ -585,7 +622,9 @@ describe('Copilot SDK helpers and transport invariants', () => {
       sendAndWait: vi.fn(async () => {
         const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
         if (!search?.handler) throw new Error('Missing setup search tool.');
-        const blocked = await search.handler({ query: 'Acme Jane Mary Smith interview questions' }, {
+        const blocked = await search.handler({
+          query: 'Microsoft PM confidential roadmap program at Acme interview process',
+        }, {
           sessionId: 'setup-session',
           toolCallId: 'private-search',
           toolName: 'web_search',
@@ -595,7 +634,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
           resultType: 'failure',
           error: 'private_packet_leak_blocked',
         });
-        for (let index = 0; index < 2; index += 1) {
+        for (let index = 0; index < 3; index += 1) {
           const toolCallId = `search-${index}`;
           listeners.forEach((listener) => listener({
             type: 'tool.execution_start',
@@ -662,12 +701,12 @@ describe('Copilot SDK helpers and transport invariants', () => {
     try {
       const result = await runtime.runSetupTurn({
         conversationId: 'setup-contract',
-        messages: [{ role: 'user', text: 'Help me prepare for a Platform Engineer interview at Acme.' }],
-        company: 'Acme',
+        messages: [{ role: 'user', text: 'I am preparing for a PM interview at Microsoft.' }],
+        company: 'Not specified',
         excerpts: [{
           id: 'packet-1',
           name: 'Private notes',
-          text: 'Acme Jane Mary Smith interview questions',
+          text: 'confidential roadmap program at Acme',
         }],
         endpoint: 'https://resource.services.ai.azure.com/openai/v1',
         deployment: 'model',
@@ -684,7 +723,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
         resultType: 'failure',
         error: 'search_limit_reached',
       });
-      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(fetch).toHaveBeenCalledTimes(3);
       expect(activities.snapshot().some(({ meta }) => meta?.query === query)).toBe(true);
       expect(result.reply).toMatchObject({
         kind: 'question',

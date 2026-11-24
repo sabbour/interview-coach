@@ -12,24 +12,18 @@ export type ActivePrefetchIdentity = {
   sequence: number;
 };
 
-export function shouldBlockNextQuestion(state: {
-  turnSubmissionFailed: boolean;
+export function canSkipQuestion(state: {
+  hasSavedAnswer: boolean;
+  assessmentPending: boolean;
   questionGenerationPending: boolean;
   coachRequestPending: boolean;
-  assessmentPending: boolean;
-  feedbackPlaying: boolean;
-  feedbackPlaybackPending: boolean;
   speechCapturePending: boolean;
-  capturing: boolean;
 }): boolean {
-  return state.turnSubmissionFailed
-    || state.questionGenerationPending
-    || state.coachRequestPending
-    || state.assessmentPending
-    || state.feedbackPlaying
-    || state.feedbackPlaybackPending
-    || state.speechCapturePending
-    || state.capturing;
+  return !state.hasSavedAnswer
+    && !state.assessmentPending
+    && !state.questionGenerationPending
+    && !state.coachRequestPending
+    && !state.speechCapturePending;
 }
 
 export function activityTraceRevision(steps: readonly ActivityStep[]): string {
@@ -73,6 +67,17 @@ export function selectCallActivitySteps(
     }
     return false;
   });
+}
+
+export function selectCoachEvaluationSteps(
+  steps: readonly ActivityStep[],
+  selection: { interviewId: string; turnId: string },
+): ActivityStep[] {
+  return steps.filter(({ target, name }) =>
+    target.kind === 'turn'
+    && target.interviewId === selection.interviewId
+    && target.turnId === selection.turnId
+    && name === 'coach/observe');
 }
 
 export function isNearBottom(

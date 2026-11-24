@@ -230,7 +230,6 @@ function setupResearchFingerprint(request: PrepareRequest) {
 }
 
 const MAX_FOLLOW_UPS_PER_QUESTION = 1;
-const MAX_COACH_QUEUE = 4;
 const REVIEW_COACH_WAIT_MS = OPERATION_DEADLINES.observe;
 
 function activityErrorCode(error: unknown) {
@@ -1211,18 +1210,6 @@ export class AgentRuntime {
       errorCode: null,
       reason: null,
     });
-    if (this.coachQueue.length + Number(this.coachInFlight) >= MAX_COACH_QUEUE) {
-      session.pendingCoach.delete(turn.turnId);
-      session.coachDiagnostics.set(turn.turnId, {
-        ...session.coachDiagnostics.get(turn.turnId)!,
-        status: 'failed',
-        finishedAt: Date.now(),
-        errorCode: 'provider_unavailable',
-        reason: 'coach_queue_full',
-      });
-      resolve();
-      return;
-    }
     this.coachQueue.push({ session, turn, activities, resolve });
     void this.drainCoachQueue();
   }

@@ -7,6 +7,7 @@ import {
   microphoneAudioConstraints,
   microphoneStartErrorMessage,
 } from './microphones';
+import { appendDictationText } from './dictation';
 
 export type StartAudioCapture = (
   sendFrame: (pcm: Uint8Array) => void,
@@ -15,6 +16,25 @@ export type StartAudioCapture = (
 
 export function isCompletedEmptyCapture(result: SpeechCaptureFinished | null) {
   return result?.status === 'completed' && !result.text.trim();
+}
+
+export function appendMissingCaptureText(
+  draft: string,
+  initialDraft: string,
+  transcript: string,
+) {
+  const text = transcript.trim();
+  if (!text) return draft;
+
+  const capturedInDraft = draft.startsWith(initialDraft)
+    ? draft.slice(initialDraft.length).trim()
+    : '';
+  if (text.startsWith(capturedInDraft)) {
+    const missing = text.slice(capturedInDraft.length).trim();
+    return missing ? appendDictationText(draft, missing) : draft;
+  }
+  if (draft.trimEnd().endsWith(text)) return draft;
+  return appendDictationText(draft, text);
 }
 
 export function createDesktopCaptureLifecycle(options: {
