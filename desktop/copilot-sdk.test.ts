@@ -81,17 +81,26 @@ describe('Copilot SDK helpers and transport invariants', () => {
         'Do not search or fetch public pages during question preparation.',
       );
       expect(JSON.stringify(prepared?.systemMessage)).toContain(
-        '`dehedge`, `simple-english`, `humanizer`, and `prepare` skills in parallel',
+        'invoke the `prepare` skill once',
+      );
+      expect(JSON.stringify(prepared?.systemMessage)).toContain(
+        'invoke the `dehedge`, `simple-english`, and `humanizer` skills once in parallel before calling `submit_question_plan`',
       );
 
       const probe = await run('proposeProbe');
       expect(probe?.tools?.some(({ name }) => name === 'web_search')).toBe(false);
       expect(probe?.tools?.some(({ name }) => name === 'web_fetch')).toBe(false);
-      expect(JSON.stringify(probe?.systemMessage)).toContain('humanizer');
+      expect(JSON.stringify(probe?.systemMessage)).toContain('invoke the `probe` skill once');
+      expect(JSON.stringify(probe?.systemMessage)).toContain(
+        'invoke the `dehedge`, `simple-english`, and `humanizer` skills once in parallel before calling `submit_probe`',
+      );
       const observation = await run('observe');
       expect(observation?.tools?.some(({ name }) => name === 'web_search')).toBe(false);
       expect(observation?.tools?.some(({ name }) => name === 'web_fetch')).toBe(false);
-      expect(JSON.stringify(observation?.systemMessage)).toContain('humanizer');
+      expect(JSON.stringify(observation?.systemMessage)).toContain('invoke the `observe` skill once');
+      expect(JSON.stringify(observation?.systemMessage)).toContain(
+        'invoke the `dehedge`, `simple-english`, and `humanizer` skills once in parallel before calling `submit_observations`',
+      );
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }
@@ -189,7 +198,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('at most 5 times');
       expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('use remaining calls');
       expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('Do not prescribe interview questions');
-      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('humanizer');
+      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('invoke the `research` skill once');
+      expect(JSON.stringify(sessionConfig?.systemMessage)).not.toContain(
+        'invoke the `dehedge`, `simple-english`, and `humanizer` skills',
+      );
       expect(JSON.parse(promptInput)).toMatchObject({
         publicContext: { company: 'Target Company', role: 'Target Role' },
         stage: 'Interview stage',
@@ -756,6 +768,11 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(setupPrompt).toContain('Respect HTTP 403 and never retry or bypass it.');
       expect(setupPrompt).toContain('Never reveal future questions, scenarios, rubric areas, competencies, or focus topics.');
       expect(setupPrompt).not.toContain('question focus');
+      expect(setupPrompt).toContain(
+        'invoke the `dehedge`, `simple-english`, and `humanizer` skills once in parallel before `submit_setup_reply`',
+      );
+      expect(setupPrompt.match(/invoke the `dehedge`/g)).toHaveLength(1);
+      expect(setupPrompt).not.toContain('On your first tool turn, invoke the `dehedge`');
       await runtime.runSetupTurn({
         conversationId: 'setup-conversation',
         messages: [userMessage],
@@ -1824,7 +1841,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
         path.join(snapshotRoot, 'finishing-skills'),
       ]);
       expect(sessionConfig?.skillDirectories).not.toContain(path.join(assetRoot, 'skills'));
-      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('humanizer');
+      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('invoke the `observe` skill once');
+      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain(
+        'invoke the `dehedge`, `simple-english`, and `humanizer` skills once in parallel before calling `submit_observations`',
+      );
 
       await expect(internals.runStructuredOperation({
         operation: 'review',
@@ -1842,9 +1862,13 @@ describe('Copilot SDK helpers and transport invariants', () => {
         apiKey: 'test-key',
       } as never)).rejects.toThrow('Session creation failed.');
       expect(sessionConfig?.skillDirectories).toEqual([
+        path.join(snapshotRoot, 'skills'),
         path.join(snapshotRoot, 'finishing-skills'),
       ]);
-      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('humanizer');
+      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('invoke the `review` skill once');
+      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain(
+        'invoke the `dehedge`, `simple-english`, and `humanizer` skills once in parallel before calling `submit_coach_reply`',
+      );
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }
