@@ -69,7 +69,7 @@ import {
   requireConnectionKey,
   type ActiveConnectionSecrets,
 } from './connection-keys';
-import { AgentAssetStore, resolveAgentAssetRoots } from './agent-assets';
+import { AgentAssetStore, OPERATION_DEADLINES, resolveAgentAssetRoots } from './agent-assets';
 import {
   AgentRuntime,
   PRESENTATION_PROBE_DEADLINE_MS,
@@ -1891,11 +1891,11 @@ async function runSmoke(window: BrowserWindow) {
   assert.equal(result.status.ready, true);
   assert.match(result.status.revision, /^[a-f0-9]{64}$/);
   assert.deepStrictEqual(result.status.operations, {
-    research: { agent: 'interviewer', deadlineMs: 90_000 },
-    prepare: { agent: 'interviewer', deadlineMs: 90_000 },
-    proposeProbe: { agent: 'interviewer', deadlineMs: 20_000 },
-    observe: { agent: 'coach', deadlineMs: 30_000 },
-    review: { agent: 'coach', deadlineMs: 45_000 },
+    research: { agent: 'interviewer', deadlineMs: OPERATION_DEADLINES.research },
+    prepare: { agent: 'interviewer', deadlineMs: OPERATION_DEADLINES.prepare },
+    proposeProbe: { agent: 'interviewer', deadlineMs: OPERATION_DEADLINES.proposeProbe },
+    observe: { agent: 'coach', deadlineMs: OPERATION_DEADLINES.observe },
+    review: { agent: 'coach', deadlineMs: OPERATION_DEADLINES.review },
   });
   assert.equal(result.prepared.backend, 'fixture');
   assert.equal(result.prepared.bundleRevision, result.status.revision);
