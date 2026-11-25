@@ -248,7 +248,7 @@ describe('desktop IPC contracts', () => {
 
   it('requires the full operation map and validates probe response identity', () => {
     const operations = {
-      research: { agent: 'interviewer', deadlineMs: 30_000 },
+      research: { agent: 'interviewer', deadlineMs: 150_000 },
       prepare: { agent: 'interviewer', deadlineMs: 30_000 },
       proposeProbe: { agent: 'interviewer', deadlineMs: 20_000 },
       observe: { agent: 'coach', deadlineMs: 30_000 },

@@ -569,7 +569,7 @@ function isAgentStatusReply(value: unknown): value is AgentStatusReply {
       && operation.agent === role
       && Number.isInteger(operation.deadlineMs)
       && Number(operation.deadlineMs) > 0
-      && Number(operation.deadlineMs) <= 120_000;
+      && Number(operation.deadlineMs) <= 180_000;
   });
 }
 
