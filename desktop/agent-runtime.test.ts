@@ -285,9 +285,7 @@ describe('agent runtime acceptance', () => {
       for (const prompt of prompts) {
         expect(prompt.instructions).toContain('Read each sentence in the voice of the announcer');
         expect(prompt.instructions).toContain('Write plain English that a smart reader outside your field understands on one read.');
-        expect(prompt.instructions).toContain(
-          'Keep exact quotes, source excerpts, citations, IDs, numeric claims, ratings, and scoring decisions unchanged.',
-        );
+        expect(prompt.instructions).toContain('Humanizer: remove AI writing patterns');
         expect(prompt.instructions).toContain('Keep the existing JSON shape and scoring fields.');
         expect(prompt.instructions).not.toContain('python scripts/cya_scan.py');
         expect(prompt.instructions).toContain('Do not execute commands, load tools, or access the filesystem from prose.');
@@ -407,12 +405,10 @@ describe('agent runtime acceptance', () => {
     }
   });
 
-  it('returns the saved turn at the presentation deadline and ignores a late probe', async () => {
+  it('waits for a probe that runs beyond the former presentation deadline', async () => {
     const fixture = createFixtureResponsesAdapter();
-    let releaseProbe!: () => void;
     let signalProbeStarted!: () => void;
     let signalProbeResolved!: () => void;
-    const probeGate = new Promise<void>((resolve) => { releaseProbe = resolve; });
     const probeStarted = new Promise<void>((resolve) => { signalProbeStarted = resolve; });
     const probeResolved = new Promise<void>((resolve) => { signalProbeResolved = resolve; });
     let delayFirstProbe = true;
@@ -421,10 +417,10 @@ describe('agent runtime acceptance', () => {
         if (input.operation === 'proposeProbe' && delayFirstProbe) {
           delayFirstProbe = false;
           signalProbeStarted();
-          await probeGate;
+          await new Promise((resolve) => setTimeout(resolve, 2_500));
           const reply = await fixture.create(input);
           signalProbeResolved();
-          return reply;
+          return { ...reply, outputText: '{"followUp":null}' };
         }
         return fixture.create(input);
       },
@@ -440,14 +436,11 @@ describe('agent runtime acceptance', () => {
       const firstReply = await firstReplyPromise;
       const elapsedMs = performance.now() - started;
 
-      expect(firstReply.status).toBe('deadline');
+      expect(firstReply.status).toBe('completed');
       expect(firstReply.followUp).toBeNull();
-      expect(elapsedMs).toBeGreaterThanOrEqual(2_200);
-      expect(elapsedMs).toBeLessThanOrEqual(2_600);
-
-      releaseProbe();
+      expect(elapsedMs).toBeGreaterThanOrEqual(2_400);
       await probeResolved;
-      await new Promise<void>((resolve) => setImmediate(resolve));
+
       const prefetched = await runtime.prefetch(
         prefetchRequest(prepared, prepared.questions[0].id, 1),
       );
@@ -458,7 +451,6 @@ describe('agent runtime acceptance', () => {
       expect(nextReply.status).toBe('completed');
       expect(nextReply.key.turnId).toBe('next-base-turn');
     } finally {
-      releaseProbe();
       await rm(root, { recursive: true, force: true });
     }
   });
@@ -497,6 +489,12 @@ describe('agent runtime acceptance', () => {
       expect(diagnostics[0].startedAt).toEqual(expect.any(Number));
       expect(diagnostics[0].finishedAt).toEqual(expect.any(Number));
       expect(diagnostics[0].durationMs).toEqual(expect.any(Number));
+      expect(runtime.evaluationObservations(prepared.interviewId)).toMatchObject([{
+        turnId: 'diagnostic-turn',
+        status: 'failed',
+        observations: [],
+        feedback: null,
+      }]);
       expect(JSON.stringify(diagnostics)).not.toContain('private candidate answer');
       expect(JSON.stringify(diagnostics)).not.toContain(turn.committedAnswer.text);
     } finally {
@@ -592,18 +590,124 @@ describe('agent runtime acceptance', () => {
       expect(reusedReply).toEqual(firstReply);
       expect(requests.filter(({ operation }) => operation === 'prepare')).toHaveLength(2);
 
-      const probe = await runtime.submitTurn(submittedTurn(prepared, 0, 'buffer-turn', 'buffer-answer'));
-      expect(probe.followUp).not.toBeNull();
-      const followUp: SubmittedTurn = {
-        ...submittedTurn(prepared, 0, 'buffer-follow-up', 'buffer-follow-up-answer'),
-        question: { id: 'followup-buffer-turn', text: probe.followUp!.text },
-        rubric: [prepared.questions[0].anchors.find(({ id }) => id === probe.followUp!.anchorId)!],
-      };
-      const followUpReply = await runtime.submitTurn(followUp);
-      expect(followUpReply.status).toBe('completed');
-      expect(followUpReply.followUp).toBeNull();
+      let currentTurn = submittedTurn(prepared, 0, 'buffer-turn', 'buffer-answer');
+      let probe = await runtime.submitTurn(currentTurn);
+      for (let depth = 1; depth <= 3; depth += 1) {
+        expect(probe.followUp).not.toBeNull();
+        if (!probe.followUp) throw new Error('Expected the configured follow-up question.');
+        const anchor = prepared.questions[0].anchors.find(({ id }) => id === probe.followUp!.anchorId)!;
+        const followUp: SubmittedTurn = {
+          ...submittedTurn(prepared, 0, `buffer-follow-up-${depth}`, `buffer-follow-up-answer-${depth}`),
+          question: { id: `followup-${currentTurn.turnId}`, text: probe.followUp.text },
+          rubric: [anchor],
+        };
+        currentTurn = followUp;
+        probe = await runtime.submitTurn(followUp);
+        expect(probe.status).toBe('completed');
+      }
+      expect(probe.followUp).toBeNull();
+
       const next = turnForQuestion(prepared, firstReply.question!, 'buffer-base-two', 'buffer-base-two-answer');
-      await expect(runtime.submitTurn(next)).resolves.toMatchObject({ status: 'completed' });
+      await expect(runtime.submitTurn(next)).resolves.toMatchObject({
+        status: 'completed',
+        followUp: expect.objectContaining({ text: expect.any(String) }),
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('uses a custom follow-up limit in the probe prompt and enforces it', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    const requests: ResponsesRequest[] = [];
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        requests.push(input);
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare({
+        ...request('custom-probe-depth', 1),
+        maxFollowUpsPerQuestion: 2,
+      });
+      const prefetched = await runtime.prefetch(
+        prefetchRequest(prepared, prepared.questions[0].id, 1),
+      );
+      expect(prefetched.status).toBe('completed');
+      if (!prefetched.question) throw new Error('Expected the next base question.');
+      const baseTurn = submittedTurn(prepared, 0, 'custom-base', 'custom-base-answer');
+      let currentTurn = baseTurn;
+      let reply = await runtime.submitTurn(currentTurn);
+      for (let depth = 1; depth <= 2; depth += 1) {
+        expect(reply.followUp).not.toBeNull();
+        if (!reply.followUp) throw new Error('Expected a custom follow-up question.');
+        const anchor = prepared.questions[0].anchors.find(({ id }) => id === reply.followUp!.anchorId)!;
+        const followUp: SubmittedTurn = {
+          ...submittedTurn(prepared, 0, `custom-follow-up-${depth}`, `custom-answer-${depth}`),
+          question: { id: `followup-${currentTurn.turnId}`, text: reply.followUp.text },
+          rubric: [anchor],
+        };
+        currentTurn = followUp;
+        reply = await runtime.submitTurn(followUp);
+      }
+
+      expect(reply).toMatchObject({ status: 'completed', followUp: null });
+      const nextBaseTurn = turnForQuestion(prepared, prefetched.question, 'custom-next-base', 'custom-next-answer');
+      await runtime.submitTurn(nextBaseTurn);
+      await runtime.review({
+        interviewId: prepared.interviewId,
+        bundleRevision: prepared.bundleRevision,
+        evidenceRevision: prepared.evidenceRevision,
+        rubricVersion: prepared.rubricVersion,
+      });
+      const probeInputs = requests
+        .filter(({ operation }) => operation === 'proposeProbe')
+        .map(({ input }) => JSON.parse(input) as {
+          followUpPolicy: { followUpsUsed: number; maxFollowUpsPerQuestion: number };
+          answerHistory: {
+            baseQuestion: { id: string; text: string };
+            priorTurns: { question: { id: string; text: string }; answer: string }[];
+          };
+        });
+      expect(probeInputs.map(({ followUpPolicy }) => followUpPolicy)).toEqual([
+        { followUpsUsed: 0, maxFollowUpsPerQuestion: 2 },
+        { followUpsUsed: 1, maxFollowUpsPerQuestion: 2 },
+        { followUpsUsed: 0, maxFollowUpsPerQuestion: 2 },
+      ]);
+      expect(probeInputs[1].answerHistory).toMatchObject({
+        baseQuestion: { id: prepared.questions[0].id, text: prepared.questions[0].text },
+        priorTurns: [{
+          question: { id: prepared.questions[0].id },
+          answer: baseTurn.committedAnswer.text,
+        }],
+      });
+      expect(probeInputs[2].answerHistory).toMatchObject({
+        baseQuestion: { id: prefetched.question.id, text: prefetched.question.text },
+        priorTurns: [],
+      });
+      const observeInputs = requests
+        .filter(({ operation }) => operation === 'observe')
+        .map(({ input }) => JSON.parse(input) as {
+          answerHistory: {
+            baseQuestion: { id: string };
+            priorTurns: { answer: string }[];
+          };
+        });
+      expect(observeInputs[1].answerHistory.priorTurns[0].answer)
+        .toBe(baseTurn.committedAnswer.text);
+
+      const noProbeSession = await runtime.prepare({
+        ...request('no-probe-depth', 1),
+        maxFollowUpsPerQuestion: 0,
+      });
+      const probeCountBeforeZeroLimit = requests.filter(({ operation }) => operation === 'proposeProbe').length;
+      const noProbeReply = await runtime.submitTurn(
+        submittedTurn(noProbeSession, 0, 'no-probe-turn', 'no-probe-answer'),
+      );
+      expect(noProbeReply).toMatchObject({ status: 'completed', followUp: null });
+      expect(requests.filter(({ operation }) => operation === 'proposeProbe')).toHaveLength(probeCountBeforeZeroLimit);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -773,6 +877,10 @@ describe('agent runtime acceptance', () => {
         .find(({ turnId }) => turnId === answered.turnId);
       expect(savedEvidence?.status).toBe('completed');
       expect(savedEvidence?.observations.length).toBeGreaterThan(0);
+      expect(savedEvidence?.feedback).toMatchObject({
+        strength: 'The answer includes a specific detail.',
+        improvement: null,
+      });
       const observeCount = operationCounts.get('observe');
       const prepareCount = operationCounts.get('prepare');
       runtime.closeInterview(prepared.interviewId);
@@ -794,6 +902,7 @@ describe('agent runtime acceptance', () => {
             [answered.turnId]: {
               status: 'completed' as const,
               observations: savedEvidence!.observations,
+              feedback: savedEvidence!.feedback!,
             },
           },
         },

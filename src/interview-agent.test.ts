@@ -117,6 +117,46 @@ describe('Electron interview mapping', () => {
     expect(applyCoachCoverage(answered, { ...review, bundleRevision: 'wrong' })).toBe(answered);
   });
 
+  it('creates a chained probe for an anchor on the base question', () => {
+    const session = activeSession();
+    const base = session.questions[0];
+    const resultAnchor = {
+      id: 'result',
+      label: 'Explain the result',
+      coveredWhen: 'outcome | result',
+      partialWhen: 'Name one result.',
+    };
+    base.rubricAnchors = [...base.rubricAnchors!, resultAnchor];
+    base.points.push({
+      id: resultAnchor.id,
+      label: resultAnchor.label,
+      keywords: ['outcome', 'result'],
+      tip: resultAnchor.partialWhen,
+    });
+    base.agentQuestion = {
+      ...base.agentQuestion!,
+      anchors: base.rubricAnchors,
+    };
+    const first = probeQuestion({
+      key: { interviewId: session.id, turnId: 'turn-1', answerVersion: 'answer-1', operation: 'proposeProbe' },
+      bundleRevision: session.bundleRevision!,
+      status: 'completed',
+      followUp: { anchorId: 'decision', text: 'What trade-off mattered?' },
+    }, base, 'turn-1', [base])!;
+    const second = probeQuestion({
+      key: { interviewId: session.id, turnId: 'turn-2', answerVersion: 'answer-2', operation: 'proposeProbe' },
+      bundleRevision: session.bundleRevision!,
+      status: 'completed',
+      followUp: { anchorId: 'result', text: 'What outcome changed?' },
+    }, first, 'turn-2', [base, first]);
+
+    expect(second).toMatchObject({
+      id: 'followup-turn-2',
+      points: [{ id: 'result' }],
+      rubricAnchors: [{ id: 'result' }],
+    });
+  });
+
   it('applies Decision coverage only to the matching committed answer', () => {
     const session = activeSession();
     const answered = {

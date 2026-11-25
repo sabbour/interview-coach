@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>Evaluation runner · Interview Coach</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Interview Coach evaluation dashboard">
+        <span>Interview Coach</span>
+        <span class="brand-divider" aria-hidden="true">/</span>
+        <span class="brand-product">Evaluation</span>
+      </a>
+      <div class="connection" aria-label="Dashboard connection">
+        <span id="connection-indicator" class="connection-indicator" aria-hidden="true"></span>
+        <span id="connection-label">Loading snapshot</span>
+        <span id="updated-at" class="updated-at">Waiting for first update</span>
+      </div>
+    </header>
+
+    <main id="main-content">
+      <section class="page-heading" aria-labelledby="page-title">
+        <div>
+          <h1 id="page-title">Evaluation runner</h1>
+          <p>Live scenario progress, saved judge scores, and worker occupancy.</p>
+        </div>
+        <button id="refresh-button" class="refresh-button" type="button">Refresh now</button>
+      </section>
+
+      <section id="preflight-panel" class="preflight-panel" aria-labelledby="preflight-title" hidden>
+        <div class="preflight-heading">
+          <span class="preflight-mark">Setup required</span>
+          <h2 id="preflight-title">Awaiting live configuration</h2>
+        </div>
+        <p id="preflight-copy">The runner cannot start until preflight is ready.</p>
+        <ul id="preflight-blockers" class="preflight-blockers"></ul>
+        <p class="privacy-note">This local dashboard shows bounded question and synthetic-answer snippets with numeric judgments. Common credential patterns are redacted; raw requests, role briefs, rubrics, and source packets are never served.</p>
+      </section>
+
+      <div class="snapshot-line">
+        <p id="snapshot-message">Loading sanitized evaluation state…</p>
+        <p class="refresh-cadence">Auto-refreshes every 2 seconds</p>
+      </div>
+
+      <section class="overview-section" aria-labelledby="overview-title">
+        <div class="section-heading">
+          <div>
+            <h2 id="overview-title">Run overview</h2>
+            <p id="run-identity">No run selected</p>
+          </div>
+          <span id="run-status" class="status-badge" data-status="pending">Checking status</span>
+        </div>
+        <dl id="overview-metrics" class="overview-metrics"></dl>
+        <h3 class="score-heading">Judge score averages</h3>
+        <dl id="score-metrics" class="score-metrics" aria-label="Average judge scores"></dl>
+        <p class="score-method"><strong>Score source.</strong> Independent, answer-blind question judges score interviewer focus selection, question quality, role relevance, company relevance, and selected-focus relevance. When engine sources lack credible company interview-style evidence, the judge uses bounded independent research: official company guidance first, professional blogs next, and community reports last as anecdotal evidence. It records source type and role/stage scope. Research is judge-only and never enters engine inputs. Company relevance is unknown when evidence is unavailable; the company name is never evidence. Separate judges score pre-answer Coach guidance, post-answer Coach feedback, and the transcript, including a per-answer Coach feedback judge. Averages use saved numeric scores only on a 0–10 scale; n is the number of saved scores. Missing scores show Not scored.</p>
+        <div id="run-progress" class="run-progress" hidden>
+          <label for="run-progress-meter">Base-answer progress</label>
+          <progress id="run-progress-meter" max="1" aria-label="Base-answer progress"></progress>
+          <span id="run-progress-copy" class="run-progress-copy"></span>
+        </div>
+      </section>
+
+      <section class="concurrency-section" aria-labelledby="concurrency-title">
+        <div class="section-heading">
+          <div>
+            <h2 id="concurrency-title">Concurrency</h2>
+            <p id="occupancy-summary">0 of 0 workers occupied</p>
+          </div>
+        </div>
+        <p class="timing-note">Elapsed values use recorded timestamps only. A scenario is marked stalled when its evaluation process is active and its last checkpoint is at least 60 seconds old.</p>
+        <ol id="worker-lanes" class="worker-lanes" aria-label="Scenario worker lanes"></ol>
+      </section>
+
+      <section class="scenario-section" aria-labelledby="scenario-title">
+        <div class="section-heading scenario-heading">
+          <div>
+            <h2 id="scenario-title">Scenario matrix</h2>
+            <p id="scenario-summary">Showing configured synthetic scenarios.</p>
+            <p class="privacy-note">Question and synthetic-answer snippets are bounded and credential-pattern redacted. Raw requests, role briefs, rubrics, and source packets are never served.</p>
+          </div>
+        </div>
+        <div class="table-scroller" role="region" aria-label="Scenario results" tabindex="0">
+          <table>
+            <caption class="visually-hidden">Scenario status and phase timing, answer progress, interviewer focus selection, question and answer details, and safe failure causes</caption>
+            <thead>
+              <tr>
+                <th scope="col">Scenario</th>
+                <th scope="col">Current stage</th>
+                <th scope="col">Status</th>
+                <th scope="col">Turns</th>
+                <th scope="col">Interviewer focus selection</th>
+                <th scope="col">Recorded failure causes</th>
+              </tr>
+            </thead>
+            <tbody id="scenario-rows">
+              <tr><td class="loading-cell" colspan="6">Reading scenario checkpoints…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <p id="connection-message" class="connection-message" role="status" aria-live="polite" aria-atomic="true"></p>
+    </main>
+    <footer class="footer">
+      <span>Local evaluation workspace</span>
+      <span>Only sanitized run state is served</span>
+    </footer>
+  </body>
+</html>

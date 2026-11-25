@@ -12,7 +12,22 @@ export async function writeAtomicJson(filePath: string, value: unknown) {
       encoding: 'utf8',
       flag: 'wx',
     });
-    await rename(temporaryPath, filePath);
+    let renameError: unknown;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        await rename(temporaryPath, filePath);
+        renameError = null;
+        break;
+      } catch (error) {
+        renameError = error;
+        const code = error && typeof error === 'object' && 'code' in error
+          ? String((error as { code?: unknown }).code)
+          : '';
+        if (!['EPERM', 'EACCES', 'EBUSY'].includes(code)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
+      }
+    }
+    if (renameError) throw renameError;
   } catch (error) {
     await rm(temporaryPath, { force: true }).catch(() => {});
     throw error;
@@ -32,13 +47,35 @@ export type ProtocolReadResult<T> =
   | { status: 'pending' }
   | { status: 'timed_out' };
 
+export type ProtocolValidator<T> = (value: unknown) => T;
+
+export type AutomaticProtocolResponder = {
+  respond<T>(request: unknown, validate: ProtocolValidator<T>): Promise<T>;
+};
+
+export interface EvaluationProtocol {
+  readonly automatic: boolean;
+  request<T>(
+    requestId: string,
+    request: unknown,
+    timeoutMs: number,
+    validate: ProtocolValidator<T>,
+    canonicalize?: (value: unknown) => unknown,
+  ): Promise<ProtocolReadResult<T>>;
+}
+
 export class FileCopilotProtocol {
   readonly requestDirectory: string;
   readonly responseDirectory: string;
+  readonly automatic: boolean;
 
-  constructor(readonly directory: string) {
+  constructor(
+    readonly directory: string,
+    private readonly automaticResponder?: AutomaticProtocolResponder,
+  ) {
     this.requestDirectory = path.join(directory, 'copilot', 'requests');
     this.responseDirectory = path.join(directory, 'copilot', 'responses');
+    this.automatic = Boolean(automaticResponder);
   }
 
   async request<T>(
@@ -71,6 +108,23 @@ export class FileCopilotProtocol {
       if (!(error && typeof error === 'object' && 'code' in error
         && (error as { code?: string }).code === 'ENOENT')) throw error;
       await writeAtomicJson(requestPath, publishedRequest);
+    }
+
+    if (this.automaticResponder) {
+      try {
+        return { status: 'responded', response: validate(await readJsonFile(responsePath)) };
+      } catch (error) {
+        const missing = error && typeof error === 'object' && 'code' in error
+          && (error as { code?: string }).code === 'ENOENT';
+        if (!missing && error instanceof SyntaxError) {
+          // A malformed saved response can be replaced by the automatic service.
+        } else if (!missing && !(error instanceof TypeError)) {
+          throw error;
+        }
+      }
+      const response = await this.automaticResponder.respond(publishedRequest, validate);
+      await writeAtomicJson(responsePath, response);
+      return { status: 'responded', response: validate(await readJsonFile(responsePath)) };
     }
 
     const deadline = Date.now() + timeoutMs;

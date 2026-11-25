@@ -1,7 +1,44 @@
 {
   "type": "object",
   "properties": {
-    "turn": { "$ref": "#/definitions/submittedTurn" }
+    "turn": { "$ref": "#/definitions/submittedTurn" },
+    "answerHistory": {
+      "type": "object",
+      "properties": {
+        "baseQuestion": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "text": { "type": "string", "minLength": 1, "maxLength": 1200 }
+          },
+          "required": ["id", "text"],
+          "additionalProperties": false
+        },
+        "priorTurns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "question": {
+                "type": "object",
+                "properties": {
+                  "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "text": { "type": "string", "minLength": 1, "maxLength": 1200 }
+                },
+                "required": ["id", "text"],
+                "additionalProperties": false
+              },
+              "answer": { "type": "string", "minLength": 1, "maxLength": 12000 }
+            },
+            "required": ["question", "answer"],
+            "additionalProperties": false
+          },
+          "maxItems": 5
+        }
+      },
+      "required": ["baseQuestion", "priorTurns"],
+      "additionalProperties": false
+    }
   },
   "definitions": {
     "submittedTurn": {
@@ -31,6 +68,6 @@
       "additionalProperties": false
     }
   },
-  "required": ["turn"],
+  "required": ["turn", "answerHistory"],
   "additionalProperties": false
 }

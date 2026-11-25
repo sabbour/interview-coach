@@ -3,6 +3,7 @@ import {
   buildCoveragePayload,
   createDecisionCoverageCache,
   createDecisionCoverageClient,
+  type DecisionTrace,
 } from './decision-coverage';
 
 const anchors = [
@@ -141,6 +142,105 @@ describe('Decision coverage', () => {
       criterion_1: covered('missing'),
     }));
     await expect(first).resolves.toMatchObject({ coveredAnchorIds: ['context'] });
+  });
+
+  it('records successful API calls, cache hits, and their timings without request details', async () => {
+    const fetcher = vi.fn(async () => response({
+      criterion_0: covered('covered'),
+      criterion_1: covered('missing'),
+    }));
+    const cache = createDecisionCoverageCache();
+    const traces: DecisionTrace[] = [];
+    const request = {
+      scopeId: 'interview-trace',
+      endpoint: 'https://resource.cognitiveservices.azure.com/openai/v1/',
+      model: 'Decision-1',
+      apiKey: 'private-test-key',
+      question: 'Tell me about a launch.',
+      answer: 'I led a launch.',
+      anchors,
+      fetch: fetcher,
+      onTrace: (trace: DecisionTrace) => traces.push(trace),
+    };
+
+    await cache.classify(request);
+    await cache.classify(request);
+
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(traces.map(({ status, source, operation }) => ({ status, source, operation }))).toEqual([
+      { status: 'called', source: 'decision-api', operation: 'classify' },
+      { status: 'cached', source: 'cache', operation: 'classify' },
+    ]);
+    for (const trace of traces) {
+      expect(Number.isFinite(Date.parse(trace.startedAt!))).toBe(true);
+      expect(Number.isFinite(Date.parse(trace.endedAt!))).toBe(true);
+      expect(trace.durationMs).toBeGreaterThanOrEqual(0);
+    }
+    expect(JSON.stringify(traces)).not.toContain('private-test-key');
+    expect(JSON.stringify(traces)).not.toContain('resource.cognitiveservices');
+  });
+
+  it('records a safe failed-call trace and unavailable cache scope', async () => {
+    const cache = createDecisionCoverageCache();
+    const traces: DecisionTrace[] = [];
+    const request = {
+      scopeId: 'interview-failure',
+      endpoint: 'https://resource.cognitiveservices.azure.com/openai/v1/',
+      model: 'Decision-1',
+      apiKey: 'private-test-key',
+      question: 'Tell me about a launch.',
+      answer: 'I led a launch.',
+      anchors,
+      fetch: async () => { throw new Error('Private endpoint and api_key=private-test-key'); },
+      onTrace: (trace: DecisionTrace) => traces.push(trace),
+    };
+
+    await expect(cache.classify(request)).rejects.toThrow('request failed');
+    expect(traces[0]).toMatchObject({
+      status: 'failed',
+      source: 'decision-api',
+      operation: 'classify',
+      errorCode: 'provider_unavailable',
+    });
+    expect(traces[0].startedAt).toBeTruthy();
+    expect(traces[0].endedAt).toBeTruthy();
+    expect(traces[0].durationMs).toBeGreaterThanOrEqual(0);
+    expect(JSON.stringify(traces)).not.toContain('private-test-key');
+    expect(JSON.stringify(traces)).not.toContain('Private endpoint');
+
+    cache.clearScope(request.scopeId);
+    await expect(cache.classify(request)).rejects.toThrow('scope is closed');
+    expect(traces[1]).toMatchObject({
+      status: 'unavailable',
+      source: null,
+      operation: 'classify',
+      errorCode: 'scope_closed',
+    });
+  });
+
+  it('marks a request unavailable when validation blocks it before any Decision API call', async () => {
+    const fetcher = vi.fn();
+    const cache = createDecisionCoverageCache();
+    const traces: DecisionTrace[] = [];
+    await expect(cache.classify({
+      scopeId: 'interview-unavailable',
+      endpoint: 'https://resource.cognitiveservices.azure.com/openai/v1/',
+      model: 'Decision-1',
+      apiKey: '',
+      question: 'Tell me about a launch.',
+      answer: 'I led a launch.',
+      anchors,
+      fetch: fetcher,
+      onTrace: (trace) => traces.push(trace),
+    })).rejects.toThrow('API key is required');
+
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(traces[0]).toMatchObject({
+      status: 'unavailable',
+      source: null,
+      operation: 'classify',
+      errorCode: 'key_required',
+    });
   });
 
   it('evicts failed classifications so a later request can retry', async () => {

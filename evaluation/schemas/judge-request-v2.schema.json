@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://interview-coach.local/schemas/judge-request-v2.schema.json",
+  "title": "Interview Coach answer-blind question judge request v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "requestId",
+    "phase",
+    "modelJudgment",
+    "instructions",
+    "responseContract",
+    "context",
+    "roleBrief",
+    "sources",
+    "question",
+    "selectedFocus",
+    "rubric",
+    "companyEvidenceStatus"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "interview-coach-judge-request/v2" },
+    "requestId": { "type": "string", "format": "uuid" },
+    "phase": { "const": "question" },
+    "modelJudgment": { "const": true },
+    "instructions": { "type": "string", "minLength": 1 },
+    "responseContract": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "phase",
+        "requestId",
+        "modelJudgment",
+        "judgeModelId",
+        "overallScore",
+        "dimensions",
+        "companyEvidence",
+        "recommendations"
+      ],
+      "properties": {
+        "schemaVersion": { "const": "interview-coach-judge-response/v2" },
+        "phase": { "const": "question" },
+        "requestId": { "type": "string", "format": "uuid" },
+        "modelJudgment": { "const": true },
+        "judgeModelId": { "const": "string or null" },
+        "overallScore": { "const": "number from 0 to 10" },
+        "dimensions": {
+          "type": "object",
+          "required": [
+            "focusSelection",
+            "roleRelevance",
+            "companyRelevance",
+            "selectedFocusRelevance",
+            "questionGeneration"
+          ],
+          "properties": {
+            "focusSelection": { "type": "object" },
+            "roleRelevance": { "type": "object" },
+            "companyRelevance": { "type": "object" },
+            "selectedFocusRelevance": { "type": "object" },
+            "questionGeneration": { "type": "string" }
+          }
+        },
+        "companyEvidence": {
+          "type": "object",
+          "required": ["status", "researchStatus", "provenance"],
+          "properties": {
+            "status": {
+              "type": "array",
+              "items": { "enum": ["available", "unavailable"] }
+            },
+            "researchStatus": {
+              "type": "array",
+              "items": { "enum": ["not_needed", "completed", "not_attempted"] }
+            },
+            "provenance": { "type": "array" }
+          }
+        },
+        "recommendations": { "type": "array" }
+      }
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "company", "stage", "level"],
+      "properties": {
+        "role": { "type": "string" },
+        "company": { "type": ["string", "null"] },
+        "stage": { "type": "string" },
+        "level": { "type": ["string", "null"] }
+      }
+    },
+    "roleBrief": { "type": "null" },
+    "sources": {
+      "type": "array",
+      "maxItems": 0,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "url", "urlHash", "contentHash", "text"],
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "url": { "type": "string" },
+          "urlHash": { "type": "string" },
+          "contentHash": { "type": "string" },
+          "text": { "type": "string" }
+        }
+      }
+    },
+    "question": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "text"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "text": { "type": "string", "minLength": 1 }
+      }
+    },
+    "selectedFocus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["competency", "claimIds", "generic"],
+      "properties": {
+        "competency": { "type": "string" },
+        "claimIds": { "type": "array", "items": { "type": "string" } },
+        "generic": { "type": "boolean" }
+      }
+    },
+    "rubric": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "label", "coveredWhen", "partialWhen"],
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "coveredWhen": { "type": "string" },
+          "partialWhen": { "type": "string" }
+        }
+      }
+    },
+    "companyEvidenceStatus": { "enum": ["research_required", "unavailable"] }
+  }
+}

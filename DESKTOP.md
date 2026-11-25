@@ -76,7 +76,7 @@ The API key field masks a draft key. **Save** stores the draft and clears the fi
 
 **Test** sends a synthetic request. It uses the draft key when the field contains one. Otherwise, it uses the saved key for the exact endpoint. A test does not save a draft key.
 
-Changing an endpoint does not change the key for the old endpoint. The new endpoint shows **Key not saved** until you save a key for it. Each interview keeps the keys captured when it starts.
+The key for the old endpoint keeps its value after you change the endpoint. The new endpoint shows **Key not saved** until you save a key for it. Each interview keeps the keys captured when it starts.
 
 Set `INTERVIEW_COACH_FOUNDRY_ENDPOINT`, `INTERVIEW_COACH_FOUNDRY_DEPLOYMENT`, and `INTERVIEW_COACH_FOUNDRY_API_KEY` to run `npm run desktop:foundry-smoke`.
 
@@ -108,11 +108,11 @@ If the model is not ready, the app uses browser-local recognition or typing.
 
 ## Speech output
 
-Speech settings control voice output. They do not configure transcription.
+Speech settings control voice output. Transcription has separate settings.
 
 Set `INTERVIEW_COACH_SPEECH_ENDPOINT` to the HTTPS root endpoint. For regional Speech, use `https://<region>.tts.speech.microsoft.com` and set the matching region. Keep the same region and key from that Speech resource.
 
-New defaults use `en-US-Harper:MAI-Voice-2.1` for Interviewer and `en-US-Sage:MAI-Voice-2.1` for Coach. Saved voice IDs and endpoint settings are not changed automatically.
+New defaults use `en-US-Harper:MAI-Voice-2.1` for Interviewer and `en-US-Sage:MAI-Voice-2.1` for Coach. Saved voice IDs and endpoint settings keep their stored values.
 
 Without a Speech endpoint and saved key, voice output uses the bundled or local OS voice. Fixture smoke uses local audio and does not access the microphone.
 
@@ -120,7 +120,20 @@ Without a Speech endpoint and saved key, voice output uses the bundled or local 
 
 On Windows, the app keeps editable profiles in `%APPDATA%\Interview Coach\agent-assets`. It copies the packaged defaults there on first launch. Each interview keeps the profile revision that it started with.
 
-New interviews use pinned upstream `sabbour/dehedge` and `AminBlg/SimpleEnglish` finishing skills. The package includes each skill, its MIT license, references, examples, and the Dehedge scanner. The app never runs the scanner automatically. Older editable profiles replace only known legacy finishing defaults and keep unrelated edits. Saved interviews keep their pinned skill files.
+New interviews use pinned upstream `sabbour/dehedge`, `AminBlg/SimpleEnglish`,
+and `blader/humanizer` finishing skills. Humanizer is pinned to commit
+`a32f24407364c74c812b43c15926d638bee1e072`, skill version `4.0.0`, and its
+MIT license credits Siqi Chen (2025). The package includes its Markdown skill
+and license; no Humanizer code is executed. The package also includes the
+Dehedge and Simple English references, examples, and the Dehedge scanner. The
+app never runs the scanner automatically.
+
+Humanizer is a lower-priority prose-only style pass. It cannot change system,
+safety, logic, or output-contract instructions. Technical identifiers, facts,
+claims, code, quotes, citations, IDs, numeric claims, ratings, and scoring
+decisions remain unchanged. Older editable profiles migrate only when their
+finishing manifest matches a known stock version; unrelated profile edits are
+preserved. Saved interviews keep their pinned skill files.
 
 The desktop bridge exposes `window.interviewCoach.agent.restoreDefaults()`. Settings does not yet include a restore control.
 

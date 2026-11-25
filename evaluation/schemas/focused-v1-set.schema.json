@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://interview-coach.local/schemas/focused-v1-set.schema.json",
+  "title": "Interview Coach focused-v1 scenario set",
+  "type": "array",
+  "minItems": 2,
+  "maxItems": 2,
+  "uniqueItems": true,
+  "prefixItems": [
+    {
+      "allOf": [
+        { "$ref": "#/$defs/scenario" },
+        { "properties": { "id": { "const": "case-01" }, "company": { "const": "Microsoft" } } }
+      ]
+    },
+    {
+      "allOf": [
+        { "$ref": "#/$defs/scenario" },
+        { "properties": { "id": { "const": "case-02" }, "company": { "const": "Google" } } }
+      ]
+    }
+  ],
+  "items": false,
+  "$defs": {
+    "scenario": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "id",
+        "company",
+        "role",
+        "level",
+        "stage",
+        "mode",
+        "questionCount",
+        "responsePaths",
+        "synthetic"
+      ],
+      "properties": {
+        "schemaVersion": { "const": "interview-coach-scenario/v1" },
+        "id": { "type": "string", "pattern": "^case-[0-9]{2}$" },
+        "company": { "type": "string", "minLength": 1 },
+        "role": { "const": "Product manager" },
+        "level": { "const": "principal" },
+        "stage": { "const": "Hiring manager" },
+        "mode": { "const": "full" },
+        "questionCount": { "type": "integer", "minimum": 2, "maximum": 3 },
+        "responsePaths": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": { "enum": ["complete", "vague", "irrelevant"] },
+          "allOf": [
+            { "contains": { "const": "complete" } },
+            { "contains": { "const": "vague" } },
+            { "contains": { "const": "irrelevant" } }
+          ]
+        },
+        "synthetic": { "const": true }
+      }
+    }
+  }
+}

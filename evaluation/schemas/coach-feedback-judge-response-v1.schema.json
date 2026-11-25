@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://interview-coach.local/schemas/coach-feedback-judge-response-v1.json",
+  "title": "Interview Coach per-turn Coach feedback judgment v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "phase", "requestId", "turnId", "answerVersion",
+    "modelJudgment", "judgeModelId", "overallScore", "dimensions"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "interview-coach-coach-feedback-judge-response/v1" },
+    "phase": { "const": "coach_feedback" },
+    "requestId": { "type": "string", "format": "uuid" },
+    "turnId": { "type": "string", "minLength": 1 },
+    "answerVersion": { "type": "string", "minLength": 1 },
+    "modelJudgment": { "const": true },
+    "judgeModelId": { "type": ["string", "null"], "maxLength": 120 },
+    "overallScore": { "type": "number", "minimum": 0, "maximum": 10 },
+    "dimensions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["strengths", "gaps", "actionability", "calibration"],
+      "properties": {
+        "strengths": { "$ref": "#/$defs/dimension" },
+        "gaps": { "$ref": "#/$defs/dimension" },
+        "actionability": { "$ref": "#/$defs/dimension" },
+        "calibration": { "$ref": "#/$defs/dimension" }
+      }
+    }
+  },
+  "$defs": {
+    "dimension": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["score", "evidenceRefs", "uncertainty", "rationale"],
+      "properties": {
+        "score": { "type": "number", "minimum": 0, "maximum": 10 },
+        "evidenceRefs": { "type": "array", "items": { "type": "string" } },
+        "uncertainty": { "type": "string" },
+        "rationale": { "type": "string", "minLength": 1, "maxLength": 1200 }
+      }
+    }
+  }
+}

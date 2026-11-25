@@ -27,7 +27,12 @@ function memoryStorage(): Storage {
 describe('browser preferences', () => {
   it('stores settings and the interview-loop state', () => {
     const storage = memoryStorage();
-    const settings = { ...DEFAULT_SETTINGS, character: 'challenging' as const, cueSoundsEnabled: false };
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      character: 'challenging' as const,
+      cueSoundsEnabled: false,
+      maxFollowUpsPerQuestion: 2,
+    };
 
     saveSettings(settings, storage);
     saveLoopsOpen(true, storage);
@@ -49,8 +54,21 @@ describe('browser preferences', () => {
       coachVoiceURI: '',
       character: 'neutral',
       cueSoundsEnabled: false,
+      maxFollowUpsPerQuestion: 3,
     });
 
+  });
+
+  it('uses the default probe limit for old settings and bounds invalid saved values', () => {
+    const storage = memoryStorage();
+    storage.setItem('interview-coach-settings', JSON.stringify({ character: 'neutral' }));
+    expect(loadSettings(storage).maxFollowUpsPerQuestion).toBe(3);
+
+    storage.setItem('interview-coach-settings', JSON.stringify({
+      ...DEFAULT_SETTINGS,
+      maxFollowUpsPerQuestion: 99,
+    }));
+    expect(loadSettings(storage).maxFollowUpsPerQuestion).toBe(5);
   });
 
   it('stores the microphone device independently from interview settings', () => {

@@ -73,10 +73,22 @@ export function submittedTurn(
   };
 }
 
-export function probeQuestion(reply: ProbeReply, question: Question, turnId: string): Question | null {
+export function probeQuestion(
+  reply: ProbeReply,
+  question: Question,
+  turnId: string,
+  questions: readonly Question[] = [question],
+): Question | null {
   if (reply.status !== 'completed' || !reply.followUp) return null;
-  const anchor = question.rubricAnchors?.find(({ id }) => id === reply.followUp?.anchorId);
-  const point = question.points.find(({ id }) => id === reply.followUp?.anchorId);
+  const questionIndex = questions.findIndex(({ id }) => id === question.id);
+  const baseQuestion = questionIndex >= 0 && isFollowUpQuestion(question)
+    ? [...questions.slice(0, questionIndex)]
+      .reverse()
+      .find((candidate) => !isFollowUpQuestion(candidate))
+    : question;
+  const rubricQuestion = baseQuestion ?? question;
+  const anchor = rubricQuestion.rubricAnchors?.find(({ id }) => id === reply.followUp?.anchorId);
+  const point = rubricQuestion.points.find(({ id }) => id === reply.followUp?.anchorId);
   if (!anchor || !point) return null;
   return {
     id: `followup-${turnId}`,
@@ -84,9 +96,9 @@ export function probeQuestion(reply: ProbeReply, question: Question, turnId: str
     points: [{ ...point, keywords: [...point.keywords] }],
     feedback: FEEDBACK_PROMPT,
     rubricAnchors: [anchor],
-    agentQuestion: question.agentQuestion
+    agentQuestion: rubricQuestion.agentQuestion
       ? {
-          ...question.agentQuestion,
+          ...rubricQuestion.agentQuestion,
           id: `followup-${turnId}`,
           text: reply.followUp.text,
           claimIds: [],

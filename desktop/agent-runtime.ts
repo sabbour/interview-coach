@@ -7,9 +7,11 @@ import {
   type AgentErrorCode,
   type AgentIssue,
   type AgentOutcome,
+  type AnswerHistoryContext,
   type CoachingReview,
   type InterviewAgent,
   type Observation,
+  type ObserveResult,
   type PracticeQuestion,
   type QuestionPlan,
   type ResearchResult,
@@ -19,6 +21,10 @@ import {
   type SubmittedTurn,
 } from '@agent-core';
 import { QUESTIONS } from '../src/data';
+import {
+  DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION,
+  MAX_FOLLOW_UPS_PER_QUESTION,
+} from '../src/agent/types';
 import { AgentAssetStore, OPERATION_DEADLINES, type AgentProfileStatus } from './agent-assets';
 import type { ActivityName, ActivityRecorder, ActivityRunOptions, ActivityStep } from './activity';
 import type {
@@ -36,6 +42,7 @@ export type PrepareRequest = {
   publicLinks: { url: string }[];
   privateExcerpts: { id: string; label: string; locator: string; text: string }[];
   providerSettings: ProviderSettings;
+  maxFollowUpsPerQuestion?: number;
   setupConversationId?: string;
   sample?: boolean;
   restore?: {
@@ -53,6 +60,7 @@ export type PrepareRequest = {
     evaluationObservationsByTurnId?: Record<string, {
       status: 'completed' | 'timeout' | 'unavailable';
       observations: readonly Observation[];
+      feedback: ObserveResult['feedback'] | null;
     }>;
   };
 };
@@ -147,11 +155,12 @@ export type EvaluationObservationSnapshot = Readonly<{
   turnId: string;
   status: CoachOperationDiagnostic['status'];
   observations: readonly Observation[];
+  feedback: ObserveResult['feedback'] | null;
 }>;
 export type AgentAdapterResolution = { adapters: AgentAdapters; backend: 'fixture' | 'foundry' };
 export type AgentAdapterSource = AgentAdapters | ((request: PrepareRequest, activities?: ActivityRecorder) => AgentAdapterResolution);
 
-export const PRESENTATION_PROBE_DEADLINE_MS = 2_400;
+export const PRESENTATION_PROBE_DEADLINE_MS = OPERATION_DEADLINES.proposeProbe + 1_000;
 
 type ActiveInterview = {
   agent: InterviewAgent;
@@ -163,6 +172,7 @@ type ActiveInterview = {
   rubricVersion: string;
   questions: PracticeQuestion[];
   baseQuestions: PracticeQuestion[];
+  maxFollowUpsPerQuestion: number;
   evidenceRevision: string;
   sourceCount: number;
   sourceStatus: ResearchResult['sourceStatus'];
@@ -174,6 +184,7 @@ type ActiveInterview = {
   turnIds: Set<string>;
   answerVersions: Set<string>;
   observations: Map<string, readonly Observation[]>;
+  coachFeedback: Map<string, ObserveResult['feedback']>;
   pendingCoach: Map<string, Promise<void>>;
   coachDiagnostics: Map<string, CoachOperationDiagnostic>;
   latestProbeKey: string | null;
@@ -198,6 +209,7 @@ type ActiveInterview = {
 type CoachTask = {
   session: ActiveInterview;
   turn: SubmittedTurn;
+  answerHistory: AnswerHistoryContext;
   activities?: ActivityRecorder;
   resolve: () => void;
 };
@@ -241,8 +253,16 @@ function setupResearchFingerprint(request: PrepareRequest) {
   return createHash('sha256').update(JSON.stringify(normalizedResearchInput(request))).digest('hex');
 }
 
-const MAX_FOLLOW_UPS_PER_QUESTION = 1;
 const REVIEW_COACH_WAIT_MS = OPERATION_DEADLINES.observe;
+
+function probeLimitForRequest(request: PrepareRequest) {
+  const limit = request.maxFollowUpsPerQuestion;
+  return Number.isInteger(limit)
+    && Number(limit) >= 0
+    && Number(limit) <= MAX_FOLLOW_UPS_PER_QUESTION
+    ? Number(limit)
+    : DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION;
+}
 
 function activityErrorCode(error: unknown) {
   return error instanceof AgentAdapterError ? error.code : 'provider_unavailable';
@@ -393,6 +413,28 @@ function localRoleBrief(request: PrepareRequest): ResearchResult {
 
 function turnKey(turn: SubmittedTurn, operation: TurnResultKey['operation']) {
   return `${turn.interviewId}\0${turn.turnId}\0${turn.committedAnswer.version}\0${operation}`;
+}
+
+function answerHistoryFor(session: ActiveInterview, turn: SubmittedTurn): AnswerHistoryContext {
+  const baseQuestionId = session.followUpParent.get(turn.question.id) ?? turn.question.id;
+  const baseQuestion = session.baseQuestions.find(({ id }) => id === baseQuestionId);
+  const turns = [...session.acceptedTurns.values()];
+  const currentIndex = turns.findIndex(({ turnId }) => turnId === turn.turnId);
+  const priorTurns = (currentIndex < 0 ? [] : turns.slice(0, currentIndex))
+    .filter((prior) =>
+      (session.followUpParent.get(prior.question.id) ?? prior.question.id) === baseQuestionId)
+    .slice(-MAX_FOLLOW_UPS_PER_QUESTION)
+    .map((prior) => ({
+      question: { id: prior.question.id, text: prior.question.text },
+      answer: prior.committedAnswer.text,
+    }));
+  return immutable({
+    baseQuestion: {
+      id: baseQuestion?.id ?? turn.question.id,
+      text: baseQuestion?.text ?? turn.question.text,
+    },
+    priorTurns,
+  });
 }
 
 function isSameTurnQuestion(first: PracticeQuestion, second: SubmittedTurn['question'], rubric: SubmittedTurn['rubric']) {
@@ -574,6 +616,7 @@ export class AgentRuntime {
       rubricVersion: prepared.rubricVersion,
       questions: [...prepared.questions],
       baseQuestions: [...prepared.questions],
+      maxFollowUpsPerQuestion: probeLimitForRequest(request),
       evidenceRevision: research.evidence.revision,
       sourceCount: research.evidence.sources.length,
       sourceStatus: research.sourceStatus,
@@ -585,6 +628,7 @@ export class AgentRuntime {
       turnIds: new Set(),
       answerVersions: new Set(),
       observations: new Map(),
+      coachFeedback: new Map(),
       pendingCoach: new Map(),
       coachDiagnostics: new Map(),
       latestProbeKey: null,
@@ -665,11 +709,16 @@ export class AgentRuntime {
       }
     }
     const observations = new Map<string, readonly Observation[]>();
+    const coachFeedback = new Map<string, ObserveResult['feedback']>();
     const coachDiagnostics = new Map<string, CoachOperationDiagnostic>();
     for (const turn of restore.answeredTurns) {
       const saved = restore.evaluationObservationsByTurnId?.[turn.turnId];
       if (!saved) continue;
       if (!Array.isArray(saved.observations)
+        || (saved.feedback !== null && (!saved.feedback
+          || !(saved.feedback.strength === null || typeof saved.feedback.strength === 'string')
+          || !(saved.feedback.improvement === null || typeof saved.feedback.improvement === 'string')))
+        || (saved.status === 'completed' && saved.feedback === null)
         || saved.observations.some((observation) =>
           observation.provenance.turnId !== turn.turnId
           || observation.provenance.answerVersion !== turn.committedAnswer.version
@@ -678,7 +727,10 @@ export class AgentRuntime {
         throw new Error('The restored Coach observations do not match their committed turn.');
       }
       const completed = saved.status === 'completed';
-      if (completed) observations.set(turn.turnId, immutable(saved.observations));
+      if (completed) {
+        observations.set(turn.turnId, immutable(saved.observations));
+        coachFeedback.set(turn.turnId, immutable(saved.feedback!));
+      }
       const now = Date.now();
       coachDiagnostics.set(turn.turnId, {
         turnId: turn.turnId,
@@ -709,6 +761,7 @@ export class AgentRuntime {
       rubricVersion: restore.rubricVersion,
       questions,
       baseQuestions,
+      maxFollowUpsPerQuestion: probeLimitForRequest(request),
       evidenceRevision: restore.evidenceRevision,
       sourceCount: restore.sourceCount,
       sourceStatus: restore.sourceStatus,
@@ -720,6 +773,7 @@ export class AgentRuntime {
       turnIds,
       answerVersions,
       observations,
+      coachFeedback,
       pendingCoach: new Map(),
       coachDiagnostics,
       latestProbeKey: null,
@@ -745,7 +799,8 @@ export class AgentRuntime {
     this.active.set(request.interviewId, session);
     for (const turn of restore.answeredTurns) {
       if (!restore.evaluationObservationsByTurnId?.[turn.turnId]) {
-        this.enqueueCoach(session, immutable(turn));
+        const restoredTurn = immutable(turn);
+        this.enqueueCoach(session, restoredTurn, answerHistoryFor(session, restoredTurn));
       }
     }
     return {
@@ -806,20 +861,43 @@ export class AgentRuntime {
     session.nextQuestionIndex += 1;
     if (session.bufferedBase?.id === question.id) session.bufferedBase = null;
     const parentQuestionId = session.followUpParent.get(question.id) ?? question.id;
-    const isFollowUp = session.followUpParent.has(question.id);
+    const parentQuestion = session.baseQuestions.find(({ id }) => id === parentQuestionId)
+      ?? session.baseQuestions.find(({ id }) => id === question.id)
+      ?? question;
+    const answerHistory = answerHistoryFor(session, turn);
     const followUpCount = session.followUpsByQuestion.get(parentQuestionId) ?? 0;
-    const allowedAnchorIds = !isFollowUp && followUpCount < MAX_FOLLOW_UPS_PER_QUESTION
-      ? question.anchors.map(({ id }) => id)
+    const allowedAnchorIds = followUpCount < session.maxFollowUpsPerQuestion
+      ? parentQuestion.anchors.map(({ id }) => id)
       : [];
+    const probeTurn = allowedAnchorIds.length
+      ? immutable({ ...turn, rubric: parentQuestion.anchors })
+      : turn;
     const keyText = turnKey(turn, 'proposeProbe');
     session.latestProbeKey = keyText;
-    this.enqueueCoach(session, turn, activities);
+    this.enqueueCoach(session, turn, answerHistory, activities);
+
+    if (allowedAnchorIds.length === 0) {
+      return {
+        key: {
+          interviewId: turn.interviewId,
+          turnId: turn.turnId,
+          answerVersion: turn.committedAnswer.version,
+          operation: 'proposeProbe',
+        },
+        bundleRevision: session.bundle.revision,
+        status: 'completed',
+        followUp: null,
+      };
+    }
 
     let result: { followUp: { anchorId: string; text: string } | null };
     try {
       result = await runActivity(activities, 'interviewer/probe', async () =>
         unwrap(await timeout(
-          this.operationAgent(session, activities).interviewer.proposeProbe(turn, allowedAnchorIds),
+          this.operationAgent(session, activities).interviewer.proposeProbe(probeTurn, allowedAnchorIds, {
+            followUpsUsed: followUpCount,
+            maxFollowUpsPerQuestion: session.maxFollowUpsPerQuestion,
+          }, answerHistory),
           PRESENTATION_PROBE_DEADLINE_MS,
           'Interviewer follow-up',
         )));
@@ -867,7 +945,7 @@ export class AgentRuntime {
           followUp: null,
         };
       }
-      const anchor = question.anchors.find(({ id }) => id === followUp.anchorId)!;
+      const anchor = parentQuestion.anchors.find(({ id }) => id === followUp.anchorId)!;
       const followUpQuestion: PracticeQuestion = {
         ...question,
         id: `followup-${turn.turnId}`,
@@ -1238,6 +1316,7 @@ export class AgentRuntime {
       turnId: diagnostic.turnId,
       status: diagnostic.status,
       observations: session.observations.get(diagnostic.turnId) ?? [],
+      feedback: session.coachFeedback.get(diagnostic.turnId) ?? null,
     })));
   }
 
@@ -1259,7 +1338,12 @@ export class AgentRuntime {
     }
   }
 
-  private enqueueCoach(session: ActiveInterview, turn: SubmittedTurn, activities?: ActivityRecorder) {
+  private enqueueCoach(
+    session: ActiveInterview,
+    turn: SubmittedTurn,
+    answerHistory: AnswerHistoryContext,
+    activities?: ActivityRecorder,
+  ) {
     let resolve!: () => void;
     const pending = new Promise<void>((complete) => { resolve = complete; });
     session.pendingCoach.set(turn.turnId, pending);
@@ -1276,7 +1360,7 @@ export class AgentRuntime {
       errorCode: null,
       reason: null,
     });
-    this.coachQueue.push({ session, turn, activities, resolve });
+    this.coachQueue.push({ session, turn, answerHistory, activities, resolve });
     void this.drainCoachQueue();
   }
 
@@ -1298,7 +1382,7 @@ export class AgentRuntime {
     try {
       const observations = await runActivity(task.activities, 'coach/observe', async () =>
         unwrap(await timeout(
-          this.operationAgent(task.session, task.activities).coach.observe(task.turn),
+          this.operationAgent(task.session, task.activities).coach.observe(task.turn, task.answerHistory),
           OPERATION_DEADLINES.observe,
           'Coach observation',
         )));
@@ -1306,6 +1390,7 @@ export class AgentRuntime {
         && this.active.get(task.turn.interviewId) === task.session
         && task.session.bundle.revision === turnKeyRevision(task.turn)) {
         task.session.observations.set(task.turn.turnId, observations.observations);
+        task.session.coachFeedback.set(task.turn.turnId, observations.feedback);
       }
       const current = task.session.coachDiagnostics.get(task.turn.turnId);
       if (current) {

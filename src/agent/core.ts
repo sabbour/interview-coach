@@ -1,4 +1,8 @@
 import { resolveJsonSchema, validateJsonValue } from "./schema.ts";
+import {
+  DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION,
+  MAX_FOLLOW_UPS_PER_QUESTION,
+} from "./types.ts";
 import type {
   AgentAdapters,
   AgentBundle,
@@ -7,6 +11,7 @@ import type {
   AgentMetadata,
   AgentOperation,
   AgentOutcome,
+  AnswerHistoryContext,
   AssessInput,
   Assessment,
   CoachingReview,
@@ -19,6 +24,7 @@ import type {
   PrepareInput,
   PreparedInterview,
   PracticeQuestion,
+  ProbePolicy,
   PrivateExcerpt,
   PublicInterviewContext,
   QuestionPlan,
@@ -53,17 +59,20 @@ const OUTPUT_LIMITS: Readonly<Record<AgentOperation, number>> = {
 export class AgentAdapterError extends Error {
   readonly code: AgentErrorCode;
   readonly retryable: boolean;
+  readonly retryAfterMs?: number;
 
   constructor(
     code: AgentErrorCode,
     messageOrRetryable: string | boolean,
     retryable?: boolean,
+    retryAfterMs?: number,
   ) {
     super(typeof messageOrRetryable === "string" ? messageOrRetryable : code);
     this.name = "AgentAdapterError";
     this.code = code;
     this.retryable =
       typeof messageOrRetryable === "boolean" ? messageOrRetryable : retryable ?? false;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -89,11 +98,15 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
   const interviewer = {
     research: (input: ResearchInput) => research(input),
     prepare: (input: QuestionPreparationInput) => prepareQuestions(input),
-    proposeProbe: (turn: SubmittedTurn, allowedAnchorIds: readonly string[]) =>
-      proposeProbe(turn, allowedAnchorIds),
+    proposeProbe: (
+      turn: SubmittedTurn,
+      allowedAnchorIds: readonly string[],
+      policy?: ProbePolicy,
+      answerHistory?: AnswerHistoryContext,
+    ) => proposeProbe(turn, allowedAnchorIds, policy, answerHistory),
   };
   const coach = {
-    observe: (turn: SubmittedTurn) => observe(turn),
+    observe: (turn: SubmittedTurn, answerHistory?: AnswerHistoryContext) => observe(turn, answerHistory),
     review: (input: CoachReviewInput) => review(input),
   };
 
@@ -174,6 +187,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
           correlation,
           instructions: `${role.instructions}\n\n${skill.instructions}`,
           publicContext: normalized.value.publicContext,
+          interviewType: normalized.value.interviewType,
           publicLinks: normalized.value.publicLinks,
           privateExcerpts,
           evidenceRevision: normalized.value.evidenceRevision,
@@ -227,6 +241,9 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
 
     const requestInput = {
       publicContext: normalized.value.publicContext,
+      ...(normalized.value.interviewType
+        ? { interviewType: normalized.value.interviewType }
+        : {}),
       publicLinks: normalized.value.publicLinks,
       candidateSources,
       evidenceRevision: normalized.value.evidenceRevision,
@@ -402,11 +419,26 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
   async function proposeProbe(
     submittedTurn: SubmittedTurn,
     allowedAnchorIds: readonly string[],
+    policy: ProbePolicy = {
+      followUpsUsed: 0,
+      maxFollowUpsPerQuestion: DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION,
+    },
+    suppliedAnswerHistory?: AnswerHistoryContext,
   ): Promise<AgentOutcome<{ followUp: Assessment["followUp"] }>> {
     const snapshot = snapshotTurn(submittedTurn, bundle.revision);
     if (!snapshot.ok) return snapshot;
+    const answerHistory = snapshotAnswerHistory(suppliedAnswerHistory, snapshot.value);
+    if (!answerHistory.ok) return answerHistory;
     if (!Array.isArray(allowedAnchorIds) || allowedAnchorIds.length > 10) {
       return failure("invalid_input", "Allowed follow-up anchors are invalid.");
+    }
+    if (!Number.isInteger(policy?.followUpsUsed)
+      || policy.followUpsUsed < 0
+      || !Number.isInteger(policy?.maxFollowUpsPerQuestion)
+      || policy.maxFollowUpsPerQuestion < 0
+      || policy.maxFollowUpsPerQuestion > MAX_FOLLOW_UPS_PER_QUESTION
+      || policy.followUpsUsed > policy.maxFollowUpsPerQuestion) {
+      return failure("invalid_input", "The follow-up probe limit is invalid.");
     }
     const anchorIds = new Set(snapshot.value.rubric.map((anchor) => anchor.id));
     const allowed = [...allowedAnchorIds];
@@ -417,9 +449,39 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       return failure("invalid_input", "Follow-up anchors must come from the frozen rubric.");
     }
     const correlation = turnCorrelation("proposeProbe", snapshot.value);
+    if (policy.followUpsUsed >= policy.maxFollowUpsPerQuestion) {
+      const role = bundle.roles.interviewer;
+      const skill = bundle.skills.probe;
+      const metadata: AgentMetadata = {
+        operation: "proposeProbe",
+        roleId: role.id,
+        roleVersion: role.roleVersion,
+        skillId: skill.id,
+        skillVersion: skill.skillVersion,
+        promptVersion: bundle.promptVersions.proposeProbe,
+        schemaVersion: bundle.schemaVersions.proposeProbe,
+        bundleVersion: bundle.bundleVersion,
+        bundleRevision: bundle.revision,
+        evidenceVersion: correlation.evidenceRevision,
+        providerVersions: [],
+        correlation,
+      };
+      return success({ followUp: null }, metadata);
+    }
+    const inputSchema = bundle.schemas[bundle.manifest.operations.proposeProbe.inputSchema];
+    const inputProperties = asRecord(asRecord(inputSchema)?.properties) ?? {};
     const model = await callModel(
       "proposeProbe",
-      { turn: snapshot.value, allowedAnchorIds: allowed },
+      {
+        turn: snapshot.value,
+        allowedAnchorIds: allowed,
+        ...(Object.hasOwn(inputProperties, "followUpPolicy")
+          ? { followUpPolicy: policy }
+          : {}),
+        ...(Object.hasOwn(inputProperties, "answerHistory")
+          ? { answerHistory: answerHistory.value }
+          : {}),
+      },
       correlation,
     );
     if (!model.ok) return model;
@@ -446,11 +508,25 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
 
   async function observe(
     submittedTurn: SubmittedTurn,
+    suppliedAnswerHistory?: AnswerHistoryContext,
   ): Promise<AgentOutcome<ObserveResult>> {
     const snapshot = snapshotTurn(submittedTurn, bundle.revision);
     if (!snapshot.ok) return snapshot;
     const turn = snapshot.value;
-    const model = await callModel("observe", { turn }, turnCorrelation("observe", turn));
+    const answerHistory = snapshotAnswerHistory(suppliedAnswerHistory, turn);
+    if (!answerHistory.ok) return answerHistory;
+    const inputSchema = bundle.schemas[bundle.manifest.operations.observe.inputSchema];
+    const inputProperties = asRecord(asRecord(inputSchema)?.properties) ?? {};
+    const model = await callModel(
+      "observe",
+      {
+        turn,
+        ...(Object.hasOwn(inputProperties, "answerHistory")
+          ? { answerHistory: answerHistory.value }
+          : {}),
+      },
+      turnCorrelation("observe", turn),
+    );
     if (!model.ok) return model;
     const output = asRecord(model.value.value);
     const observationsValue = output?.observations;
@@ -629,7 +705,11 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     const turn = await legacySubmittedTurn(input, bundle);
     if (!turn.ok) return turn;
     const allowed = input.followUp.allowed ? input.followUp.allowedAnchorIds : [];
-    const probe = await proposeProbe(turn.value, allowed);
+    const probe = await proposeProbe(turn.value, allowed, {
+      followUpsUsed: input.followUp.baseFollowUps,
+      maxFollowUpsPerQuestion: input.followUp.maxFollowUpsPerQuestion
+        ?? DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION,
+    });
     if (!probe.ok) return probe;
     const coached = await observe(turn.value);
     if (!coached.ok) return coached;
@@ -1162,6 +1242,49 @@ function snapshotTurn(
     ids.add(anchor.id);
   }
   return { ok: true, value: snapshot };
+}
+
+function snapshotAnswerHistory(
+  context: AnswerHistoryContext | undefined,
+  turn: SubmittedTurn,
+): { ok: true; value: AnswerHistoryContext } | { ok: false; error: AgentIssue } {
+  const value = context ?? {
+    baseQuestion: turn.question,
+    priorTurns: [],
+  };
+  if (!value
+    || !isNonEmptyString(value.baseQuestion?.id)
+    || value.baseQuestion.id.length > 128
+    || !isNonEmptyString(value.baseQuestion?.text)
+    || value.baseQuestion.text.length > 1200
+    || !Array.isArray(value.priorTurns)
+    || value.priorTurns.length > MAX_FOLLOW_UPS_PER_QUESTION) {
+    return { ok: false, error: issue("invalid_input", "Answer history is invalid.", false) };
+  }
+  const priorTurns: AnswerHistoryContext["priorTurns"][number][] = [];
+  for (const prior of value.priorTurns) {
+    if (!prior
+      || !isNonEmptyString(prior.question?.id)
+      || prior.question.id.length > 128
+      || !isNonEmptyString(prior.question?.text)
+      || prior.question.text.length > 1200
+      || typeof prior.answer !== "string"
+      || !prior.answer.trim()
+      || prior.answer.length > MAX_EXCERPT_CHARACTERS) {
+      return { ok: false, error: issue("invalid_input", "Answer history contains an invalid prior turn.", false) };
+    }
+    priorTurns.push({
+      question: { id: prior.question.id, text: prior.question.text },
+      answer: prior.answer,
+    });
+  }
+  return {
+    ok: true,
+    value: deepFreeze({
+      baseQuestion: { id: value.baseQuestion.id, text: value.baseQuestion.text },
+      priorTurns,
+    }),
+  };
 }
 
 async function legacySubmittedTurn(

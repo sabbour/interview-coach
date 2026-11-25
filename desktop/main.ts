@@ -212,6 +212,7 @@ const smokeSpeechRequests: {
   voice: string;
   text: string;
   interviewId: boolean;
+  role: 'interviewer' | 'coach' | undefined;
 }[] = [];
 const activeConnectionSecrets = new Map<string, ActiveConnectionSecrets>();
 const decisionCoverageCache = createDecisionCoverageCache();
@@ -900,9 +901,11 @@ function registerIpcHandlers() {
           voice: captured.settings.speechVoice,
           text: request.text,
           interviewId: Boolean(request.interviewId),
+          role: request.role,
         });
       }
-      const reply = await speechAdapterFor(captured.settings, captured.apiKey).synthesize(request.text);
+      const reply = await speechAdapterFor(captured.settings, captured.apiKey)
+        .synthesize(request.text, request.role);
       assertSpeechSynthesizeReply(reply);
       return reply;
     } catch (error) {
@@ -2365,13 +2368,15 @@ async function runSmoke(window: BrowserWindow) {
   assert.equal(rendererFlow.playButtonText, 'Play again');
   assert.ok(smokePrefetches.length > 0, 'The question buffer must start before automatic advancement.');
   assert.equal(smokePrefetches[0].status, 'completed');
-  assert.ok(smokeSpeechRequests.some(({ voice, text, interviewId }) =>
+  assert.ok(smokeSpeechRequests.some(({ voice, text, interviewId, role }) =>
     voice === 'en-US-Harper:MAI-Voice-2.1'
       && text === 'Tell me about a project you led.'
+      && role === 'interviewer'
       && !interviewId));
-  assert.ok(smokeSpeechRequests.some(({ voice, text, interviewId }) =>
+  assert.ok(smokeSpeechRequests.some(({ voice, text, interviewId, role }) =>
     voice === 'en-US-Sage:MAI-Voice-2.1'
       && text === 'Your decision is clear. Add one result to show its impact.'
+      && role === 'coach'
       && !interviewId));
   assert.ok(smokeSpeechRequests.some(({ voice, interviewId }) =>
     voice === 'en-US-Harper:MAI-Voice-2.1' && interviewId));

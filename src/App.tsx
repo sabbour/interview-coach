@@ -37,6 +37,9 @@ import {
   MAI_VOICE_URI,
   pinVoiceSettings,
   resolveLocalVoice,
+  speechCaptureUnavailableMessage,
+  speechRateForRole,
+  useDesktopSpeechCapture,
   VOICE_PREVIEW_TEXT,
   voiceURIForRole,
   type LocalVoice,
@@ -77,6 +80,7 @@ import {
 import { MarkdownText, stripMarkdownForSpeech } from './markdown';
 import {
   microphoneChoices,
+  microphoneDisabledReason,
   selectedMicrophoneMissing,
   type MicrophoneChoice,
 } from './microphones';
@@ -445,7 +449,7 @@ function App() {
   const [spokenTurn, setSpokenTurn] = useState(false);
   const [speakerState, setSpeakerState] = useState(false);
   const [audioNote, setAudioNote] = useState('');
-  const [micNote, setMicNote] = useState('Type your answer, or use a local microphone when it is available.');
+  const [micNote, setMicNote] = useState('Checking local microphone availability. You can type while it checks.');
   const [micRetrySuggested, setMicRetrySuggested] = useState(false);
   const [listening, setListening] = useState(false);
   const [micAvailable, setMicAvailable] = useState(false);
@@ -638,6 +642,17 @@ function App() {
       && !speechCapturePending
     : !setupPending;
   const savedAnswer = currentQuestion ? session?.answers[currentQuestion.id] : undefined;
+  const microphoneBlockReason = microphoneDisabledReason({
+    coachRequestPending,
+    assessmentPending,
+    capturePending: speechCapturePending,
+    answerSubmitted: composerDestination === 'interviewer' && Boolean(savedAnswer),
+    selectedDeviceMissing: isDesktopApp && microphoneMissing,
+    microphoneAvailable: micAvailable,
+    captureReady: speechCaptureStatus?.ready === true,
+    listening,
+    unavailableReason: micNote,
+  });
   const callActivitySteps = session
     ? (() => {
         if (!currentQuestion) return [];
@@ -807,6 +822,7 @@ function App() {
     restore?: NonNullable<PrepareRequest['restore']>,
     sample = false,
     setupConversationId?: string,
+    maxFollowUpsPerQuestion = preferredSettings.maxFollowUpsPerQuestion,
   ): Promise<PrepareReply> => {
     if (!window.interviewCoach) throw new Error('Desktop bridge is unavailable.');
     const urls = urlsFromText(brief);
@@ -833,6 +849,7 @@ function App() {
             responsesDeployment: '',
           }
         : connectionSnapshot,
+      maxFollowUpsPerQuestion,
       privateExcerpts: packetExcerpts.map((item) => ({
         id: item.id,
         label: item.name,
@@ -1129,13 +1146,9 @@ function App() {
       void finishDesktopCapture();
     } else if (setupDictation.isActive()) {
       stopSetupDictation('Dictation stopped. You can continue typing.');
-    } else if (isDesktopApp) {
-      if (speechCaptureStatus?.ready) {
-        setupDictationEpochRef.current = setupChatGeneration.current;
-        void startDesktopCapture('setup');
-      } else {
-        setSetupDictationNote('Local speech capture is not ready. You can keep typing.');
-      }
+    } else if (useDesktopSpeechCapture(isDesktopApp, speechCaptureStatus?.ready)) {
+      setupDictationEpochRef.current = setupChatGeneration.current;
+      void startDesktopCapture('setup');
     } else {
       setupDictationEpochRef.current = setupChatGeneration.current;
       void setupDictation.start();
@@ -1174,6 +1187,7 @@ function App() {
     role: VoiceRole | null,
     settings: SpeechSettings,
     interviewId?: string,
+    synthesisRole: VoiceRole = role ?? 'interviewer',
   ) => {
     if (!window.interviewCoach) return false;
     window.speechSynthesis?.cancel();
@@ -1184,7 +1198,11 @@ function App() {
       const request = { settings, ...(interviewId ? { interviewId } : {}) };
       const status = await window.interviewCoach.speech.status(request);
       if (!status.ready) return false;
-      result = await window.interviewCoach.speech.synthesize({ text, ...request });
+      result = await window.interviewCoach.speech.synthesize({
+        text,
+        ...request,
+        role: synthesisRole,
+      });
     } catch {
       return generation !== cloudAudioGenerationRef.current;
     }
@@ -1249,6 +1267,7 @@ function App() {
     if (!voice) return false;
     const generation = localSpeechGenerationRef.current;
     const utterance = new SpeechSynthesisUtterance(text);
+    utterance.rate = speechRateForRole(role ?? 'interviewer');
     const localVoice = synth.getVoices().find(({ voiceURI: uri }) => uri === voice.voiceURI);
     if (!localVoice) return false;
     utterance.voice = localVoice;
@@ -1366,6 +1385,8 @@ function App() {
         VOICE_PREVIEW_TEXT[role],
         null,
         speechSettingsForRole(providerSettings, role),
+        undefined,
+        role,
       );
       if (!played) {
         setSpeechPreviewMessage({
@@ -1551,14 +1572,14 @@ function App() {
       return;
     }
 
-    if (isDesktopApp) {
+    if (useDesktopSpeechCapture(isDesktopApp, speechCaptureStatus?.ready)) {
       const ready = speechCaptureStatus?.ready === true && !microphoneMissing;
       setMicAvailable(ready);
       setMicNote(microphoneMissing
         ? 'The selected microphone is unavailable. Choose another microphone in Settings, then retry.'
         : ready
           ? 'Local microphone capture is ready. Select Use microphone to start.'
-          : 'Local speech capture is loading. You can keep typing.');
+          : speechCaptureUnavailableMessage(localModelStatus));
       return;
     }
 
@@ -1602,6 +1623,7 @@ function App() {
     isDesktopApp,
     speechCaptureStatus?.ready,
     microphoneMissing,
+    localModelStatus,
   ]);
 
   const playQuestion = async () => {
@@ -2513,12 +2535,7 @@ function App() {
 
   const startRecognition = () => {
     const destination = composerDestinationRef.current;
-    if (isDesktopApp) {
-      if (!speechCaptureStatus?.ready) {
-        setMicNote('Local speech capture is not ready. You can keep typing.');
-        answerRef.current?.focus();
-        return;
-      }
+    if (useDesktopSpeechCapture(isDesktopApp, speechCaptureStatus?.ready)) {
       if (microphoneMissing) {
         setMicNote('The selected microphone is unavailable. Choose another microphone in Settings, then retry.');
         answerRef.current?.focus();
@@ -2659,7 +2676,7 @@ function App() {
       });
       setTurnSubmissionFailed(false);
       if (reply.status === 'completed') {
-        const followUp = probeQuestion(reply, question, turnId);
+        const followUp = probeQuestion(reply, question, turnId, target.questions);
         if (followUp) {
           updateSessionState((current) => {
             if (!current || current.id !== target.id
@@ -3147,6 +3164,8 @@ function App() {
               warnings: attempt.agentWarnings,
             },
             Boolean(attempt.sampleMode),
+            undefined,
+            savedSettings.maxFollowUpsPerQuestion,
           );
           const restoredSession: InterviewSession = {
             ...attempt,
@@ -3201,6 +3220,8 @@ function App() {
           savedProviderSettings,
           undefined,
           Boolean(attempt.sampleMode),
+          undefined,
+          savedSettings.maxFollowUpsPerQuestion,
         );
         const preparedQuestions = prepared.questions.map(practiceQuestionToApp);
         const answers = { ...attempt.answers };
@@ -3243,7 +3264,7 @@ function App() {
             submittedTurn(replaySession, expectedQuestion, turnId, answerVersion, savedAnswer.answer),
           );
           const nextSavedQuestion = attempt.questions[index + 1];
-          const followUp = probeQuestion(reply, expectedQuestion, turnId);
+          const followUp = probeQuestion(reply, expectedQuestion, turnId, expectedQuestions);
           if (followUp) {
             if (!nextSavedQuestion
               || nextSavedQuestion.id !== followUp.id
@@ -4275,7 +4296,9 @@ function App() {
               </div>
               <div className="mic-status">
                 <span className={listening ? 'listening-dot' : ''} />
-                <p>{micNote}</p>
+                <p id="microphone-status-note" role="status" aria-live="polite">
+                  {microphoneBlockReason ?? micNote}
+                </p>
               </div>
               <div className={`answer-composer${composerDestination === 'coach' ? ' coach-composer' : ''}`}>
                 <label className="sr-only" htmlFor="answer-draft">
@@ -4338,14 +4361,14 @@ function App() {
                   <button
                     className="mic-link"
                     type="button"
+                    aria-describedby="microphone-status-note"
+                    title={microphoneBlockReason ?? undefined}
                     onClick={listening
                       ? () => desktopCaptureRef.current
                         ? void finishDesktopCapture()
                         : stopRecognition(false, 'Microphone stopped. You can keep editing.')
                       : startRecognition}
-                    disabled={coachRequestPending || assessmentPending || speechCapturePending
-                      || (composerDestination === 'interviewer' && Boolean(savedAnswer))
-                      || (!micAvailable && !speechCaptureStatus?.ready && !listening)}
+                    disabled={Boolean(microphoneBlockReason)}
                   >
                     <Icon name="mic" />
                     {listening ? 'Stop microphone' : micRetrySuggested

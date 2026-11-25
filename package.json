@@ -29,9 +29,10 @@
     "desktop:slow-probe-smoke": "npm run desktop:build && electron build/desktop/main.mjs --smoke --slow-probe",
     "evaluation:build": "esbuild desktop/evaluation-main.ts --bundle --platform=node --format=esm --external:electron --external:@azure/identity --external:@github/copilot-sdk --external:foundry-local-sdk --external:microsoft-cognitiveservices-speech-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/evaluation/main.mjs",
     "evaluation:preflight": "npm run evaluation:build && node build/evaluation/main.mjs preflight",
+    "evaluation:dashboard": "npm run evaluation:build && node build/evaluation/main.mjs dashboard",
     "evaluation:run": "npm run evaluation:build && node build/evaluation/main.mjs run",
     "evaluation:compare": "npm run evaluation:build && node build/evaluation/main.mjs compare",
-    "evaluation:test": "vitest run desktop/evaluation.test.ts"
+    "evaluation:test": "vitest run desktop/evaluation.test.ts desktop/evaluation/dashboard.test.ts desktop/evaluation/automatic-protocol.test.ts"
   },
   "dependencies": {
     "@azure/identity": "^4.10.2",

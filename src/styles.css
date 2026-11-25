@@ -524,6 +524,22 @@ button:disabled {
   white-space: nowrap;
 }
 
+.activity-trace__tool-copy {
+  flex-direction: column;
+  align-items: flex-start !important;
+  gap: 2px !important;
+  white-space: normal !important;
+}
+
+.activity-trace__tool-detail {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .activity-trace__tool-failure {
   flex: 0 0 auto;
   color: var(--danger);
@@ -2293,6 +2309,15 @@ button:disabled {
   font-size: 14px;
 }
 
+.settings-row--probe-limit .settings-control-group {
+  display: grid;
+  grid-template-columns: max-content minmax(96px, 206px);
+}
+
+.settings-row--probe-limit .settings-control-group select {
+  width: 100%;
+}
+
 .settings-row--audio {
   margin-top: 17px;
 }
@@ -2783,6 +2808,15 @@ button:disabled {
       "label"
       "controls"
       "help";
+  }
+
+  .settings-row--probe-limit {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-row--probe-limit .settings-control-group {
+    width: 100%;
+    grid-template-columns: minmax(0, 1fr) minmax(96px, 206px);
   }
 
   .character-options {

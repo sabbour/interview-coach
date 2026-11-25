@@ -13,6 +13,7 @@ const settings: InterviewSettings = {
   coachVoiceURI: 'local-en-2',
   character: 'neutral',
   cueSoundsEnabled: false,
+  maxFollowUpsPerQuestion: 2,
 };
 
 describe('saved interview state', () => {
@@ -61,7 +62,17 @@ describe('saved interview state', () => {
         coachVoiceURI: '',
         character: 'neutral',
         cueSoundsEnabled: false,
+        maxFollowUpsPerQuestion: 1,
       },
     });
+  });
+
+  it('preserves the saved probe limit when a saved attempt already has one', () => {
+    const attempt = toSavedAttempt(
+      createSession('Original brief', 'Product designer', 'Behavioral interview', [], settings),
+      '',
+    );
+
+    expect(migrateSavedAttempt(attempt).settings.maxFollowUpsPerQuestion).toBe(2);
   });
 });

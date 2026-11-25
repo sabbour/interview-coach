@@ -1,5 +1,8 @@
 import type { SetupRequest, SetupResult } from './setup-chat';
 import type { ActivityMeta, ActivityStep } from './activity';
+import {
+  MAX_FOLLOW_UPS_PER_QUESTION,
+} from '../src/agent/types';
 
 type AgentOperation = 'research' | 'prepare' | 'proposeProbe' | 'observe' | 'review';
 type RoleId = 'interviewer' | 'coach';
@@ -106,6 +109,7 @@ export type PrepareRequest = {
   publicLinks: { url: string }[];
   privateExcerpts: { id: string; label: string; locator: string; text: string }[];
   providerSettings: ProviderSettings;
+  maxFollowUpsPerQuestion?: number;
   setupConversationId?: string;
   sample?: boolean;
   restore?: {
@@ -122,6 +126,7 @@ export type PrepareRequest = {
     evaluationObservationsByTurnId?: Record<string, {
       status: 'completed' | 'timeout' | 'unavailable';
       observations: readonly Observation[];
+      feedback: { strength: string | null; improvement: string | null } | null;
     }>;
   };
 };
@@ -227,9 +232,19 @@ export type SpeechStatusReply = {
   voice: string;
   locale: string;
 };
+export type SpeechRole = 'interviewer' | 'coach';
+export const COACH_SPEECH_RATE = 1.15;
+export function speechRateForRole(role: SpeechRole) {
+  return role === 'coach' ? COACH_SPEECH_RATE : 1;
+}
 export type SpeechSettings = Pick<ProviderSettings, 'speechEndpoint' | 'speechRegion' | 'speechLocale' | 'speechVoice'>;
 export type SpeechStatusRequest = { settings?: SpeechSettings; interviewId?: string };
-export type SpeechSynthesizeRequest = { text: string; settings?: SpeechSettings; interviewId?: string };
+export type SpeechSynthesizeRequest = {
+  text: string;
+  settings?: SpeechSettings;
+  interviewId?: string;
+  role?: SpeechRole;
+};
 export type SpeechSynthesizeReply = { audio: Uint8Array; mimeType: 'audio/wav' | 'audio/mpeg' };
 export type SpeechCaptureStatusReply = {
   backend: 'foundry-local' | 'local' | 'fixture';
@@ -733,13 +748,14 @@ function isFoundryLocalTestReply(value: unknown): value is FoundryLocalTestReply
 
 function isSpeechSynthesizeRequest(value: unknown): value is SpeechSynthesizeRequest {
   if (!isRecord(value)
-    || !Object.keys(value).every((key) => ['text', 'settings', 'interviewId'].includes(key))
+    || !Object.keys(value).every((key) => ['text', 'settings', 'interviewId', 'role'].includes(key))
     || !Object.hasOwn(value, 'text')) return false;
   return string(value.text, 1, MAX_SPEECH_TEXT_LENGTH)
     && value.text.trim().length > 0
     && !/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(value.text)
     && (value.settings === undefined || isSpeechSettings(value.settings))
-    && (value.interviewId === undefined || string(value.interviewId, 1, 128));
+    && (value.interviewId === undefined || string(value.interviewId, 1, 128))
+    && (value.role === undefined || value.role === 'interviewer' || value.role === 'coach');
 }
 
 function isSpeechSynthesizeReply(value: unknown): value is SpeechSynthesizeReply {
@@ -846,7 +862,7 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
     || !exactOptional(value, [
       'interviewId', 'publicContext', 'interviewType',
       'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings',
-    ], ['restore', 'sample', 'setupConversationId'])
+    ], ['maxFollowUpsPerQuestion', 'restore', 'sample', 'setupConversationId'])
     || !string(value.interviewId, 1, 128)
     || !isRecord(value.publicContext)
     || !exact(value.publicContext, ['company', 'role'])
@@ -868,6 +884,10 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
     && (!string(value.setupConversationId, 1, 128)
       || !/^[A-Za-z0-9:_-]+$/.test(value.setupConversationId))) return false;
   if (!isProviderSettings(value.providerSettings)) return false;
+  if (value.maxFollowUpsPerQuestion !== undefined
+    && (!Number.isInteger(value.maxFollowUpsPerQuestion)
+      || Number(value.maxFollowUpsPerQuestion) < 0
+      || Number(value.maxFollowUpsPerQuestion) > MAX_FOLLOW_UPS_PER_QUESTION)) return false;
   if (value.sample !== undefined && typeof value.sample !== 'boolean') return false;
   if (value.restore !== undefined && !isRestoreState(value.restore)) return false;
   const ids = new Set<string>();
@@ -1000,10 +1020,16 @@ function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['re
     if (Object.entries(value.evaluationObservationsByTurnId).some(([turnId, saved]) =>
       !turns.has(turnId)
       || !isRecord(saved)
-      || !exact(saved, ['status', 'observations'])
+      || !exact(saved, ['status', 'observations', 'feedback'])
       || !['completed', 'timeout', 'unavailable'].includes(String(saved.status))
       || !Array.isArray(saved.observations)
       || saved.observations.length > 200
+      || !(saved.feedback === null
+        || (isRecord(saved.feedback)
+          && exact(saved.feedback, ['strength', 'improvement'])
+          && (saved.feedback.strength === null || string(saved.feedback.strength, 0, 1000))
+          && (saved.feedback.improvement === null || string(saved.feedback.improvement, 0, 1000))))
+      || (saved.status === 'completed' && saved.feedback === null)
       || !saved.observations.every((observation: unknown) =>
         isObservation(observation)
         && observation.provenance.turnId === turnId

@@ -5,7 +5,13 @@ import type { AgentAdapters, AgentBundle, AgentErrorCode, InterviewAgent, JsonSc
 export declare class AgentAdapterError extends Error {
   readonly code: AgentErrorCode;
   readonly retryable: boolean;
-  constructor(code: AgentErrorCode, messageOrRetryable: string | boolean, retryable?: boolean);
+  readonly retryAfterMs?: number;
+  constructor(
+    code: AgentErrorCode,
+    messageOrRetryable: string | boolean,
+    retryable?: boolean,
+    retryAfterMs?: number,
+  );
 }
 
 export declare function createAgent(adapters: AgentAdapters, bundle: AgentBundle): InterviewAgent;

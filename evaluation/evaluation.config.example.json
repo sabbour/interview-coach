@@ -1,4 +1,7 @@
 {
+  "scenarioSet": "v1",
+  "protocolMode": "automatic",
+  "maxProtocolPasses": 128,
   "foundry": {
     "endpoint": "https://your-resource.services.ai.azure.com/openai/v1",
     "deployment": "your-deployment"

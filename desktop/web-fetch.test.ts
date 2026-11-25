@@ -1,0 +1,243 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  createPublicWebFetchTool,
+  fetchPublicWebPage,
+  isPublicIpAddress,
+  PublicFetchError,
+  WEB_FETCH_USER_AGENT,
+  type PublicFetchDependencies,
+  type PublicFetchRequest,
+  type PublicFetchResponse,
+} from './web-fetch';
+
+function response(
+  statusCode: number,
+  headers: PublicFetchResponse['headers'] = {},
+  chunks: readonly string[] = [],
+): PublicFetchResponse {
+  return {
+    statusCode,
+    headers,
+    body: (async function* () {
+      for (const chunk of chunks) yield Buffer.from(chunk);
+    })(),
+  };
+}
+
+function dependencies(
+  request: PublicFetchDependencies['request'],
+  resolveHost: NonNullable<PublicFetchDependencies['resolveHost']> = async () => [
+    { address: '1.1.1.1', family: 4 },
+  ],
+  extra: Partial<PublicFetchDependencies> = {},
+): PublicFetchDependencies {
+  return { request, resolveHost, ...extra };
+}
+
+describe('app-owned public web fetch', () => {
+  it('uses the app-identifying User-Agent and revalidates every HTTPS redirect', async () => {
+    const seen: PublicFetchRequest[] = [];
+    const resolved: string[] = [];
+    const result = await fetchPublicWebPage('https://example.test/first', {}, dependencies(
+      async (request) => {
+        seen.push(request);
+        if (request.url.hostname === 'example.test') {
+          return response(302, { location: 'https://other.example/second' });
+        }
+        return response(200, { 'content-type': 'text/html; charset=utf-8' }, [
+          '<html><head><title>Research guide</title></head><body><p>Useful evidence</p></body></html>',
+        ]);
+      },
+      async (hostname) => {
+        resolved.push(hostname);
+        return [{ address: hostname === 'example.test' ? '1.1.1.1' : '8.8.8.8', family: 4 }];
+      },
+    ));
+
+    expect(WEB_FETCH_USER_AGENT).toContain('InterviewCoachResearch/0.1.0');
+    expect(seen).toHaveLength(2);
+    expect(seen.map(({ address }) => address)).toEqual(['1.1.1.1', '8.8.8.8']);
+    expect(resolved).toEqual(['example.test', 'other.example']);
+    expect(seen[0]?.headers['User-Agent']).toBe(WEB_FETCH_USER_AGENT);
+    expect(seen[1]?.headers['User-Agent']).toBe(WEB_FETCH_USER_AGENT);
+    expect(Object.keys(seen[1]!.headers).some((key) => /authorization|cookie/i.test(key))).toBe(false);
+    expect(result).toMatchObject({
+      requestedUrl: 'https://example.test/first',
+      url: 'https://other.example/second',
+      title: 'Research guide',
+      contentType: 'text/html',
+      text: 'Useful evidence',
+      truncated: false,
+    });
+  });
+
+  it.each([
+    [403, 'http_403'],
+    [404, 'http_404'],
+  ] as const)('returns an explicit error for HTTP %s', async (status, code) => {
+    await expect(fetchPublicWebPage('https://example.test/page', {}, dependencies(
+      async () => response(status),
+    ))).rejects.toMatchObject({ code });
+  });
+
+  it('bounds text extraction for malformed HTML without a closing tag', async () => {
+    const malformed = `${' '.repeat(80_000)}${'<head>'.repeat(8_000)}`;
+    const result = await fetchPublicWebPage(
+      'https://example.test/malformed',
+      {},
+      dependencies(async () => response(200, { 'content-type': 'text/html' }, [malformed])),
+    );
+
+    expect(result.text).toBe('');
+  });
+
+  it('returns a distinct timeout code when a request does not complete', async () => {
+    await expect(fetchPublicWebPage(
+      'https://example.test/slow',
+      {},
+      dependencies(
+        ({ signal }) => new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+        undefined,
+        { timeoutMs: 10 },
+      ),
+    )).rejects.toMatchObject({ code: 'timeout' });
+  });
+
+  it('rejects DNS failures and any hostname with a private DNS answer', async () => {
+    await expect(fetchPublicWebPage('https://missing.example/page', {}, dependencies(
+      async () => response(200),
+      async () => { throw Object.assign(new Error('lookup failed'), { code: 'ENOTFOUND' }); },
+    ))).rejects.toMatchObject({ code: 'dns_failed' });
+    await expect(fetchPublicWebPage('https://rebound.example/page', {}, dependencies(
+      async () => response(200),
+      async () => [
+        { address: '1.1.1.1', family: 4 },
+        { address: '127.0.0.1', family: 4 },
+      ],
+    ))).rejects.toMatchObject({ code: 'private_network_blocked' });
+    await expect(fetchPublicWebPage('https://127.0.0.1/', {}, dependencies(
+      vi.fn(async () => response(200)),
+    ))).rejects.toMatchObject({ code: 'private_network_blocked' });
+  });
+
+  it('rejects unsafe schemes, embedded credentials, and credential-like URL parameters', async () => {
+    for (const url of [
+      'http://example.test/page',
+      'file:///etc/passwd',
+      'https://user:pass@example.test/page',
+      'https://example.test/page?access_token=secret',
+      'https://example.test/page?X-Amz-Signature=secret',
+    ]) {
+      await expect(fetchPublicWebPage(url, {}, dependencies(
+        vi.fn(async () => response(200)),
+      ))).rejects.toMatchObject({ code: 'unsafe_url' });
+    }
+  });
+
+  it('classifies non-public IPv4 and IPv6 destinations', () => {
+    expect(isPublicIpAddress('127.0.0.1')).toBe(false);
+    expect(isPublicIpAddress('169.254.169.254')).toBe(false);
+    expect(isPublicIpAddress('::1')).toBe(false);
+    expect(isPublicIpAddress('fc00::1')).toBe(false);
+    expect(isPublicIpAddress('fe80::1')).toBe(false);
+    expect(isPublicIpAddress('::ffff:127.0.0.1')).toBe(false);
+    expect(isPublicIpAddress('2001:4860:4860::8888')).toBe(true);
+  });
+
+  it('revalidates redirect destinations and blocks a redirect to a private address', async () => {
+    const request = vi.fn(async () => response(302, { location: 'https://private.example/metadata' }));
+    await expect(fetchPublicWebPage('https://example.test/page', {}, dependencies(
+      request,
+      async (hostname) => [{
+        address: hostname === 'example.test' ? '1.1.1.1' : '10.0.0.4',
+        family: 4,
+      }],
+    ))).rejects.toMatchObject({ code: 'private_network_blocked' });
+    expect(request).toHaveBeenCalledOnce();
+
+    await expect(fetchPublicWebPage('https://example.test/page', {}, dependencies(
+      async () => response(302, { location: 'http://example.test/cleartext' }),
+    ))).rejects.toMatchObject({ code: 'unsafe_url' });
+  });
+
+  it('treats a post-redirect error page as an unavailable source', async () => {
+    await expect(fetchPublicWebPage('https://example.test/missing-job', {}, dependencies(
+      async (request) => request.url.searchParams.get('error')
+        ? response(200, { 'content-type': 'text/html' }, ['<title>Job board</title>'])
+        : response(302, { location: '/?error=true' }),
+    ))).rejects.toMatchObject({ code: 'http_404' });
+  });
+
+  it('rejects a response that exceeds the byte limit and truncates output to max_length', async () => {
+    await expect(fetchPublicWebPage('https://example.test/large', {}, dependencies(
+      async () => response(200, { 'content-type': 'text/plain' }, ['12345']),
+      undefined,
+      { maxBodyBytes: 4 },
+    ))).rejects.toMatchObject({ code: 'body_too_large' });
+
+    await expect(fetchPublicWebPage(
+      'https://example.test/text',
+      { maxLength: 4 },
+      dependencies(async () => response(200, { 'content-type': 'text/plain' }, ['123456'])),
+    )).resolves.toMatchObject({ text: '1234', truncated: true });
+  });
+
+  it('preserves successful sources when another allowed source returns 403', async () => {
+    const successfulUrl = 'https://example.test/good';
+    const deniedUrl = 'https://example.test/denied';
+    const sources: string[] = [];
+    const fetchPage = vi.fn(async (url: string) => {
+      if (url === deniedUrl) throw new PublicFetchError('http_403');
+      return {
+        requestedUrl: url,
+        url,
+        title: 'Good source',
+        contentType: 'text/plain',
+        text: 'Evidence remains usable.',
+        truncated: false,
+      };
+    });
+    const tool = createPublicWebFetchTool({
+      allowedUrls: new Set([successfulUrl, deniedUrl]),
+      fetchPage,
+      onSuccess: (page) => {
+        sources.push(page.url);
+        return `source-${sources.length}`;
+      },
+    });
+    const invoke = (url: string) => tool.handler!({ url }, {
+      signal: new AbortController().signal,
+    } as never);
+
+    const success = await invoke(successfulUrl);
+    const denied = await invoke(deniedUrl);
+    expect(success).toMatchObject({ resultType: 'success' });
+    expect(JSON.parse((success as { textResultForLlm: string }).textResultForLlm)).toMatchObject({
+      sourceId: 'source-1',
+      title: 'Good source',
+      url: successfulUrl,
+    });
+    expect(denied).toMatchObject({ resultType: 'failure', error: 'http_403' });
+    expect(JSON.parse((denied as { textResultForLlm: string }).textResultForLlm)).toMatchObject({
+      errorCode: 'http_403',
+      message: expect.stringContaining('do not retry or bypass'),
+    });
+    expect(sources).toEqual([successfulUrl]);
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not fetch an arbitrary URL that was not selected as a source', async () => {
+    const fetchPage = vi.fn();
+    const tool = createPublicWebFetchTool({
+      allowedUrls: new Set(['https://example.test/selected']),
+      fetchPage,
+    });
+    const result = await tool.handler!({ url: 'https://example.test/other' }, {
+      signal: new AbortController().signal,
+    } as never);
+    expect(result).toMatchObject({ resultType: 'failure', error: 'source_not_allowed' });
+    expect(fetchPage).not.toHaveBeenCalled();
+  });
+});

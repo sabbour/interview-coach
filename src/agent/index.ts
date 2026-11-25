@@ -39,6 +39,7 @@ export type {
   OperationCorrelation,
   OperationAssetRef,
   PrepareInput,
+  ProbePolicy,
   PreparedInterview,
   PracticeQuestion,
   PrivateExcerpt,

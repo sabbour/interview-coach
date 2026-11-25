@@ -19,7 +19,8 @@ function errorSummary(value: unknown) {
     code: state(value.code, [
       'invalid_request_error', 'unsupported_parameter', 'invalid_value', 'model_not_found',
       'deployment_not_found', 'BadArgument', 'server_error', 'rate_limit_exceeded',
-      'invalid_prompt', 'content_filter', 'context_length_exceeded', 'authentication_error',
+      'rate_limited', 'provider_unavailable', 'invalid_prompt', 'content_filter',
+      'context_length_exceeded', 'authentication_error',
     ]),
     parameter: state(value.param, [
       'model', 'input', 'store', 'text', 'text.format', 'text.format.type', 'text.format.name',
@@ -128,6 +129,7 @@ export function setupReplyShape(value: unknown) {
 
 export type SetupFailureReason =
   | 'request_failed' | 'response_decode_failed' | 'transport_failed' | 'timeout' | 'redirect_rejected' | 'credential_required'
+  | 'rate_limited' | 'provider_unavailable' | 'deadline' | 'invalid_output'
   | 'non_object' | 'response_incomplete' | 'token_limit' | 'response_status_missing'
   | 'response_status_null' | 'response_not_completed' | 'empty_output_text'
   | 'output_missing' | 'output_empty' | 'refusal' | 'output_text_missing'

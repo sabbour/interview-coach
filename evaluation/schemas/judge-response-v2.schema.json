@@ -1,0 +1,221 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://interview-coach.local/schemas/judge-response-v2.schema.json",
+  "title": "Interview Coach answer-blind question judge response v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "phase",
+    "requestId",
+    "modelJudgment",
+    "judgeModelId",
+    "overallScore",
+    "dimensions",
+    "companyEvidence",
+    "recommendations"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "interview-coach-judge-response/v2" },
+    "phase": { "const": "question" },
+    "requestId": { "type": "string", "format": "uuid" },
+    "modelJudgment": { "const": true },
+    "judgeModelId": { "type": ["string", "null"], "maxLength": 120 },
+    "overallScore": { "type": "number", "minimum": 0, "maximum": 10 },
+    "dimensions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "focusSelection",
+        "roleRelevance",
+        "companyRelevance",
+        "selectedFocusRelevance",
+        "questionGeneration"
+      ],
+      "properties": {
+        "focusSelection": { "$ref": "#/$defs/focus" },
+        "roleRelevance": { "$ref": "#/$defs/relevance" },
+        "companyRelevance": { "$ref": "#/$defs/companyRelevance" },
+        "selectedFocusRelevance": { "$ref": "#/$defs/relevance" },
+        "questionGeneration": { "$ref": "#/$defs/dimension" }
+      }
+    },
+    "companyEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "researchStatus", "provenance"],
+      "properties": {
+        "status": { "enum": ["available", "unavailable"] },
+        "researchStatus": { "enum": ["not_needed", "completed", "not_attempted"] },
+        "researchAttempts": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["query", "status", "sourceCount", "errorCode"],
+            "properties": {
+              "query": { "type": "string", "minLength": 1, "maxLength": 200 },
+              "status": { "enum": ["completed", "empty", "failed"] },
+              "sourceCount": { "type": "integer", "minimum": 0 },
+              "errorCode": { "type": ["string", "null"], "maxLength": 80 }
+            }
+          }
+        },
+        "provenance": {
+          "type": "array",
+          "maxItems": 10,
+          "items": { "$ref": "#/$defs/companyEvidenceProvenance" }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "available" } } },
+          "then": { "properties": { "provenance": { "minItems": 1 } } }
+        },
+        {
+          "if": { "properties": { "status": { "const": "unavailable" } } },
+          "then": { "properties": { "provenance": { "maxItems": 0 } } }
+        }
+      ]
+    },
+    "recommendations": { "$ref": "#/$defs/recommendations" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "companyEvidence": { "properties": { "status": { "const": "unavailable" } } } } },
+      "then": {
+        "properties": {
+          "dimensions": {
+            "properties": {
+              "companyRelevance": {
+                "properties": {
+                  "score": { "type": "null" },
+                  "evidenceRefs": { "maxItems": 0 },
+                  "classification": { "const": "unknown" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "companyEvidence": { "properties": { "status": { "const": "available" } } } } },
+      "then": {
+        "properties": {
+          "dimensions": {
+            "properties": {
+              "companyRelevance": {
+                "properties": {
+                  "score": { "type": "number" },
+                  "evidenceRefs": { "minItems": 1 },
+                  "classification": {
+                    "enum": ["relevant", "mixed", "not_relevant", "insufficient_evidence"]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "dimension": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["score", "evidenceRefs", "uncertainty", "rationale"],
+      "properties": {
+        "score": { "type": "number", "minimum": 0, "maximum": 10 },
+        "evidenceRefs": { "type": "array", "items": { "type": "string" } },
+        "uncertainty": { "type": "string" },
+        "rationale": { "type": "string", "minLength": 1, "maxLength": 1200 }
+      }
+    },
+    "focus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["score", "evidenceRefs", "uncertainty", "rationale", "classification"],
+      "properties": {
+        "score": { "type": "number", "minimum": 0, "maximum": 10 },
+        "evidenceRefs": { "type": "array", "items": { "type": "string" } },
+        "uncertainty": { "type": "string" },
+        "rationale": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "classification": { "enum": ["appropriate", "poor_choice", "missing_evidence", "mixed"] }
+      }
+    },
+    "relevance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["score", "evidenceRefs", "uncertainty", "rationale", "classification"],
+      "properties": {
+        "score": { "type": "number", "minimum": 0, "maximum": 10 },
+        "evidenceRefs": { "type": "array", "items": { "type": "string" } },
+        "uncertainty": { "type": "string" },
+        "rationale": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "classification": { "enum": ["relevant", "mixed", "not_relevant", "insufficient_evidence"] }
+      }
+    },
+    "companyEvidenceProvenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "basis", "sourceType", "scope", "sourceId", "title", "url", "evidence", "claimId"
+      ],
+      "properties": {
+        "basis": { "enum": ["provided", "researched"] },
+        "sourceType": { "enum": ["official_company", "blog_or_guidance", "community_report"] },
+        "scope": { "enum": ["role", "stage", "role_and_stage"] },
+        "sourceId": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "url": { "type": "string", "format": "uri" },
+        "evidence": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "claimId": { "type": ["string", "null"] }
+      }
+    },
+    "companyRelevance": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["score", "evidenceRefs", "uncertainty", "rationale", "classification"],
+          "properties": {
+            "score": { "type": "number", "minimum": 0, "maximum": 10 },
+            "evidenceRefs": { "type": "array", "items": { "type": "string" } },
+            "uncertainty": { "type": "string" },
+            "rationale": { "type": "string", "minLength": 1, "maxLength": 1200 },
+            "classification": { "enum": ["relevant", "mixed", "not_relevant", "insufficient_evidence"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["score", "evidenceRefs", "uncertainty", "rationale", "classification"],
+          "properties": {
+            "score": { "type": "null" },
+            "evidenceRefs": { "type": "array", "maxItems": 0 },
+            "uncertainty": { "type": "string" },
+            "rationale": { "type": "string", "minLength": 1, "maxLength": 1200 },
+            "classification": { "const": "unknown" }
+          }
+        }
+      ]
+    },
+    "recommendations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["rank", "target", "support", "evidenceRefs", "proposedChange"],
+        "properties": {
+          "rank": { "type": "integer", "minimum": 1 },
+          "target": { "enum": ["system_prompt", "task_prompt", "tool", "skill"] },
+          "support": { "enum": ["supported", "uncertain"] },
+          "evidenceRefs": { "type": "array", "items": { "type": "string" } },
+          "proposedChange": { "type": "string", "minLength": 1, "maxLength": 1200 }
+        }
+      }
+    }
+  }
+}

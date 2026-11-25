@@ -23,6 +23,7 @@ export type ActivityName =
   | 'search-files'
   | 'find-files'
   | 'decider'
+  | 'decision-api'
   | 'skill-invocation'
   | 'thinking'
   | 'sample-question'
@@ -35,6 +36,13 @@ export type ActivityMeta = {
   followUp?: boolean;
   errorCode?: string;
   failureReason?: string;
+  decisionStatus?: 'called' | 'cached' | 'not_called' | 'failed' | 'unavailable';
+  decisionSource?: 'decision-api' | 'cache';
+  decisionOperation?: 'classify';
+  decisionStartedAt?: string | null;
+  decisionEndedAt?: string | null;
+  decisionDurationMs?: number | null;
+  decisionErrorCode?: string | null;
   heading?: string;
   body?: string;
   toolName?: string;
@@ -69,6 +77,7 @@ const toolNames = new Set<ActivityName>([
   'search-files',
   'find-files',
   'decider',
+  'decision-api',
   'skill-invocation',
 ]);
 const localNames = new Set<ActivityName>([

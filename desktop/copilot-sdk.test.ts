@@ -9,6 +9,7 @@ import type {
   SessionConfig,
   SessionEvent,
 } from '@github/copilot-sdk';
+import { AgentAdapterError } from '@agent-core';
 import { createActivityRecorder, runDeciderActivity } from './activity';
 import { createDecisionCoverageCache } from './decision-coverage';
 import {
@@ -76,10 +77,16 @@ describe('Copilot SDK helpers and transport invariants', () => {
     try {
       const prepared = await run('prepare');
       const searchTool = prepared?.tools?.find(({ name }) => name === 'web_search');
+      const fetchTool = prepared?.tools?.find(({ name }) => name === 'web_fetch');
       expect(searchTool).toBeDefined();
+      expect(fetchTool?.overridesBuiltInTool).toBe(true);
       expect(JSON.stringify(prepared?.systemMessage)).toContain('Call `web_search` at most twice.');
+      expect(JSON.stringify(prepared?.systemMessage)).toContain(
+        '`dehedge`, `simple-english`, `humanizer`, and `prepare` skills in parallel',
+      );
       const invoke = searchTool?.handler;
       if (!invoke) throw new Error('Prepare did not register web_search.');
+      expect(searchTool?.description).toContain('after weak, empty, or failed results');
       const emptyQuery = await invoke(
         { query: '   ' },
         { signal: new AbortController().signal } as never,
@@ -91,20 +98,18 @@ describe('Copilot SDK helpers and transport invariants', () => {
         { query: privatePacketQuery },
         { signal: new AbortController().signal } as never,
       );
-      expect(privatePacketSearch).toMatchObject({ resultType: 'success' });
-      expect(fetch).toHaveBeenCalledOnce();
-      const normalizedQuery = privatePacketQuery.replace(/\s+/g, ' ').trim().slice(0, 200);
-      const searchInput = JSON.parse(String(fetch.mock.calls[0]?.[1]?.body)).input;
-      expect(searchInput).toBe(
-        `Search public web sources for: ${normalizedQuery}. Prefer official company careers, engineering, and interview preparation pages.`,
-      );
+      expect(privatePacketSearch).toMatchObject({
+        resultType: 'failure',
+        error: 'private_data_query',
+      });
+      expect(fetch).not.toHaveBeenCalled();
       const args = { query: 'Platform Engineer Node.js System design interview process' };
       responseStatus = 400;
       const unavailable = await invoke(args, { signal: new AbortController().signal } as never);
       expect(unavailable).toMatchObject({
         resultType: 'failure',
         error: 'search_unavailable_http_400',
-        textResultForLlm: 'Public web search is unavailable right now. Continue using supplied sources or general knowledge.',
+        textResultForLlm: 'This web_search attempt failed or timed out. Use a remaining attempt with a different query or scope; do not treat the failure as evidence.',
       });
       responseStatus = 200;
       await invoke(args, { signal: new AbortController().signal } as never);
@@ -115,8 +120,134 @@ describe('Copilot SDK helpers and transport invariants', () => {
       });
       expect(fetch).toHaveBeenCalledTimes(2);
 
-      expect((await run('proposeProbe'))?.tools?.some(({ name }) => name === 'web_search')).toBe(false);
-      expect((await run('observe'))?.tools?.some(({ name }) => name === 'web_search')).toBe(false);
+      const probe = await run('proposeProbe');
+      expect(probe?.tools?.some(({ name }) => name === 'web_search')).toBe(false);
+      expect(probe?.tools?.some(({ name }) => name === 'web_fetch')).toBe(false);
+      expect(JSON.stringify(probe?.systemMessage)).toContain('humanizer');
+      const observation = await run('observe');
+      expect(observation?.tools?.some(({ name }) => name === 'web_search')).toBe(false);
+      expect(observation?.tools?.some(({ name }) => name === 'web_fetch')).toBe(false);
+      expect(JSON.stringify(observation?.systemMessage)).toContain('humanizer');
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('gives Interviewer research five bounded, reformulable searches with the requested stage', async () => {
+    const userDataPath = path.resolve('desktop', `.test-research-search-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const internals = runtime as unknown as {
+      ensureClient: () => Promise<unknown>;
+      runResearchWithTools: (request: never, options: never) => Promise<unknown>;
+    };
+    const requests: string[] = [];
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input?: string };
+      requests.push(body.input ?? '');
+      return requests.length === 1
+        ? new Response('unavailable', { status: 504 })
+        : new Response(JSON.stringify({
+            output: requests.length === 2 ? [{
+              type: 'web_search_call',
+              action: {
+                sources: [{
+                  title: 'Candidate interview guide',
+                  url: 'https://example.test/interview-guide',
+                  snippet: 'Candidates take a role-focused interview.',
+                }],
+              },
+            }] : [],
+          }), { status: 200 });
+    });
+    let sessionConfig: SessionConfig | undefined;
+    let promptInput = '';
+    const results: unknown[] = [];
+    const session = {
+      on: () => () => {},
+      disconnect: vi.fn(async () => {}),
+      sendAndWait: vi.fn(async ({ prompt }: { prompt: string }) => {
+        promptInput = prompt;
+        const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
+        if (!search?.handler) throw new Error('Missing research search tool.');
+        const queries = [
+          'Target Company Target Role Interview stage careers interview process',
+          'Target Company Target Role family Interview stage careers candidate interview guide',
+          'Target Company Interview stage careers interview guidance',
+          'Target Role Interview stage Target Company professional interview guide',
+          'Target Company Target Role Interview stage candidate interview report community',
+        ];
+        for (const query of queries) {
+          results.push(await search.handler({ query }, {
+            signal: new AbortController().signal,
+          } as never));
+        }
+        results.push(await search.handler({ query: 'Target Company Target Role Interview stage' }, {
+          signal: new AbortController().signal,
+        } as never));
+        return { data: { content: '' } };
+      }),
+    };
+    const client = {
+      createSession: vi.fn(async (config: SessionConfig) => {
+        sessionConfig = config;
+        return session as unknown as CopilotSession;
+      }),
+      deleteSession: vi.fn(async () => []),
+    };
+    internals.ensureClient = async () => client;
+
+    try {
+      await expect(internals.runResearchWithTools({
+        instructions: 'Research the supplied role and stage.',
+        publicContext: { company: 'Target Company', role: 'Target Role' },
+        interviewType: 'Interview stage',
+        privateExcerpts: [],
+        publicLinks: [],
+        evidenceRevision: 'evidence-1',
+        bundleRevision: 'a'.repeat(64),
+        outputSchema: { type: 'object', properties: {} },
+      } as never, {
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'model',
+        apiKey: 'key',
+        fetch,
+      } as never)).rejects.toThrow('Foundry returned no completed research output.');
+
+      const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
+      const fetchTool = sessionConfig?.tools?.find(({ name }) => name === 'web_fetch');
+      expect(search?.description).toContain('after weak, empty, or failed results');
+      expect(fetchTool?.description).toContain('Respect 403 responses');
+      expect(fetchTool?.overridesBuiltInTool).toBe(true);
+      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('at most 5 times');
+      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('use remaining calls');
+      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('Do not prescribe interview questions');
+      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('humanizer');
+      expect(JSON.parse(promptInput)).toMatchObject({
+        publicContext: { company: 'Target Company', role: 'Target Role' },
+        stage: 'Interview stage',
+      });
+      expect(results[0]).toMatchObject({
+        resultType: 'failure',
+        textResultForLlm: expect.stringContaining('different query or scope'),
+      });
+      expect(results.slice(1, 5).every((result) =>
+        (result as { resultType?: string }).resultType === 'success')).toBe(true);
+      expect(JSON.parse((results[1] as { textResultForLlm: string }).textResultForLlm)).toMatchObject({
+        searchAttempt: 2,
+        query: 'Target Company Target Role family Interview stage careers candidate interview guide',
+        sources: [{
+          title: 'Candidate interview guide',
+          url: 'https://example.test/interview-guide',
+          fetchRequired: true,
+          searchQuery: 'Target Company Target Role family Interview stage careers candidate interview guide',
+          searchAttempt: 2,
+        }],
+      });
+      expect(results[5]).toMatchObject({ resultType: 'failure', error: 'search_limit_reached' });
+      expect(requests).toHaveLength(5);
+      expect(requests[0]).toContain('Target Company Target Role Interview stage careers interview process');
+      expect(requests[1]).toContain('Target Company Target Role family Interview stage careers candidate interview guide');
+      expect(new Set(requests).size).toBe(5);
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }
@@ -136,6 +267,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
 
   it('keeps functional URL queries and clips public evidence to the shared budget', () => {
     expect(sanitizeUrlForPrompt('https://user:pass@example.com/role?view=public#summary'))
+      .toBe('https://example.com/role?view=public');
+    expect(sanitizeUrlForPrompt('https://example.com/role?X-Amz-Signature=secret&view=public'))
       .toBe('https://example.com/role?view=public');
 
     const sources = ['a', 'b', 'c'].map((id) => ({
@@ -370,6 +503,9 @@ describe('Copilot SDK helpers and transport invariants', () => {
     const emit = (event: unknown) => listeners[0](event as SessionEvent);
     const failures = [
       ['web_fetch', { message: 'Fetch request returned HTTP 404 for page.' }, 'HTTP 404', 'http_404'],
+      ['web_fetch', { message: 'http_403' }, 'HTTP 403', 'http_403'],
+      ['web_fetch', { message: 'timeout' }, 'Timed out', 'timed_out'],
+      ['web_fetch', { message: 'dns_failed' }, 'DNS lookup failed', 'dns_failed'],
       ['web_fetch', { message: 'raw secret network detail' }, 'Fetch failed', 'fetch_failed'],
       ['web_search', { message: 'search_unavailable_http_400' }, 'HTTP 400', 'http_400'],
       ['web_search', { message: 'search_unavailable_timeout' }, 'Timed out', 'timed_out'],
@@ -570,8 +706,9 @@ describe('Copilot SDK helpers and transport invariants', () => {
         'In a `plan` message, confirm only the company, role, and interview stage. Tell the user to start practice or change the stage.',
       );
       expect(setupPrompt).toContain(
-        'Fetch only URLs supplied by the user or returned by web_search.',
+        '- Fetch only URLs supplied by the user or returned by web_search; do not invent or seed URLs.',
       );
+      expect(setupPrompt).toContain('Respect HTTP 403 and never retry or bypass it.');
       expect(setupPrompt).toContain('Never reveal future questions, scenarios, rubric areas, competencies, or focus topics.');
       expect(setupPrompt).not.toContain('question focus');
       await runtime.runSetupTurn({
@@ -619,7 +756,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
     let sessionConfig: SessionConfig | undefined;
     let feedback: unknown;
     let searchLimitResult: unknown;
-    const query = 'Microsoft PM confidential roadmap program at Acme interview process';
+    const query = 'Microsoft PM interview process at Acme';
     const queries = [
       query,
       'Jane Smith jane@example.com +1 (425) 555-0199 interview',
@@ -736,7 +873,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(fetch).toHaveBeenCalledTimes(3);
       expect(searchRequestBodies.map((body) => JSON.parse(body).input)).toEqual(
         queries.map((searchQuery) =>
-          `Search public web sources for: ${searchQuery}. Prefer official company careers, engineering, and interview preparation pages.`),
+          `Search public web sources for this query: ${searchQuery}. Return relevant source titles, HTTPS URLs, and concise supporting excerpts. Prefer credible sources that directly answer the query, and do not infer missing facts.`),
       );
       expect(activities.snapshot().some(({ meta }) => meta?.query === query)).toBe(true);
       expect(result.reply).toMatchObject({
@@ -875,14 +1012,11 @@ describe('Copilot SDK helpers and transport invariants', () => {
 
       expect(searchResults).toHaveLength(2);
       expect(searchResults).toEqual([
-        expect.objectContaining({ resultType: 'success' }),
-        expect.objectContaining({ resultType: 'success' }),
+        expect.objectContaining({ resultType: 'failure', error: 'private_data_query' }),
+        expect.objectContaining({ resultType: 'failure', error: 'private_data_query' }),
       ]);
-      expect(fetch).toHaveBeenCalledTimes(2);
-      expect(searchRequestBodies.map((body) => JSON.parse(body).input)).toEqual([
-        `Search public web sources for: ${privateQuery}. Prefer official company careers, engineering, and interview preparation pages.`,
-        `Search public web sources for: ${privateQuery}. Prefer official company careers, engineering, and interview preparation pages.`,
-      ]);
+      expect(fetch).not.toHaveBeenCalled();
+      expect(searchRequestBodies).toEqual([]);
       expect(internals.privateSetupTexts.get('setup-private-text')).toContain(privateText);
 
       await runtime.clearSetupConversation('setup-private-text');
@@ -1246,6 +1380,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
     expect(config.skipCustomInstructions).toBe(true);
     expect(config.memory).toEqual({ enabled: false });
     expect(config.availableTools!.toArray().some((name) => name.includes('web_search'))).toBe(false);
+    expect(config.availableTools!.toArray()).not.toContain('builtin:web_fetch');
     expect(config.availableTools!.toArray()).not.toContain('builtin:decider');
     expect(config.availableTools!.toArray()).not.toContain('custom:decider');
     const duplicateDirectoryConfig = (runtime as unknown as {
@@ -1332,7 +1467,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
     })).toMatchObject({ kind: 'reject' });
   });
 
-  it('removes materialized packet files when an operation fails to create its session', async () => {
+  it('omits unconfigured Decision calls and cleans packet files after session creation fails', async () => {
     const userDataPath = path.join(process.cwd(), 'runtime-test-data');
     const runtime = new CopilotSdkRuntime({ userDataPath });
     const internals = runtime as unknown as {
@@ -1340,6 +1475,11 @@ describe('Copilot SDK helpers and transport invariants', () => {
       materializePackets: (sessionId: string, packets: readonly never[]) => Promise<string>;
       runStructuredOperation: (input: never, options: never) => Promise<unknown>;
     };
+    const activities = createActivityRecorder({
+      kind: 'turn',
+      interviewId: 'interview-disabled-decision',
+      turnId: 'turn-disabled-decision',
+    });
     const directories: string[] = [];
     const materialize = internals.materializePackets.bind(runtime);
     internals.materializePackets = async (sessionId, packets) => {
@@ -1370,12 +1510,14 @@ describe('Copilot SDK helpers and transport invariants', () => {
         endpoint: 'https://resource.services.ai.azure.com/openai/v1',
         deployment: 'test-deployment',
         apiKey: 'test-key',
+        activities,
       } as never)).rejects.toThrow('Session creation failed.');
       expect(directories).toHaveLength(1);
       await expect(fs.access(directories[0])).rejects.toThrow();
       expect(client.deleteSession).toHaveBeenCalledTimes(1);
       expect(sessionConfig?.tools?.some(({ name }) => name === 'decider')).toBe(false);
       expect(JSON.stringify(sessionConfig?.systemMessage)).not.toContain('Call `decider`');
+      expect(activities.snapshot().some(({ name }) => name === 'decision-api')).toBe(false);
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }
@@ -1594,7 +1736,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       ensureClient: () => Promise<unknown>;
       runStructuredOperation: (input: never, options: never) => Promise<unknown>;
     };
-    let sessionConfig: { skillDirectories?: string[] } | undefined;
+    let sessionConfig: { skillDirectories?: string[]; systemMessage?: unknown } | undefined;
     const client = {
       createSession: vi.fn(async (config: { skillDirectories?: string[] }) => {
         sessionConfig = config;
@@ -1624,6 +1766,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
         path.join(snapshotRoot, 'finishing-skills'),
       ]);
       expect(sessionConfig?.skillDirectories).not.toContain(path.join(assetRoot, 'skills'));
+      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('humanizer');
 
       await expect(internals.runStructuredOperation({
         operation: 'review',
@@ -1643,6 +1786,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(sessionConfig?.skillDirectories).toEqual([
         path.join(snapshotRoot, 'finishing-skills'),
       ]);
+      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('humanizer');
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }
@@ -1741,6 +1885,140 @@ describe('Copilot SDK helpers and transport invariants', () => {
     expect(second.status).toBe(200);
     expect(bodies).toHaveLength(3);
     expect(bodies[2]).not.toHaveProperty('reasoning');
+  });
+
+  it('retries only transient research and prepare failures, honoring Retry-After', async () => {
+    const userDataPath = path.resolve('desktop', `.test-provider-retries-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const internals = runtime as unknown as {
+      retryProviderOperation: (
+        operation: 'research' | 'prepare',
+        run: (deadlineMs: number) => Promise<string>,
+      ) => Promise<string>;
+    };
+    try {
+      for (const operation of ['research', 'prepare'] as const) {
+        let attempts = 0;
+        await expect(internals.retryProviderOperation(operation, async (deadlineMs) => {
+          expect(deadlineMs).toBeGreaterThan(0);
+          attempts += 1;
+          if (attempts === 1) {
+            throw new AgentAdapterError('rate_limited', 'Rate limited.', true, 0);
+          }
+          return 'recovered';
+        })).resolves.toBe('recovered');
+        expect(attempts).toBe(2);
+      }
+
+      let boundedAttempts = 0;
+      await expect(internals.retryProviderOperation('prepare', async () => {
+        boundedAttempts += 1;
+        throw new AgentAdapterError('provider_unavailable', 'Unavailable.', true, 0);
+      })).rejects.toMatchObject({ code: 'provider_unavailable' });
+      expect(boundedAttempts).toBe(3);
+
+      let contractAttempts = 0;
+      await expect(internals.retryProviderOperation('research', async () => {
+        contractAttempts += 1;
+        throw new AgentAdapterError('invalid_output', 'Invalid contract.', false);
+      })).rejects.toMatchObject({ code: 'invalid_output' });
+      expect(contractAttempts).toBe(1);
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('clears recovered provider errors and accepts valid submitted probe output', async () => {
+    const userDataPath = path.resolve('desktop', `.test-recovered-probe-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const internals = runtime as unknown as {
+      ensureClient: () => Promise<unknown>;
+      requestHandler: FoundryCopilotRequestHandler;
+      runStructuredOperation: (input: never, options: never) => Promise<unknown>;
+    };
+    let sessionConfig: SessionConfig | undefined;
+    const session = {
+      on: () => () => {},
+      disconnect: vi.fn(async () => {}),
+      sendAndWait: vi.fn(async () => {
+        const sessionId = sessionConfig?.sessionId;
+        if (!sessionId) throw new Error('Missing SDK session ID.');
+        const makeRequest = () => new Request('https://resource.services.ai.azure.com/openai/v1/responses', {
+          method: 'POST',
+          headers: { accept: 'application/json' },
+          body: JSON.stringify({ stream: false }),
+        });
+        const failed = await (internals.requestHandler as unknown as {
+          sendRequest: (req: Request, ctx: { sessionId?: string }) => Promise<Response>;
+        }).sendRequest(makeRequest(), { sessionId });
+        expect(failed.status).toBe(429);
+        const recovered = await (internals.requestHandler as unknown as {
+          sendRequest: (req: Request, ctx: { sessionId?: string }) => Promise<Response>;
+        }).sendRequest(makeRequest(), { sessionId });
+        expect(recovered.status).toBe(200);
+        expect(internals.requestHandler.getSession(sessionId)).toMatchObject({
+          lastError: undefined,
+          lastProviderError: undefined,
+        });
+        const submit = sessionConfig?.tools?.find(({ name }) => name === 'submit_probe');
+        if (!submit?.handler) throw new Error('Missing probe submission tool.');
+        await submit.handler({ followUp: null }, {
+          sessionId,
+          toolCallId: 'valid-probe',
+          toolName: 'submit_probe',
+          signal: new AbortController().signal,
+        } as never);
+        return { data: { content: '' } };
+      }),
+    };
+    const client = {
+      createSession: vi.fn(async (config: SessionConfig) => {
+        sessionConfig = config;
+        return session;
+      }),
+      deleteSession: vi.fn(async () => []),
+    };
+    internals.ensureClient = async () => client;
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: {
+        code: 'rate_limit_exceeded',
+        message: 'temporary provider response',
+      } }), { status: 429, headers: { 'content-type': 'application/json' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        status: 'completed',
+        output: [],
+      }), { headers: { 'content-type': 'application/json' } }));
+
+    try {
+      await expect(internals.runStructuredOperation({
+        operation: 'proposeProbe',
+        roleId: 'interviewer',
+        skillId: 'probe',
+        bundleRevision: 'a'.repeat(64),
+        instructions: '',
+        input: JSON.stringify({
+          allowedAnchorIds: [],
+          followUpPolicy: { followUpsUsed: 0, maxFollowUpsPerQuestion: 1 },
+        }),
+        maxOutputTokens: 500,
+        text: { format: { schema: {
+          type: 'object',
+          properties: { followUp: { type: ['object', 'null'] } },
+          required: ['followUp'],
+          additionalProperties: false,
+        } } },
+      } as never, {
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'model',
+        apiKey: 'key',
+        fetch,
+      } as never)).resolves.toMatchObject({
+        outputText: '{"followUp":null}',
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
   });
 
   it('preserves an existing reasoning summary in the outgoing request', async () => {

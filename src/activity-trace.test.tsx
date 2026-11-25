@@ -175,6 +175,26 @@ describe('activity trace', () => {
     expect(markup).not.toContain('chevron');
   });
 
+  it('labels an uninvoked Decision API explicitly and shows only safe trace details', () => {
+    const markup = renderToStaticMarkup(
+      <ActivityTrace steps={[activity('completed', {
+        category: 'tool',
+        name: 'decision-api',
+        meta: {
+          decisionStatus: 'not_called',
+          decisionStartedAt: null,
+          decisionEndedAt: null,
+          decisionDurationMs: null,
+          decisionErrorCode: null,
+        },
+      })]} />,
+    );
+
+    expect(markup).toContain('Decision API not called');
+    expect(markup).not.toContain('undefined');
+    expect(markup).not.toContain('endpoint');
+  });
+
   it('uses neutral labels and plain reasoning rows for preparation activity', () => {
     const markup = renderToStaticMarkup(
       <ActivityTrace steps={[

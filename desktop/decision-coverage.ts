@@ -28,6 +28,51 @@ export type DecisionCoverageSummary = DecisionCoverageResult & {
   anchors: DecisionAnchorClassification[];
 };
 
+export type DecisionTraceStatus = 'called' | 'cached' | 'not_called' | 'failed' | 'unavailable';
+export type DecisionTrace = {
+  status: DecisionTraceStatus;
+  startedAt: string | null;
+  endedAt: string | null;
+  durationMs: number | null;
+  source: 'decision-api' | 'cache' | null;
+  operation: 'classify' | null;
+  errorCode: string | null;
+};
+
+const decisionErrorCodes = new Set([
+  'key_required',
+  'rate_limited',
+  'timeout',
+  'redirect_rejected',
+  'provider_unavailable',
+  'invalid_request',
+  'invalid_response',
+  'scope_closed',
+]);
+
+function safeDecisionErrorCode(error: unknown) {
+  if (error instanceof DecisionShadowError && decisionErrorCodes.has(error.code)) return error.code;
+  return 'provider_unavailable';
+}
+
+function makeDecisionTrace(
+  status: DecisionTraceStatus,
+  source: DecisionTrace['source'],
+  startedAtMs: number,
+  errorCode: string | null = null,
+): DecisionTrace {
+  const endedAtMs = Date.now();
+  return {
+    status,
+    startedAt: new Date(startedAtMs).toISOString(),
+    endedAt: new Date(endedAtMs).toISOString(),
+    durationMs: Math.max(0, endedAtMs - startedAtMs),
+    source,
+    operation: 'classify',
+    errorCode,
+  };
+}
+
 const TIMEOUT_MS = 15_000;
 
 function isRecord(value: unknown): value is JsonRecord {
@@ -175,6 +220,7 @@ export function createDecisionCoverageClient(options: {
   model: string;
   apiKey: string;
   fetch?: Fetch;
+  onRequestStart?: () => void;
 }) {
   const url = normalizeDecisionEndpoint(options.endpoint);
   const fetcher = options.fetch ?? globalThis.fetch;
@@ -191,6 +237,7 @@ export function createDecisionCoverageClient(options: {
     }
     let response: Response;
     try {
+      options.onRequestStart?.();
       response = await fetcher(url, {
         method: 'POST',
         redirect: 'error',
@@ -241,6 +288,7 @@ export type DecisionCoverageCacheRequest = {
   answer: string;
   anchors: readonly RubricAnchor[];
   fetch?: Fetch;
+  onTrace?: (trace: DecisionTrace) => void;
 };
 
 export type DecisionCoverageCache = ReturnType<typeof createDecisionCoverageCache>;
@@ -263,26 +311,78 @@ function buildCoverageCacheKey(input: DecisionCoverageCacheRequest) {
 export function createDecisionCoverageCache() {
   const entries = new Map<string, { scopeId: string; promise: Promise<DecisionCoverageSummary> }>();
   const closedScopes = new Set<string>();
+  function getOrCreate(input: DecisionCoverageCacheRequest) {
+    if (closedScopes.has(input.scopeId)) {
+      throw new DecisionShadowError('Decision coverage scope is closed.');
+    }
+    const key = buildCoverageCacheKey(input);
+    const existing = entries.get(key);
+    if (existing) {
+      return {
+        promise: existing.promise,
+        source: 'cache' as const,
+        requestStartedAt: () => null,
+      };
+    }
+    let requestStartedAtMs: number | null = null;
+    const client = createDecisionCoverageClient({
+      endpoint: input.endpoint,
+      model: input.model,
+      apiKey: input.apiKey,
+      fetch: input.fetch,
+      onRequestStart: () => { requestStartedAtMs = Date.now(); },
+    });
+    const promise = client.classifyDetailed(input.answer, input.anchors).catch((error: unknown) => {
+      if (entries.get(key)?.promise === promise) entries.delete(key);
+      throw error;
+    });
+    entries.set(key, { scopeId: input.scopeId, promise });
+    return {
+      promise,
+      source: 'decision-api' as const,
+      requestStartedAt: () => requestStartedAtMs,
+    };
+  }
+  async function classifyWithTrace(input: DecisionCoverageCacheRequest) {
+    const startedAtMs = Date.now();
+    const record = (trace: DecisionTrace) => input.onTrace?.(trace);
+    let request: ReturnType<typeof getOrCreate>;
+    try {
+      request = getOrCreate(input);
+    } catch (error) {
+      const code = error instanceof DecisionShadowError && error.message === 'Decision coverage scope is closed.'
+        ? 'scope_closed'
+        : safeDecisionErrorCode(error);
+      record(makeDecisionTrace('unavailable', null, startedAtMs, code));
+      throw error;
+    }
+    try {
+      const result = await request.promise;
+      const requestStartedAt = request.requestStartedAt();
+      record(request.source === 'cache'
+        ? makeDecisionTrace('cached', 'cache', startedAtMs)
+        : requestStartedAt === null
+          ? makeDecisionTrace('unavailable', null, startedAtMs, 'provider_unavailable')
+          : makeDecisionTrace('called', 'decision-api', requestStartedAt));
+      return result;
+    } catch (error) {
+      const requestStartedAt = request.requestStartedAt();
+      record(request.source === 'cache'
+        ? makeDecisionTrace('failed', 'cache', startedAtMs, safeDecisionErrorCode(error))
+        : requestStartedAt === null
+          ? makeDecisionTrace('unavailable', null, startedAtMs, safeDecisionErrorCode(error))
+          : makeDecisionTrace('failed', 'decision-api', requestStartedAt, safeDecisionErrorCode(error)));
+      throw error;
+    }
+  }
   return {
     classify(input: DecisionCoverageCacheRequest): Promise<DecisionCoverageSummary> {
-      if (closedScopes.has(input.scopeId)) {
-        return Promise.reject(new DecisionShadowError('Decision coverage scope is closed.'));
+      if (input.onTrace) return classifyWithTrace(input);
+      try {
+        return getOrCreate(input).promise;
+      } catch (error) {
+        return Promise.reject(error);
       }
-      const key = buildCoverageCacheKey(input);
-      const existing = entries.get(key);
-      if (existing) return existing.promise;
-      const client = createDecisionCoverageClient({
-        endpoint: input.endpoint,
-        model: input.model,
-        apiKey: input.apiKey,
-        fetch: input.fetch,
-      });
-      const promise = client.classifyDetailed(input.answer, input.anchors).catch((error: unknown) => {
-        if (entries.get(key)?.promise === promise) entries.delete(key);
-        throw error;
-      });
-      entries.set(key, { scopeId: input.scopeId, promise });
-      return promise;
     },
     clearScope(scopeId: string) {
       closedScopes.add(scopeId);

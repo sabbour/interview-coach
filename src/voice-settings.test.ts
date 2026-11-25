@@ -4,6 +4,9 @@ import {
   MAI_VOICE_URI,
   pinVoiceSettings,
   resolveLocalVoice,
+  speechCaptureUnavailableMessage,
+  speechRateForRole,
+  useDesktopSpeechCapture,
   voiceURIForRole,
   type LocalVoice,
 } from './voice-settings';
@@ -42,5 +45,26 @@ describe('role voice settings', () => {
 
   it('falls back to another role voice when a saved local voice is unavailable', () => {
     expect(resolveLocalVoice(voices, 'missing', 'coach')?.voiceURI).toBe('local-two');
+  });
+
+  it('speeds up Coach speech without changing the interviewer rate', () => {
+    expect(speechRateForRole('coach')).toBe(1.15);
+    expect(speechRateForRole('interviewer')).toBe(1);
+  });
+
+  it('explains each local speech readiness blocker', () => {
+    expect(speechCaptureUnavailableMessage({ ready: true })).toBe('');
+    expect(speechCaptureUnavailableMessage({ state: 'not-downloaded' }))
+      .toContain('download the model');
+    expect(speechCaptureUnavailableMessage({ state: 'downloading', progress: 0.42 }))
+      .toContain('42%');
+    expect(speechCaptureUnavailableMessage({ state: 'error', message: 'Model load failed.' }))
+      .toContain('Model load failed.');
+  });
+
+  it('falls back to browser recognition when desktop capture is not ready', () => {
+    expect(useDesktopSpeechCapture(true, true)).toBe(true);
+    expect(useDesktopSpeechCapture(true, false)).toBe(false);
+    expect(useDesktopSpeechCapture(false, true)).toBe(false);
   });
 });

@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://interview-coach.local/schemas/coach-feedback-judge-request-v1.json",
+  "title": "Interview Coach per-turn Coach feedback judge request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "requestId", "phase", "turnId", "answerVersion", "modelJudgment",
+    "instructions", "responseContract", "question", "answer", "rubric", "coachFeedback",
+    "observations", "coachOperationStatus"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "interview-coach-coach-feedback-judge-request/v1" },
+    "requestId": { "type": "string", "format": "uuid" },
+    "phase": { "const": "coach_feedback" },
+    "turnId": { "type": "string", "minLength": 1 },
+    "answerVersion": { "type": "string", "minLength": 1 },
+    "modelJudgment": { "const": true },
+    "instructions": { "type": "string", "minLength": 1 },
+    "responseContract": { "type": "object" },
+    "question": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "text"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "text": { "type": "string", "minLength": 1 }
+      }
+    },
+    "answer": { "type": "string", "minLength": 1, "maxLength": 12000 },
+    "rubric": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "label", "coveredWhen", "partialWhen"],
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "coveredWhen": { "type": "string" },
+          "partialWhen": { "type": "string" }
+        }
+      }
+    },
+    "coachFeedback": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["strength", "improvement"],
+      "properties": {
+        "strength": { "type": ["string", "null"], "maxLength": 1000 },
+        "improvement": { "type": ["string", "null"], "maxLength": 1000 }
+      }
+    },
+    "observations": {
+      "type": "array",
+      "maxItems": 10,
+      "items": { "$ref": "#/$defs/observation" }
+    },
+    "coachOperationStatus": { "enum": ["queued", "running", "completed", "failed"] }
+  },
+  "$defs": {
+    "observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "answerId", "questionId", "anchorId", "rating", "quote", "quoteRange", "reason", "provenance"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "answerId": { "type": "string" },
+        "questionId": { "type": "string" },
+        "anchorId": { "type": "string" },
+        "rating": { "enum": ["covered", "partial", "missing", "not_assessed"] },
+        "quote": { "type": ["string", "null"] },
+        "quoteRange": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["start", "end"],
+              "properties": {
+                "start": { "type": "integer", "minimum": 0 },
+                "end": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        },
+        "reason": { "type": "string" },
+        "provenance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operation", "interviewId", "requestId", "turnId", "answerVersion", "evidenceRevision",
+            "bundleRevision", "rubricVersion", "roleId", "roleVersion", "skillId", "skillVersion",
+            "promptVersion", "schemaVersion"
+          ],
+          "properties": {
+            "operation": { "const": "observe" },
+            "interviewId": { "type": "string" },
+            "requestId": { "type": "string" },
+            "turnId": { "type": "string" },
+            "answerVersion": { "type": "string" },
+            "evidenceRevision": { "type": "string" },
+            "bundleRevision": { "type": "string" },
+            "rubricVersion": { "type": "string" },
+            "roleId": { "const": "coach" },
+            "roleVersion": { "type": "string" },
+            "skillId": { "const": "observe" },
+            "skillVersion": { "type": "string" },
+            "promptVersion": { "type": "string" },
+            "schemaVersion": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

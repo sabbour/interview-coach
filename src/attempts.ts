@@ -1,5 +1,9 @@
 import { QUESTIONS, type Question } from './data';
 import type { PrepareReply, ProviderSettings } from '../desktop/contracts';
+import {
+  DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION,
+  MAX_FOLLOW_UPS_PER_QUESTION,
+} from './agent/types';
 
 export type Packet = {
   id?: string;
@@ -23,6 +27,7 @@ export type InterviewSettings = {
   coachVoiceURI: string;
   character: Character;
   cueSoundsEnabled: boolean;
+  maxFollowUpsPerQuestion: number;
 };
 
 export type InterviewSession = {
@@ -62,6 +67,7 @@ export const DEFAULT_SETTINGS: InterviewSettings = {
   coachVoiceURI: '',
   character: 'supportive',
   cueSoundsEnabled: true,
+  maxFollowUpsPerQuestion: DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION,
 };
 
 const DATABASE_NAME = 'interview-coach';
@@ -86,14 +92,23 @@ export function normalizeInterviewSettings(value: unknown): InterviewSettings {
     cueSoundsEnabled: typeof settings.cueSoundsEnabled === 'boolean'
       ? settings.cueSoundsEnabled
       : DEFAULT_SETTINGS.cueSoundsEnabled,
+    maxFollowUpsPerQuestion: typeof settings.maxFollowUpsPerQuestion === 'number'
+      && Number.isInteger(settings.maxFollowUpsPerQuestion)
+      ? Math.min(MAX_FOLLOW_UPS_PER_QUESTION, Math.max(0, settings.maxFollowUpsPerQuestion))
+      : DEFAULT_SETTINGS.maxFollowUpsPerQuestion,
   };
 }
 
 export function migrateSavedAttempt(value: unknown): SavedAttempt {
   const attempt = value as InterviewSession & { updatedAt: number; schemaVersion?: number };
+  const hadProbeLimit = attempt.settings
+    && typeof attempt.settings.maxFollowUpsPerQuestion === 'number';
   return {
     ...attempt,
-    settings: normalizeInterviewSettings(attempt.settings),
+    settings: {
+      ...normalizeInterviewSettings(attempt.settings),
+      ...(!hadProbeLimit ? { maxFollowUpsPerQuestion: 1 } : {}),
+    },
     schemaVersion: 2,
   };
 }

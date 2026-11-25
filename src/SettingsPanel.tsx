@@ -22,6 +22,7 @@ import type {
   SpeechCaptureStatusReply,
   SpeechStatusReply,
 } from '../desktop/contracts';
+import { MAX_FOLLOW_UPS_PER_QUESTION } from './agent/types';
 
 type SettingsPanelProps = {
   closeRef: RefObject<HTMLButtonElement | null>;
@@ -407,6 +408,31 @@ export function SettingsPanel({
               ))}
             </div>
             <p className="settings-help settings-help--right">{characterHelp[settings.character]}</p>
+          </div>
+          <div className="settings-row settings-row--probe-limit">
+            <div>
+              <h3>Follow-up questions</h3>
+              <p>
+                {settings.maxFollowUpsPerQuestion === 0
+                  ? 'Move to the next question without follow-ups.'
+                  : `Ask up to ${settings.maxFollowUpsPerQuestion} follow-up questions before moving on.`}
+              </p>
+            </div>
+            <div className="settings-control-group">
+              <label htmlFor="max-follow-ups">Maximum per question</label>
+              <select
+                id="max-follow-ups"
+                value={settings.maxFollowUpsPerQuestion}
+                onChange={(event) => onSettingsChange({
+                  ...settings,
+                  maxFollowUpsPerQuestion: Number(event.target.value),
+                })}
+              >
+                {Array.from({ length: MAX_FOLLOW_UPS_PER_QUESTION + 1 }, (_, count) => (
+                  <option key={count} value={count}>{count}</option>
+                ))}
+              </select>
+            </div>
           </div>
         </section>
 

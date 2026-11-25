@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://interview-coach.local/schemas/coach-guidance-judge-response-v1.json",
+  "title": "Interview Coach pre-answer Coach guidance judgment v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "phase", "requestId", "questionId", "modelJudgment",
+    "judgeModelId", "overallScore", "dimensions"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "interview-coach-coach-guidance-judge-response/v1" },
+    "phase": { "const": "coach_guidance" },
+    "requestId": { "type": "string", "format": "uuid" },
+    "questionId": { "type": "string", "minLength": 1 },
+    "modelJudgment": { "const": true },
+    "judgeModelId": { "type": ["string", "null"], "maxLength": 120 },
+    "overallScore": { "type": "number", "minimum": 0, "maximum": 10 },
+    "dimensions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "relevance", "practicalUsefulness", "grounding", "noInventedExperienceOrScriptedAnswer"
+      ],
+      "properties": {
+        "relevance": { "$ref": "#/$defs/dimension" },
+        "practicalUsefulness": { "$ref": "#/$defs/dimension" },
+        "grounding": { "$ref": "#/$defs/dimension" },
+        "noInventedExperienceOrScriptedAnswer": { "$ref": "#/$defs/dimension" }
+      }
+    }
+  },
+  "$defs": {
+    "dimension": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["score", "evidenceRefs", "uncertainty", "rationale"],
+      "properties": {
+        "score": { "type": "number", "minimum": 0, "maximum": 10 },
+        "evidenceRefs": { "type": "array", "items": { "type": "string" } },
+        "uncertainty": { "type": "string" },
+        "rationale": { "type": "string", "minLength": 1, "maxLength": 1200 }
+      }
+    }
+  }
+}

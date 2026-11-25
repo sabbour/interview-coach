@@ -2,7 +2,53 @@
   "type": "object",
   "properties": {
     "turn": { "$ref": "#/definitions/submittedTurn" },
-    "allowedAnchorIds": { "type": "array", "items": { "type": "string" }, "maxItems": 10 }
+    "allowedAnchorIds": { "type": "array", "items": { "type": "string" }, "maxItems": 10 },
+    "followUpPolicy": {
+      "type": "object",
+      "properties": {
+        "followUpsUsed": { "type": "integer", "minimum": 0, "maximum": 5 },
+        "maxFollowUpsPerQuestion": { "type": "integer", "minimum": 0, "maximum": 5 }
+      },
+      "required": ["followUpsUsed", "maxFollowUpsPerQuestion"],
+      "additionalProperties": false
+    },
+    "answerHistory": {
+      "type": "object",
+      "properties": {
+        "baseQuestion": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "text": { "type": "string", "minLength": 1, "maxLength": 1200 }
+          },
+          "required": ["id", "text"],
+          "additionalProperties": false
+        },
+        "priorTurns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "question": {
+                "type": "object",
+                "properties": {
+                  "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                  "text": { "type": "string", "minLength": 1, "maxLength": 1200 }
+                },
+                "required": ["id", "text"],
+                "additionalProperties": false
+              },
+              "answer": { "type": "string", "minLength": 1, "maxLength": 12000 }
+            },
+            "required": ["question", "answer"],
+            "additionalProperties": false
+          },
+          "maxItems": 5
+        }
+      },
+      "required": ["baseQuestion", "priorTurns"],
+      "additionalProperties": false
+    }
   },
   "definitions": {
     "submittedTurn": {
@@ -32,6 +78,6 @@
       "additionalProperties": false
     }
   },
-  "required": ["turn", "allowedAnchorIds"],
+  "required": ["turn", "allowedAnchorIds", "followUpPolicy", "answerHistory"],
   "additionalProperties": false
 }

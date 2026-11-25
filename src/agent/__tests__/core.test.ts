@@ -170,6 +170,7 @@ async function harness(options: {
           ...request,
           input: JSON.stringify({
             publicContext: request.publicContext,
+            ...(request.interviewType ? { interviewType: request.interviewType } : {}),
             publicLinks: request.publicLinks,
             candidateSources: request.privateExcerpts,
             evidenceRevision: request.evidenceRevision,
@@ -186,7 +187,7 @@ async function harness(options: {
       },
     },
   };
-  return { agent: createAgent(adapters, bundle), bundle, requests };
+  return { agent: createAgent(adapters, bundle), bundle, requests, adapters };
 }
 
 test("loads a frozen, versioned asset bundle with two separate roles", async () => {
@@ -210,6 +211,10 @@ test("research and preparation use editable interviewer role and skill instructi
   assert.equal(research.value.brief.sourceStatus, "grounded");
   assert.equal(research.value.evidence.sources.length, 2);
   assert.match(research.metadata.evidenceVersion, /^sha256:/);
+  assert.equal(
+    (JSON.parse(fixture.requests[0]!.input) as { interviewType?: string }).interviewType,
+    "private freeform context",
+  );
 
   const prepared = await fixture.agent.interviewer.prepare({
     interviewId: "interview-1",
@@ -539,6 +544,101 @@ test("rejects follow-up proposals outside the caller's allowed rubric anchors", 
   );
   assert.equal(result.ok, false);
   if (!result.ok) assert.equal(result.error.code, "invalid_output");
+});
+
+test("moves on without a model call when the configured probe limit is reached", async () => {
+  const fixture = await harness();
+  const requestCount = fixture.requests.length;
+  const result = await fixture.agent.interviewer.proposeProbe(
+    submittedTurn(fixture.bundle.revision),
+    ["anchor-1"],
+    { followUpsUsed: 2, maxFollowUpsPerQuestion: 2 },
+  );
+  assert.equal(result.ok, true);
+  if (result.ok) assert.equal(result.value.followUp, null);
+  assert.equal(fixture.requests.length, requestCount);
+});
+
+test("passes prior same-story answers to probe and observe", async () => {
+  const fixture = await harness();
+  const turn = submittedTurn(fixture.bundle.revision, {
+    question: { id: "followup-turn-1", text: "What did you decide next?" },
+    committedAnswer: {
+      version: "answer-followup",
+      text: "I built a cache. It reduced repeated work.",
+    },
+  });
+  const answerHistory = {
+    baseQuestion: { id: "question-1", text: "Tell me about a product decision." },
+    priorTurns: [{
+      question: { id: "question-1", text: "Tell me about a product decision." },
+      answer: "I led the reporting product roadmap.",
+    }],
+  };
+
+  const probe = await fixture.agent.interviewer.proposeProbe(
+    turn,
+    ["anchor-1"],
+    { followUpsUsed: 1, maxFollowUpsPerQuestion: 2 },
+    answerHistory,
+  );
+  const observed = await fixture.agent.coach.observe(turn, answerHistory);
+
+  assert.equal(probe.ok, true);
+  assert.equal(observed.ok, true, JSON.stringify(observed));
+  const probeInput = JSON.parse(fixture.requests.find(({ operation }) => operation === "proposeProbe")!.input);
+  const observeInput = JSON.parse(fixture.requests.find(({ operation }) => operation === "observe")!.input);
+  assert.deepEqual(probeInput.answerHistory, answerHistory);
+  assert.deepEqual(observeInput.answerHistory, answerHistory);
+});
+
+test("adapts probe and observe inputs to legacy pinned schemas", async () => {
+  const fixture = await harness();
+  const legacyBundle = structuredClone(fixture.bundle) as AgentBundle;
+  for (const operation of ["proposeProbe", "observe"] as const) {
+    const inputPath = legacyBundle.manifest.operations[operation].inputSchema;
+    const schema = legacyBundle.schemas[inputPath] as Record<string, unknown>;
+    const properties = schema.properties as Record<string, unknown>;
+    delete properties.followUpPolicy;
+    delete properties.answerHistory;
+    schema.required = (schema.required as string[])
+      .filter((field) => field !== "followUpPolicy" && field !== "answerHistory");
+  }
+  const legacyAgent = createAgent(fixture.adapters, legacyBundle);
+  const turn = submittedTurn(legacyBundle.revision);
+
+  const probe = await legacyAgent.interviewer.proposeProbe(turn, ["anchor-1"], {
+    followUpsUsed: 0,
+    maxFollowUpsPerQuestion: 3,
+  });
+  const observed = await legacyAgent.coach.observe(turn);
+
+  assert.equal(probe.ok, true);
+  assert.equal(observed.ok, true);
+  const requestInputs = fixture.requests
+    .filter(({ operation }) => operation === "proposeProbe" || operation === "observe")
+    .map(({ input }) => JSON.parse(input) as Record<string, unknown>);
+  assert.equal(requestInputs.length, 2);
+  for (const input of requestInputs) {
+    assert.equal(Object.hasOwn(input, "followUpPolicy"), false);
+    assert.equal(Object.hasOwn(input, "answerHistory"), false);
+  }
+});
+
+test("rejects answer history beyond the configured maximum chain depth", async () => {
+  const fixture = await harness();
+  const priorTurns = Array.from({ length: 6 }, (_, index) => ({
+    question: { id: `question-${index}`, text: `Question ${index}` },
+    answer: `Answer ${index}`,
+  }));
+  const result = await fixture.agent.coach.observe(submittedTurn(fixture.bundle.revision), {
+    baseQuestion: { id: "question-1", text: "Describe a decision." },
+    priorTurns,
+  });
+
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.error.code, "invalid_input");
+  assert.equal(fixture.requests.length, 0);
 });
 
 test("review rejects stale or mixed observations before making a model request", async () => {

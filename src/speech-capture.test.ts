@@ -157,4 +157,26 @@ describe('Home and call speech capture lifecycle', () => {
     expect(onError).toHaveBeenCalledWith('The microphone could not start. Check the selected microphone, then retry.');
     expect(lifecycle.isActive()).toBe(false);
   });
+
+  it('reports Windows permission denial before opening the desktop capture IPC session', async () => {
+    const permissionError = Object.assign(new Error('permission denied'), {
+      name: 'NotAllowedError',
+    });
+    const openCapture = vi.fn(async () => createCaptureStub().session);
+    const onError = vi.fn();
+    const lifecycle = createDesktopCaptureLifecycle({
+      openCapture,
+      startAudio: vi.fn(async () => { throw permissionError; }),
+      onFinalText: vi.fn(),
+      onError,
+    });
+
+    await expect(lifecycle.start()).rejects.toBe(permissionError);
+
+    expect(openCapture).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith(
+      'Windows blocked microphone access. Open Windows Settings > Privacy & security > Microphone, allow microphone access, then retry.',
+    );
+    expect(lifecycle.isActive()).toBe(false);
+  });
 });

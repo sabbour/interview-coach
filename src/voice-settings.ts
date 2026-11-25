@@ -1,4 +1,5 @@
 import type { InterviewSettings } from './attempts';
+export { speechRateForRole } from '../desktop/contracts';
 
 export const MAI_VOICE_URI = 'mai-voice-2';
 
@@ -9,6 +10,36 @@ export type LocalVoice = {
   name: string;
   lang: string;
 };
+
+export function speechCaptureUnavailableMessage(status: {
+  backend?: string;
+  state?: string;
+  progress?: number | null;
+  message?: string;
+  ready?: boolean;
+} | null) {
+  if (status?.ready) return '';
+  if (status?.state === 'not-downloaded') {
+    return 'The local speech model is not downloaded. Open Settings, download the model, then retry.';
+  }
+  if (status?.state === 'downloading' || status?.state === 'loading' || status?.state === 'initializing') {
+    const progress = typeof status.progress === 'number'
+      ? ` (${Math.round(status.progress * 100)}%)`
+      : '';
+    return `The local speech model is still loading${progress}. Wait for it to finish, then retry.`;
+  }
+  if (status?.state === 'error' && status.message?.trim()) {
+    return `Local speech capture is unavailable: ${status.message.trim()} You can keep typing.`;
+  }
+  if (status?.backend === 'unavailable') {
+    return 'Local speech capture is unavailable on this device. You can keep typing.';
+  }
+  return 'Local speech capture is not ready. Open Settings to check the local speech model, or keep typing.';
+}
+
+export function useDesktopSpeechCapture(isDesktopApp: boolean, ready: boolean | undefined) {
+  return isDesktopApp && ready === true;
+}
 
 export const VOICE_PREVIEW_TEXT: Record<VoiceRole, string> = {
   interviewer: 'Tell me about a project you led.',

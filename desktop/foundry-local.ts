@@ -275,6 +275,7 @@ export class FoundryLocalSpeech {
         modelCacheDir: path.join(dataPath, 'models'),
         logsDir: path.join(dataPath, 'logs'),
         libraryPath: resolveFoundryLocalLibraryPath(this.options),
+        useSharedHost: true,
         disableNonessentialTelemetry: true,
         logLevel: 'error',
       });
@@ -451,6 +452,7 @@ export async function runFoundryLocalSpike(options: {
     modelCacheDir: path.join(dataPath, 'models'),
     logsDir: path.join(dataPath, 'logs'),
     libraryPath,
+    useSharedHost: true,
     disableNonessentialTelemetry: true,
     logLevel: 'error',
   });

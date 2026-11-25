@@ -20,10 +20,23 @@
           "additionalProperties": false,
           "required": ["kind", "requestId", "request"],
           "properties": {
-            "kind": { "enum": ["candidate", "question_judge", "final_judge"] },
+            "kind": { "enum": ["candidate", "question_judge", "coach_guidance", "coach_feedback", "final_judge"] },
             "requestId": { "type": "string", "format": "uuid" },
-            "request": { "type": "object" }
-          }
+            "request": { "type": "object" },
+            "turnId": { "type": "string", "minLength": 1 },
+            "answerVersion": { "type": "string", "minLength": 1 },
+            "questionId": { "type": "string", "minLength": 1 }
+          },
+          "allOf": [
+            {
+              "if": { "properties": { "kind": { "const": "coach_feedback" } } },
+              "then": { "required": ["turnId", "answerVersion"] }
+            },
+            {
+              "if": { "properties": { "kind": { "const": "coach_guidance" } } },
+              "then": { "required": ["questionId"] }
+            }
+          ]
         }
       ]
     },

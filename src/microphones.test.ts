@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   microphoneAudioConstraints,
   microphoneChoices,
+  microphoneDisabledReason,
   microphoneStartErrorMessage,
   selectedMicrophoneMissing,
 } from './microphones';
@@ -17,6 +18,18 @@ function device(deviceId: string, label: string, kind: MediaDeviceKind = 'audioi
 }
 
 describe('microphone preferences and errors', () => {
+  const enabledMicrophoneState = {
+    coachRequestPending: false,
+    assessmentPending: false,
+    capturePending: false,
+    answerSubmitted: false,
+    selectedDeviceMissing: false,
+    microphoneAvailable: true,
+    captureReady: true,
+    listening: false,
+    unavailableReason: '',
+  };
+
   it('lists audio inputs with readable fallback labels before permission', () => {
     expect(microphoneChoices([
       device('', ''),
@@ -70,5 +83,39 @@ describe('microphone preferences and errors', () => {
       .toContain('selected microphone is unavailable');
     expect(microphoneStartErrorMessage({ name: 'NotReadableError' }))
       .toContain('another app');
+  });
+
+  it('explains why the interview microphone is disabled and leaves stop usable', () => {
+    expect(microphoneDisabledReason({
+      ...enabledMicrophoneState,
+      selectedDeviceMissing: true,
+    })).toContain('selected microphone is unavailable');
+    expect(microphoneDisabledReason({
+      ...enabledMicrophoneState,
+      microphoneAvailable: false,
+      captureReady: false,
+      unavailableReason: 'Local English recognition is unavailable. Type your answer below.',
+    })).toBe('Local English recognition is unavailable. Type your answer below.');
+    expect(microphoneDisabledReason({
+      ...enabledMicrophoneState,
+      selectedDeviceMissing: true,
+      listening: true,
+    })).toBeNull();
+    expect(microphoneDisabledReason(enabledMicrophoneState)).toBeNull();
+  });
+
+  it('reports the active operation that blocks microphone capture', () => {
+    expect(microphoneDisabledReason({
+      ...enabledMicrophoneState,
+      coachRequestPending: true,
+    })).toContain('Coach is replying');
+    expect(microphoneDisabledReason({
+      ...enabledMicrophoneState,
+      assessmentPending: true,
+    })).toContain('being assessed');
+    expect(microphoneDisabledReason({
+      ...enabledMicrophoneState,
+      capturePending: true,
+    })).toContain('starting or stopping');
   });
 });

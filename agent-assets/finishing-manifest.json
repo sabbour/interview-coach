@@ -1,12 +1,14 @@
 {
-  "formatVersion": 3,
+  "formatVersion": 4,
   "skills": {
     "dehedge": "finishing-skills/dehedge/SKILL.md",
-    "simple-english": "finishing-skills/simple-english/SKILL.md"
+    "simple-english": "finishing-skills/simple-english/SKILL.md",
+    "humanizer": "finishing-skills/humanizer/SKILL.md"
   },
   "licenses": {
     "dehedge": "finishing-skills/dehedge/LICENSE",
-    "simple-english": "finishing-skills/simple-english/LICENSE"
+    "simple-english": "finishing-skills/simple-english/LICENSE",
+    "humanizer": "finishing-skills/humanizer/LICENSE"
   },
   "support": [
     "finishing-skills/dehedge/README.md",
@@ -30,6 +32,10 @@
     "simple-english": {
       "repository": "AminBlg/SimpleEnglish",
       "revision": "300432a9e4c473229a7049ab61b8ca2522d9214c"
+    },
+    "humanizer": {
+      "repository": "blader/humanizer",
+      "revision": "a32f24407364c74c812b43c15926d638bee1e072"
     }
   }
 }

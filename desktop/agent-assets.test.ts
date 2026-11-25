@@ -22,6 +22,41 @@ const legacyV2Manifest = `${JSON.stringify({
     dehedge: 'finishing-skills/dehedge/LICENSE',
   },
 }, null, 2)}\n`;
+const legacyV3Manifest = `${JSON.stringify({
+  formatVersion: 3,
+  skills: {
+    dehedge: 'finishing-skills/dehedge/SKILL.md',
+    'simple-english': 'finishing-skills/simple-english/SKILL.md',
+  },
+  licenses: {
+    dehedge: 'finishing-skills/dehedge/LICENSE',
+    'simple-english': 'finishing-skills/simple-english/LICENSE',
+  },
+  support: [
+    'finishing-skills/dehedge/README.md',
+    'finishing-skills/dehedge/scripts/cya_scan.py',
+    'finishing-skills/dehedge/examples/01-coding-agent-summary.md',
+    'finishing-skills/dehedge/examples/02-research-answer.md',
+    'finishing-skills/dehedge/examples/03-api-docs.md',
+    'finishing-skills/dehedge/examples/04-code-review.md',
+    'finishing-skills/dehedge/examples/05-status-update.md',
+    'finishing-skills/dehedge/examples/06-data-analysis.md',
+    'finishing-skills/simple-english/references/rule-catalog.md',
+    'finishing-skills/simple-english/references/strict-vocabulary.md',
+    'finishing-skills/simple-english/references/use-cases.md',
+    'finishing-skills/simple-english/references/word-swaps.md',
+  ],
+  sources: {
+    dehedge: {
+      repository: 'sabbour/dehedge',
+      revision: '554e28a42e8af009d477e5cbcc06b7d6ff0f77cc',
+    },
+    'simple-english': {
+      repository: 'AminBlg/SimpleEnglish',
+      revision: '300432a9e4c473229a7049ab61b8ca2522d9214c',
+    },
+  },
+}, null, 2)}\n`;
 const legacyDehedge = `---
 name: dehedge
 description: Remove filler and vague qualifiers without changing protected content.
@@ -63,6 +98,48 @@ description: Write short, direct prose while keeping the technical terms the rea
 
 Write short, direct sentences. Keep technical terms the reader needs. Cut filler and vague qualifiers. Keep real uncertainty, scope, and attribution.
 `;
+const legacyResearchInputSchema = `{
+  "type": "object",
+  "properties": {
+    "publicContext": {
+      "type": "object",
+      "properties": {
+        "company": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "role": { "type": "string", "minLength": 1, "maxLength": 200 }
+      },
+      "required": ["company", "role"],
+      "additionalProperties": false
+    },
+    "publicLinks": {
+      "type": "array",
+      "items": { "type": "string", "maxLength": 2048 },
+      "maxItems": 10
+    },
+    "candidateSources": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/candidateSource" },
+      "maxItems": 30
+    },
+    "evidenceRevision": { "type": "string", "minLength": 1, "maxLength": 128 }
+  },
+  "definitions": {
+    "candidateSource": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "locator": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 12000 },
+        "contentHash": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "label", "locator", "text", "contentHash"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["publicContext", "publicLinks", "candidateSources", "evidenceRevision"],
+  "additionalProperties": false
+}
+`;
 const upstreamHashes: Record<string, string> = {
   'dehedge/LICENSE': 'd1c15c32d319690900fa1163965bf1d851d0d514ddde0211aae69fcc10433bac',
   'dehedge/README.md': '489d84fd05c75ac03d46a8aa70b10ca124b0fc77cb5c2795f5f3a761b7a4d16e',
@@ -80,6 +157,8 @@ const upstreamHashes: Record<string, string> = {
   'simple-english/references/strict-vocabulary.md': '0c931fffcdc34496281178164b3b3b10f84fae8327a3cd103fc4733941192897',
   'simple-english/references/use-cases.md': '4899618c9833e112f2df11e671943d7d833218166cfe2db9e733c3da1465b8b8',
   'simple-english/references/word-swaps.md': '71639c850670015d8637fc340cab34de4938eff687e8f8899fb8c87a3c778b27',
+  'humanizer/LICENSE': '4ac4810254ab36d45419141aeb8e69bf50652cfafe5b2dab947d06d44e5cbf96',
+  'humanizer/SKILL.md': '3013910ef5433dab12f0d2b86d9cf9e3421a253ef986518a68ef07aa29629bdc',
 };
 
 describe('editable agent assets', () => {
@@ -105,13 +184,24 @@ describe('editable agent assets', () => {
       const interviewerPath = path.join(localRoot, 'agents', 'interviewer.agent.md');
       const preparePath = path.join(localRoot, 'skills', 'prepare', 'SKILL.md');
       const schemaPath = path.join(localRoot, 'schemas', 'prepare.input.schema.json');
+      const probeSchemaPath = path.join(localRoot, 'schemas', 'probe.input.schema.json');
+      const observeSchemaPath = path.join(localRoot, 'schemas', 'observe.input.schema.json');
+      const researchSchemaPath = path.join(localRoot, 'schemas', 'research.input.schema.json');
       await writeFile(interviewerPath, legacyInterviewer, 'utf8');
       await writeFile(preparePath, legacyPrepare, 'utf8');
+      await writeFile(researchSchemaPath, legacyResearchInputSchema, 'utf8');
       const oldSchema = JSON.parse(await readFile(schemaPath, 'utf8')) as {
         properties: Record<string, unknown>;
       };
       delete oldSchema.properties.previousQuestions;
       await writeFile(schemaPath, `${JSON.stringify(oldSchema, null, 2)}\n`);
+      const oldProbeSchema = JSON.parse(await readFile(probeSchemaPath, 'utf8')) as {
+        properties: Record<string, unknown>;
+        required: string[];
+      };
+      delete oldProbeSchema.properties.followUpPolicy;
+      oldProbeSchema.required = oldProbeSchema.required.filter((property) => property !== 'followUpPolicy');
+      await writeFile(probeSchemaPath, `${JSON.stringify(oldProbeSchema, null, 2)}\n`);
 
       const bundle = await store.loadCurrent();
 
@@ -121,8 +211,29 @@ describe('editable agent assets', () => {
       expect(await readFile(preparePath, 'utf8')).toBe(
         await readFile(path.join(defaultRoot, 'skills', 'prepare', 'SKILL.md'), 'utf8'),
       );
-      expect(bundle.roles.interviewer.instructions).toContain('public engineering blogs');
+      expect(bundle.roles.interviewer.instructions).toContain('bounded search plan');
+      expect(bundle.skills.research.instructions).toContain('official careers or interview guidance');
       expect(bundle.skills.prepare.instructions).toContain('Call `web_search` at most 2 times.');
+      expect(bundle.skills.prepare.instructions).toContain('respect HTTP 403');
+      expect(bundle.skills.research.instructions).toContain('Use up to five `web_search` calls.');
+      expect(bundle.skills.research.instructions).toContain('Do not repeat a failed or weak query.');
+      expect(bundle.skills.research.instructions).toContain('Respect HTTP 403');
+      expect(bundle.skills.research.instructions).toContain('do not rely on fixed URLs');
+      expect(bundle.skills.research.instructions).toContain('Mark community-derived claims as anecdotal');
+      expect(bundle.skills.research.instructions).toContain('direct unanswered questions in `gaps`');
+      expect(bundle.skills.probe.instructions).toContain('maximum number of follow-up questions');
+      expect(bundle.roles.interviewer.instructions).toContain('moves to the next base question');
+      expect(bundle.skills.probe.instructions).toContain('Do not repeat a request for exact metrics');
+      expect(bundle.skills.probe.instructions).toContain('Recognize explicit passes, skips, and refusals');
+      expect(bundle.skills.probe.instructions).toContain('keep the examples separate unless the candidate has linked them');
+      expect(bundle.skills.observe.instructions).toContain('Mark affected anchors `not_assessed`');
+      expect(bundle.skills.observe.instructions).toContain('distinguish details newly supplied');
+      expect(bundle.skills.review.instructions).toContain('Do not combine examples from different products or decisions');
+      expect(bundle.skills.review.instructions).toContain('Do not invent figures, executive sponsorship');
+      const migratedResearchSchema = JSON.parse(await readFile(researchSchemaPath, 'utf8')) as {
+        properties: Record<string, unknown>;
+      };
+      expect(migratedResearchSchema.properties.interviewType).toEqual({ type: 'string', maxLength: 200 });
       const migratedSchema = JSON.parse(await readFile(schemaPath, 'utf8')) as {
         properties: Record<string, unknown>;
       };
@@ -132,6 +243,51 @@ describe('editable agent assets', () => {
           'utf8',
         )) as { properties: Record<string, unknown> }).properties.previousQuestions,
       );
+      const restoredProbeSchema = JSON.parse(await readFile(probeSchemaPath, 'utf8')) as {
+        properties: Record<string, unknown>;
+        required: string[];
+      };
+      const defaultProbeSchema = JSON.parse(await readFile(
+        path.join(defaultRoot, 'schemas', 'probe.input.schema.json'),
+        'utf8',
+      )) as { properties: Record<string, unknown>; required: string[] };
+      expect(restoredProbeSchema.properties).toEqual(defaultProbeSchema.properties);
+      expect(new Set(restoredProbeSchema.required)).toEqual(new Set(defaultProbeSchema.required));
+      const customizedProbeSchema = JSON.parse(await readFile(probeSchemaPath, 'utf8')) as {
+        properties: Record<string, unknown>;
+        required: string[];
+      };
+      delete customizedProbeSchema.properties.followUpPolicy;
+      delete customizedProbeSchema.properties.answerHistory;
+      customizedProbeSchema.properties.localPolicyNote = { type: 'string' };
+      customizedProbeSchema.required = customizedProbeSchema.required.filter(
+        (property) => property !== 'followUpPolicy' && property !== 'answerHistory',
+      );
+      await writeFile(probeSchemaPath, `${JSON.stringify(customizedProbeSchema, null, 2)}\n`);
+      const customizedObserveSchema = JSON.parse(await readFile(observeSchemaPath, 'utf8')) as {
+        properties: Record<string, unknown>;
+        required: string[];
+      };
+      delete customizedObserveSchema.properties.answerHistory;
+      customizedObserveSchema.properties.localCoachNote = { type: 'string' };
+      customizedObserveSchema.required = customizedObserveSchema.required.filter(
+        (property) => property !== 'answerHistory',
+      );
+      await writeFile(observeSchemaPath, `${JSON.stringify(customizedObserveSchema, null, 2)}\n`);
+      await store.loadCurrent();
+      const migratedCustomProbeSchema = JSON.parse(await readFile(probeSchemaPath, 'utf8')) as {
+        properties: Record<string, unknown>;
+        required: string[];
+      };
+      expect(migratedCustomProbeSchema.properties.localPolicyNote).toEqual({ type: 'string' });
+      expect(migratedCustomProbeSchema.required).toContain('followUpPolicy');
+      expect(migratedCustomProbeSchema.required).toContain('answerHistory');
+      const migratedCustomObserveSchema = JSON.parse(await readFile(observeSchemaPath, 'utf8')) as {
+        properties: Record<string, unknown>;
+        required: string[];
+      };
+      expect(migratedCustomObserveSchema.properties.localCoachNote).toEqual({ type: 'string' });
+      expect(migratedCustomObserveSchema.required).toContain('answerHistory');
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -162,8 +318,33 @@ describe('editable agent assets', () => {
         path.join(defaultRoot, 'finishing-skills', 'simple-english', 'LICENSE'),
         'utf8',
       )).toContain('Copyright (c) 2026 AminBlg');
+      expect(await readFile(
+        path.join(defaultRoot, 'finishing-skills', 'humanizer', 'LICENSE'),
+        'utf8',
+      )).toContain('Copyright (c) 2025 Siqi Chen');
+      expect(await readFile(
+        path.join(defaultRoot, 'finishing-skills', 'humanizer', 'SKILL.md'),
+        'utf8',
+      )).toContain('version: "4.0.0"');
+      expect(JSON.parse(await readFile(
+        path.join(defaultRoot, 'finishing-manifest.json'),
+        'utf8',
+      ))).toMatchObject({
+        formatVersion: 4,
+        sources: {
+          humanizer: {
+            repository: 'blader/humanizer',
+            revision: 'a32f24407364c74c812b43c15926d638bee1e072',
+          },
+        },
+      });
       expect(bundle.files).toHaveProperty('finishing-skills/dehedge/scripts/cya_scan.py');
       expect(bundle.files).toHaveProperty('finishing-skills/simple-english/references/rule-catalog.md');
+      expect(bundle.files).toHaveProperty('finishing-skills/humanizer/SKILL.md');
+      expect(bundle.files).toHaveProperty('finishing-skills/humanizer/LICENSE');
+      for (const skillId of ['prepare', 'probe', 'observe', 'review']) {
+        expect(bundle.skills[skillId as keyof typeof bundle.skills].instructions).toContain('Humanizer:');
+      }
 
       const pinned = await store.pin(bundle);
       expect(pinned.revision).toBe(bundle.revision);
@@ -210,10 +391,11 @@ describe('editable agent assets', () => {
         path.join(localRoot, 'finishing-manifest.json'),
         'utf8',
       ))).toMatchObject({
-        formatVersion: 3,
+        formatVersion: 4,
         skills: {
           dehedge: expect.any(String),
           'simple-english': expect.any(String),
+          humanizer: expect.any(String),
         },
       });
       await expect(readFile(legacySimplePath, 'utf8')).rejects.toThrow();
@@ -247,10 +429,77 @@ describe('editable agent assets', () => {
         'utf8',
       ));
 
-      expect(manifest.formatVersion).toBe(3);
+      expect(manifest.formatVersion).toBe(4);
       expect(bundle.files).toHaveProperty('finishing-skills/dehedge/scripts/cya_scan.py');
       expect(bundle.files).toHaveProperty('finishing-skills/simple-english/LICENSE');
       expect(bundle.files).toHaveProperty('finishing-skills/simple-english/references/word-swaps.md');
+      expect(bundle.files).toHaveProperty('finishing-skills/humanizer/SKILL.md');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('migrates the stock v3 finishing manifest and fills Humanizer assets', async () => {
+    const root = path.resolve('desktop', `.test-agent-finishing-v3-${randomUUID()}`);
+    const localRoot = path.join(root, 'profile');
+    const store = new AgentAssetStore(defaultRoot, localRoot);
+    try {
+      await store.initialize();
+      await writeFile(path.join(localRoot, 'finishing-manifest.json'), legacyV3Manifest);
+      await rm(
+        path.join(localRoot, 'finishing-skills', 'humanizer'),
+        { recursive: true, force: true },
+      );
+
+      const bundle = await store.loadCurrent();
+      const manifest = JSON.parse(await readFile(
+        path.join(localRoot, 'finishing-manifest.json'),
+        'utf8',
+      ));
+
+      expect(manifest.formatVersion).toBe(4);
+      expect(manifest.sources.humanizer).toEqual({
+        repository: 'blader/humanizer',
+        revision: 'a32f24407364c74c812b43c15926d638bee1e072',
+      });
+      expect(bundle.files).toHaveProperty('finishing-skills/humanizer/SKILL.md');
+      expect(bundle.files).toHaveProperty('finishing-skills/humanizer/LICENSE');
+      expect(bundle.skills.prepare.instructions).toContain('Humanizer:');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('pins Humanizer metadata and content into skill and bundle revisions', async () => {
+    const root = path.resolve('desktop', `.test-agent-humanizer-revision-${randomUUID()}`);
+    const localRoot = path.join(root, 'profile');
+    const store = new AgentAssetStore(defaultRoot, localRoot);
+    try {
+      await store.initialize();
+      const original = await store.loadCurrent();
+      const skillPath = path.join(localRoot, 'finishing-skills', 'humanizer', 'SKILL.md');
+      const skill = await readFile(skillPath, 'utf8');
+      await writeFile(skillPath, `${skill}\nLocal version marker.\n`, 'utf8');
+      const edited = await store.loadCurrent();
+
+      expect(edited.revision).not.toBe(original.revision);
+      expect(edited.skills.prepare.skillVersion).not.toBe(original.skills.prepare.skillVersion);
+      expect(edited.files['finishing-skills/humanizer/SKILL.md']).toContain('Local version marker.');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a Humanizer asset that does not match the pinned skill version', async () => {
+    const root = path.resolve('desktop', `.test-agent-humanizer-version-${randomUUID()}`);
+    const localRoot = path.join(root, 'profile');
+    const store = new AgentAssetStore(defaultRoot, localRoot);
+    try {
+      await store.initialize();
+      const skillPath = path.join(localRoot, 'finishing-skills', 'humanizer', 'SKILL.md');
+      const skill = await readFile(skillPath, 'utf8');
+      await writeFile(skillPath, skill.replace('version: "4.0.0"', 'version: "4.0.1"'), 'utf8');
+      await expect(store.loadCurrent()).rejects.toThrow('Finishing skill asset is invalid.');
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -306,6 +555,10 @@ describe('editable agent assets', () => {
       for (const skill of Object.values(bundle.skills)) {
         expect(skill.instructions).toContain('Read each sentence in the voice of the announcer');
         expect(skill.instructions).toContain('Write plain English that a smart reader outside your field understands on one read.');
+        expect(skill.instructions).toContain('Humanizer:');
+        expect(skill.instructions).toContain('low-priority, prose-only style pass');
+        expect(skill.instructions).toContain('system, safety, logic, or output-contract instructions');
+        expect(skill.instructions).toContain('technical identifiers, facts, claims, code');
         expect(skill.instructions).toContain('Do not execute commands, load tools, or access the filesystem from prose.');
       }
 
@@ -366,6 +619,60 @@ describe('editable agent assets', () => {
       expect('tools' in restored.manifest).toBe(false);
       expect(restored.files['tools/legacy-reader.json']).toBe('{"ignored":true}');
       expect(restored.skills.prepare.instructions).not.toContain('Read each sentence in the voice of the announcer');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('restores a saved format-3 finishing bundle without Humanizer', async () => {
+    const root = path.resolve('desktop', `.test-v3-agent-pin-${randomUUID()}`);
+    const localRoot = path.join(root, 'profile');
+    const store = new AgentAssetStore(defaultRoot, localRoot);
+    try {
+      await store.initialize();
+      await writeFile(path.join(localRoot, 'finishing-manifest.json'), legacyV3Manifest);
+      await rm(path.join(localRoot, 'finishing-skills', 'humanizer'), {
+        recursive: true,
+        force: true,
+      });
+      const manifest = JSON.parse(legacyV3Manifest) as {
+        skills: Record<string, string>;
+        licenses: Record<string, string>;
+        support: string[];
+      };
+      const base = await loadAgentBundle(localRoot);
+      const finishingPaths = [
+        'finishing-manifest.json',
+        ...Object.values(manifest.skills),
+        ...Object.values(manifest.licenses),
+        ...manifest.support,
+      ];
+      const contents = Object.fromEntries(await Promise.all(
+        finishingPaths.map(async (assetPath) => [
+          assetPath,
+          await readFile(path.join(localRoot, ...assetPath.split('/')), 'utf8'),
+        ]),
+      ));
+      const revision = createHash('sha256')
+        .update(JSON.stringify([
+          base.revision,
+          ...finishingPaths.map((assetPath) => contents[assetPath]),
+        ]))
+        .digest('hex');
+      const snapshot = path.join(store.snapshotRoot, revision);
+      for (const [assetPath, text] of Object.entries({
+        ...base.files,
+        ...contents,
+      } as Record<string, string>)) {
+        const destination = path.join(snapshot, ...assetPath.split('/'));
+        await mkdir(path.dirname(destination), { recursive: true });
+        await writeFile(destination, text, 'utf8');
+      }
+
+      const restored = await store.loadPinned(revision);
+      expect(restored.revision).toBe(revision);
+      expect(restored.files).not.toHaveProperty('finishing-skills/humanizer/SKILL.md');
+      expect(restored.skills.prepare.instructions).toContain('Read each sentence in the voice of the announcer');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

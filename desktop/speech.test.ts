@@ -59,6 +59,15 @@ describe('desktop speech adapter', () => {
     );
   });
 
+  it('applies a faster Coach-only prosody rate without changing interviewer SSML', () => {
+    expect(buildSpeechSsml('Your choice & impact.', 'coach-voice', 'en-US', 'coach')).toBe(
+      '<speak version="1.0" xml:lang="en-US"><voice name="coach-voice"><prosody rate="115%">Your choice &amp; impact.</prosody></voice></speak>',
+    );
+    expect(buildSpeechSsml('Question text.', 'interviewer-voice', 'en-US', 'interviewer')).toBe(
+      '<speak version="1.0" xml:lang="en-US"><voice name="interviewer-voice">Question text.</voice></speak>',
+    );
+  });
+
   it('sends bounded SSML with the Speech API key and returns audio bytes', async () => {
     const audio = new Uint8Array([0x49, 0x44, 0x33, 1, 2]);
     let sdkOptions: {
@@ -68,6 +77,7 @@ describe('desktop speech adapter', () => {
       voice: string;
       locale: string;
       text: string;
+      role: 'interviewer' | 'coach';
       timeoutMs: number;
     } | undefined;
     const synthesize = vi.fn(async (options) => {
@@ -96,10 +106,29 @@ describe('desktop speech adapter', () => {
       voice: 'en-US-Harper:MAI-Voice-2.1',
       locale: 'en-US',
       text: 'Tell me about a project.',
+      role: 'interviewer',
       timeoutMs: 20_000,
     });
     expect(buildSpeechSsml(sdkOptions!.text, sdkOptions!.voice, sdkOptions!.locale))
       .toContain('<voice name="en-US-Harper:MAI-Voice-2.1">');
+  });
+
+  it('preserves Coach role through synthesis to SSML', async () => {
+    let sdkOptions: { role: 'interviewer' | 'coach' } | undefined;
+    const adapter = createSpeechAdapter({
+      env: {
+        INTERVIEW_COACH_SPEECH_ENDPOINT: 'https://eastus.tts.speech.microsoft.com',
+      },
+      apiKey: 'test-key',
+      synthesize: vi.fn(async (options) => {
+        sdkOptions = options;
+        return new Uint8Array([1]);
+      }),
+    });
+
+    await adapter.synthesize('Add one result.', 'coach');
+
+    expect(sdkOptions?.role).toBe('coach');
   });
 
   it('maps auth, throttling, network, and response-size errors without provider details', async () => {

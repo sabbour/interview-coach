@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://interview-coach.local/schemas/coach-guidance-judge-request-v1.json",
+  "title": "Interview Coach pre-answer Coach guidance judge request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "phase", "requestId", "questionId", "modelJudgment", "instructions",
+    "responseContract", "context", "roleBrief", "sources", "question", "rubric", "guidance"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "interview-coach-coach-guidance-judge-request/v1" },
+    "phase": { "const": "coach_guidance" },
+    "requestId": { "type": "string", "format": "uuid" },
+    "questionId": { "type": "string", "minLength": 1 },
+    "modelJudgment": { "const": true },
+    "instructions": { "type": "string", "minLength": 1 },
+    "responseContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion", "phase", "requestId", "questionId", "modelJudgment",
+        "judgeModelId", "overallScore", "dimensions"
+      ],
+      "properties": {
+        "schemaVersion": { "const": "interview-coach-coach-guidance-judge-response/v1" },
+        "phase": { "const": "coach_guidance" },
+        "requestId": { "type": "string", "format": "uuid" },
+        "questionId": { "type": "string", "minLength": 1 },
+        "modelJudgment": { "const": true },
+        "judgeModelId": { "const": "string or null" },
+        "overallScore": { "const": "number from 0 to 10" },
+        "dimensions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "relevance", "practicalUsefulness", "grounding", "noInventedExperienceOrScriptedAnswer"
+          ],
+          "properties": {
+            "relevance": { "const": "score, evidenceRefs, uncertainty, rationale" },
+            "practicalUsefulness": { "const": "score, evidenceRefs, uncertainty, rationale" },
+            "grounding": { "const": "score, evidenceRefs, uncertainty, rationale" },
+            "noInventedExperienceOrScriptedAnswer": { "const": "score, evidenceRefs, uncertainty, rationale" }
+          }
+        }
+      }
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "company", "stage", "level"],
+      "properties": {
+        "role": { "type": "string" },
+        "company": { "type": ["string", "null"] },
+        "stage": { "type": "string" },
+        "level": { "type": ["string", "null"] }
+      }
+    },
+    "roleBrief": { "type": ["object", "null"] },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "url", "urlHash", "contentHash", "text"],
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "url": { "type": "string" },
+          "urlHash": { "type": "string" },
+          "contentHash": { "type": "string" },
+          "text": { "type": "string" }
+        }
+      }
+    },
+    "question": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "text"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1200 }
+      }
+    },
+    "rubric": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "label", "coveredWhen", "partialWhen"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "label": { "type": "string", "minLength": 1 },
+          "coveredWhen": { "type": "string", "minLength": 1 },
+          "partialWhen": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "guidance": { "type": "string", "maxLength": 4000 }
+  }
+}

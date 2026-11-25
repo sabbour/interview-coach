@@ -1,7 +1,9 @@
 import type {
+  SpeechRole,
   SpeechStatusReply,
   SpeechSynthesizeReply,
 } from './contracts';
+import { speechRateForRole } from './contracts';
 import { MAX_SPEECH_AUDIO_BYTES, MAX_SPEECH_TEXT_LENGTH } from './contracts';
 import {
   CancellationDetails,
@@ -16,10 +18,11 @@ export const DEFAULT_SPEECH_VOICE = 'en-US-Harper:MAI-Voice-2.1';
 export const DEFAULT_COACH_SPEECH_VOICE = 'en-US-Sage:MAI-Voice-2.1';
 export const DEFAULT_SPEECH_LOCALE = 'en-US';
 const SPEECH_TIMEOUT_MS = 20_000;
+type SpeechRoleType = SpeechRole;
 
 export type SpeechAdapter = {
   status: () => SpeechStatusReply;
-  synthesize: (text: string) => Promise<SpeechSynthesizeReply>;
+  synthesize: (text: string, role?: SpeechRoleType) => Promise<SpeechSynthesizeReply>;
 };
 
 type SpeechEnvironment = Record<string, string | undefined>;
@@ -56,6 +59,7 @@ export type SpeechSdkSynthesisOptions = {
   voice: string;
   locale: string;
   text: string;
+  role: SpeechRoleType;
   timeoutMs: number;
 };
 
@@ -168,8 +172,17 @@ export function escapeXml(value: string) {
   })[character]!);
 }
 
-export function buildSpeechSsml(text: string, voice: string, locale: string) {
-  return `<speak version="1.0" xml:lang="${escapeXml(locale)}"><voice name="${escapeXml(voice)}">${escapeXml(text)}</voice></speak>`;
+export function buildSpeechSsml(
+  text: string,
+  voice: string,
+  locale: string,
+  role: SpeechRoleType = 'interviewer',
+) {
+  const escapedText = escapeXml(text);
+  const content = role === 'coach'
+    ? `<prosody rate="${Math.round(speechRateForRole(role) * 100)}%">${escapedText}</prosody>`
+    : escapedText;
+  return `<speak version="1.0" xml:lang="${escapeXml(locale)}"><voice name="${escapeXml(voice)}">${content}</voice></speak>`;
 }
 
 function fixtureWav() {
@@ -262,7 +275,7 @@ async function synthesizeWithAzureSpeechSdk(
       else resolve(audio ?? new Uint8Array());
     };
     synthesizer.speakSsmlAsync(
-      buildSpeechSsml(options.text, options.voice, options.locale),
+      buildSpeechSsml(options.text, options.voice, options.locale, options.role),
       (result) => {
         if (result.reason === ResultReason.SynthesizingAudioCompleted) {
           const audio = new Uint8Array(result.audioData);
@@ -307,7 +320,7 @@ class AzureSpeechAdapter implements SpeechAdapter {
     return speechStatus(this.config);
   }
 
-  async synthesize(text: string): Promise<SpeechSynthesizeReply> {
+  async synthesize(text: string, role: SpeechRoleType = 'interviewer'): Promise<SpeechSynthesizeReply> {
     if (!validSpeechText(text)) throw new SpeechError('invalid_request');
     if (!this.apiKey) throw new SpeechError('credentials');
 
@@ -320,6 +333,7 @@ class AzureSpeechAdapter implements SpeechAdapter {
         voice: this.config.voice,
         locale: this.config.locale,
         text,
+        role,
         timeoutMs: SPEECH_TIMEOUT_MS,
       });
     } catch (error) {

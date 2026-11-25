@@ -10,6 +10,7 @@
       "required": ["company", "role"],
       "additionalProperties": false
     },
+    "interviewType": { "type": "string", "maxLength": 200 },
     "publicLinks": {
       "type": "array",
       "items": { "type": "string", "maxLength": 2048 },

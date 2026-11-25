@@ -21,6 +21,7 @@ const activityLabels: Record<ActivityName, string> = {
   'search-files': 'Search packet',
   'find-files': 'Find packet',
   decider: 'Assess rubric coverage with decider',
+  'decision-api': 'Decision API classification',
   'skill-invocation': 'Read skill',
   thinking: 'Thinking',
   'sample-question': 'Select sample question',
@@ -42,6 +43,7 @@ const activityIcons: Record<ActivityName, 'document' | 'keyboard' | 'search' | '
   'search-files': 'search',
   'find-files': 'search',
   decider: 'wrench',
+  'decision-api': 'wrench',
   'skill-invocation': 'wrench',
   thinking: 'sparkles',
   'sample-question': 'document',
@@ -151,6 +153,16 @@ function toolPresentation(step: ActivityStep) {
   if (toolName === 'skill' || step.name === 'skill-invocation') {
     return { label: `Invoking skill '${meta?.skillName ?? 'skill'}'`, icon: 'wrench' as const };
   }
+  if (step.name === 'decision-api') {
+    const status = meta?.decisionStatus;
+    const label = status === 'called' ? 'Decision API call succeeded'
+      : status === 'cached' ? 'Decision result served from cache'
+        : status === 'not_called' ? 'Decision API not called'
+          : status === 'failed' ? 'Decision API call failed'
+            : status === 'unavailable' ? 'Decision API unavailable'
+              : 'Decision API classification';
+    return { label, icon: 'wrench' as const };
+  }
   switch (toolName) {
     case 'web_fetch':
       return { label: hideWebDetails ? 'Read public page' : `Fetching ${meta?.url ?? 'URL'}`, icon: 'globe' as const };
@@ -231,8 +243,25 @@ function ToolItem({ step }: { step: ActivityStep }) {
     ? reason
     : undefined;
   const failureLabel = step.status === 'failed'
-    ? `Failed${safeReason ? ` (${safeReason})` : ''}`
+    ? `Failed${step.name === 'decision-api' && step.meta?.decisionErrorCode
+      ? ` (${step.meta.decisionErrorCode})`
+      : safeReason ? ` (${safeReason})` : ''}`
     : undefined;
+  const decisionDetails = step.name === 'decision-api'
+    ? [
+      step.meta?.decisionSource,
+      step.meta?.decisionOperation,
+      typeof step.meta?.decisionDurationMs === 'number'
+        ? `${step.meta.decisionDurationMs.toLocaleString()} ms`
+        : null,
+      step.meta?.decisionStartedAt
+        ? `started ${new Date(step.meta.decisionStartedAt).toLocaleTimeString()}`
+        : null,
+      step.meta?.decisionEndedAt
+        ? `ended ${new Date(step.meta.decisionEndedAt).toLocaleTimeString()}`
+        : null,
+    ].filter((value): value is string => Boolean(value)).join(' · ')
+    : '';
   return (
     <li
       className={`activity-trace__tool activity-trace__tool--${step.status}`}
@@ -241,6 +270,7 @@ function ToolItem({ step }: { step: ActivityStep }) {
       <Icon name={icon} size={15} />
       <span className="activity-trace__tool-copy">
         <span className="activity-trace__tool-label">{label}</span>
+        {decisionDetails && <span className="activity-trace__tool-detail">{decisionDetails}</span>}
         {failureLabel && <span className="activity-trace__tool-failure">{failureLabel}</span>}
       </span>
     </li>

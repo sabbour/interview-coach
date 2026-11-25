@@ -4,7 +4,7 @@
   "title": "Interview Coach engine result v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "scenarioId", "backend", "status", "company", "role", "roleSentToEngine", "level", "actualLevelInput", "stage", "mode", "questionBudget", "responsePathPlan", "bundleRevision", "evidenceRevision", "sourceStatus", "sourceCount", "roleBrief", "sources", "questions", "questionLedger", "questionJudgments", "turns", "review", "coachDiagnostics", "activities", "timings", "failures", "judgment", "pendingRequestId", "updatedAt"],
+  "required": ["schemaVersion", "scenarioId", "backend", "status", "company", "role", "roleSentToEngine", "level", "actualLevelInput", "stage", "mode", "questionBudget", "responsePathPlan", "bundleRevision", "evidenceRevision", "sourceStatus", "sourceCount", "roleBrief", "sources", "questions", "questionLedger", "questionJudgments", "coachGuidance", "coachGuidanceCoverage", "turns", "review", "coachDiagnostics", "activities", "timings", "failures", "judgment", "pendingRequestId", "updatedAt"],
   "properties": {
     "schemaVersion": { "const": "interview-coach-engine-result/v1" },
     "scenarioId": { "type": "string" },
@@ -41,7 +41,8 @@
           "baseQuestionId": { "type": "string" },
           "baseIndex": { "type": "integer", "minimum": 0 },
           "completedAnswer": { "type": ["string", "null"] },
-          "turnId": { "type": ["string", "null"] }
+          "turnId": { "type": ["string", "null"] },
+          "personaTarget": { "enum": ["excellent", "adequate", "off-target"] }
         }
       }
     },
@@ -56,12 +57,102 @@
           "baseQuestionId": { "type": "string" },
           "type": { "enum": ["base", "followup"] },
           "judgment": {
-            "allOf": [
-              { "$ref": "judge-response-v1.json" },
-              { "type": "object", "properties": { "phase": { "const": "question" } } }
+            "oneOf": [
+              {
+                "allOf": [
+                  { "$ref": "judge-response-v1.json" },
+                  { "type": "object", "properties": { "phase": { "const": "question" } } }
+                ]
+              },
+              { "$ref": "judge-response-v2.schema.json" }
             ]
           }
         }
+      }
+    },
+    "coachGuidance": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["questionId", "askRequestId", "operationStatus", "guidanceText", "judgmentStatus", "judgment"],
+        "properties": {
+          "questionId": { "type": "string", "minLength": 1 },
+          "askRequestId": { "type": "string", "format": "uuid" },
+          "operationStatus": { "enum": ["pending", "completed", "unavailable"] },
+          "guidanceText": { "type": ["string", "null"], "maxLength": 4000 },
+          "judgmentStatus": { "enum": ["scored", "pending", "unavailable"] },
+          "judgment": {
+            "oneOf": [
+              { "type": "null" },
+              { "$ref": "coach-guidance-judge-response-v1.json" }
+            ]
+          }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "operationStatus": { "const": "pending" } } },
+            "then": {
+              "properties": {
+                "guidanceText": { "type": "null" },
+                "judgmentStatus": { "const": "pending" },
+                "judgment": { "type": "null" }
+              }
+            }
+          },
+          {
+            "if": { "properties": { "operationStatus": { "const": "unavailable" } } },
+            "then": {
+              "properties": {
+                "guidanceText": { "type": "null" },
+                "judgmentStatus": { "const": "unavailable" },
+                "judgment": { "type": "null" }
+              }
+            }
+          },
+          {
+            "if": { "properties": { "operationStatus": { "const": "completed" } } },
+            "then": {
+              "properties": {
+                "guidanceText": { "type": "string" },
+                "judgment": {
+                  "oneOf": [
+                    { "type": "null" },
+                    { "$ref": "coach-guidance-judge-response-v1.json" }
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "if": { "properties": { "judgmentStatus": { "const": "scored" } } },
+            "then": {
+              "properties": {
+                "operationStatus": { "const": "completed" },
+                "judgment": { "$ref": "coach-guidance-judge-response-v1.json" }
+              }
+            }
+          },
+          {
+            "if": { "properties": { "judgmentStatus": { "const": "pending" } } },
+            "then": {
+              "properties": {
+                "judgment": { "type": "null" }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "coachGuidanceCoverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eligible", "scored", "pending", "unavailable"],
+      "properties": {
+        "eligible": { "type": "integer", "minimum": 0 },
+        "scored": { "type": "integer", "minimum": 0 },
+        "pending": { "type": "integer", "minimum": 0 },
+        "unavailable": { "type": "integer", "minimum": 0 }
       }
     },
     "turns": {
@@ -71,16 +162,146 @@
         "required": ["submittedTurn", "responsePath", "probe", "coveredAnchorIds", "coachObservationStatus", "coachObservations"],
         "properties": {
           "responsePath": { "enum": ["complete", "incomplete", "vague", "irrelevant"] },
+          "personaTarget": { "enum": ["excellent", "adequate", "off-target"] },
           "coachObservationStatus": { "enum": ["completed", "timeout", "unavailable"] },
-          "coachObservations": { "type": "array" }
+          "coachObservations": { "type": "array" },
+          "decisionTrace": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "startedAt", "endedAt", "durationMs", "source", "operation", "errorCode"],
+            "properties": {
+              "status": { "enum": ["called", "cached", "not_called", "failed", "unavailable"] },
+              "startedAt": { "type": ["string", "null"], "format": "date-time" },
+              "endedAt": { "type": ["string", "null"], "format": "date-time" },
+              "durationMs": { "type": ["number", "null"], "minimum": 0 },
+              "source": { "enum": ["decision-api", "cache", null] },
+              "operation": { "enum": ["classify", null] },
+              "errorCode": {
+                "enum": [
+                  "key_required", "rate_limited", "timeout", "redirect_rejected",
+                  "provider_unavailable", "invalid_request", "invalid_response", "scope_closed", null
+                ]
+              }
+            }
+          },
+          "coachFeedbackStatus": { "enum": ["completed", "timeout", "unavailable"] },
+          "coachOperationStatus": { "enum": ["queued", "running", "completed", "failed"] },
+          "coachFeedback": {
+            "oneOf": [
+              { "type": "null" },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["strength", "improvement"],
+                "properties": {
+                  "strength": { "type": ["string", "null"] },
+                  "improvement": { "type": ["string", "null"] }
+                }
+              }
+            ]
+          },
+          "coachFeedbackJudgmentStatus": { "enum": ["scored", "pending", "unavailable"] },
+          "coachFeedbackJudgment": {
+            "oneOf": [
+              { "type": "null" },
+              { "$ref": "coach-feedback-judge-response-v1.json" }
+            ]
+          }
         }
+      }
+    },
+    "coachFeedbackCoverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eligible", "scored", "pending", "unavailable"],
+      "properties": {
+        "eligible": { "type": "integer", "minimum": 0 },
+        "scored": { "type": "integer", "minimum": 0 },
+        "pending": { "type": "integer", "minimum": 0 },
+        "unavailable": { "type": "integer", "minimum": 0 }
       }
     },
     "review": { "type": ["object", "null"] },
     "coachDiagnostics": { "type": "array" },
     "activities": { "type": "array" },
-    "timings": { "type": "array" },
+    "timings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["operation", "durationMs"],
+        "properties": {
+          "operation": { "type": "string" },
+          "durationMs": { "type": "number", "minimum": 0 },
+          "startedAt": { "type": "string", "format": "date-time" },
+          "endedAt": { "type": ["string", "null"], "format": "date-time" },
+          "elapsedMs": { "type": "number", "minimum": 0 },
+          "status": { "enum": ["running", "completed", "pending", "timed_out", "failed"] }
+        }
+      }
+    },
+    "activePhase": { "type": ["string", "null"] },
+    "activeProtocol": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["phase", "startedAt", "status"],
+          "properties": {
+            "phase": { "type": "string" },
+            "startedAt": { "type": "string", "format": "date-time" },
+            "status": { "const": "running" }
+          }
+        }
+      ]
+    },
+    "protocolOperations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["phase", "requestId", "startedAt", "endedAt", "elapsedMs", "status"],
+        "properties": {
+          "phase": { "type": "string" },
+          "requestId": { "type": "string", "format": "uuid" },
+          "startedAt": { "type": "string", "format": "date-time" },
+          "endedAt": { "type": ["string", "null"], "format": "date-time" },
+          "elapsedMs": { "type": ["number", "null"], "minimum": 0 },
+          "status": { "enum": ["running", "completed", "pending", "timed_out", "failed"] }
+        }
+      }
+    },
+    "protocolMode": { "enum": ["automatic", "manual"] },
     "failures": { "type": "array" },
+    "setupFailures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["timestamp", "scenarioId", "stage", "reason", "http", "response"],
+        "properties": {
+          "timestamp": { "type": "string", "format": "date-time" },
+          "scenarioId": { "type": "string" },
+          "operation": {
+            "enum": ["setup", "research", "prepare", "proposeProbe", "observe", "review", "discovery"]
+          },
+          "stage": { "enum": ["request", "output", "json", "schema"] },
+          "reason": {
+            "enum": [
+              "request_failed", "response_decode_failed", "transport_failed", "timeout",
+              "redirect_rejected", "credential_required", "rate_limited", "provider_unavailable",
+              "deadline", "invalid_output", "non_object", "response_incomplete", "token_limit",
+              "response_status_missing", "response_status_null", "response_not_completed",
+              "empty_output_text", "output_missing", "output_empty", "refusal",
+              "output_text_missing", "invalid_json", "invalid_schema", "contract_rejected"
+            ]
+          },
+          "http": { "type": "object" },
+          "response": { "type": "object" },
+          "transport": { "type": "object" },
+          "replyShape": { "type": "object" }
+        }
+      }
+    },
     "judgment": {
       "oneOf": [
         { "type": "null" },

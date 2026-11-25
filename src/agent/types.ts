@@ -8,6 +8,9 @@ export type AgentOperation =
 export type RoleId = "interviewer" | "coach";
 export type SkillId = "research" | "prepare" | "probe" | "observe" | "review";
 
+export const DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION = 3;
+export const MAX_FOLLOW_UPS_PER_QUESTION = 5;
+
 export type AgentErrorCode =
   | "invalid_input"
   | "invalid_output"
@@ -153,6 +156,7 @@ export interface ToolResearchRequest {
   correlation: OperationCorrelation;
   instructions: string;
   publicContext: PublicInterviewContext;
+  interviewType: string | null;
   publicLinks: readonly string[];
   privateExcerpts: readonly PrivateExcerpt[];
   evidenceRevision: string;
@@ -283,6 +287,14 @@ export interface SubmittedTurn {
   readonly rubricVersion: string;
 }
 
+export interface AnswerHistoryContext {
+  readonly baseQuestion: Readonly<{ id: string; text: string }>;
+  readonly priorTurns: readonly Readonly<{
+    question: Readonly<{ id: string; text: string }>;
+    answer: string;
+  }>[];
+}
+
 export interface CommittedAnswer {
   id: string;
   questionId: string;
@@ -294,7 +306,13 @@ export interface FollowUpPolicy {
   allowed: boolean;
   baseFollowUps: number;
   totalFollowUps: number;
+  maxFollowUpsPerQuestion?: number;
   allowedAnchorIds: readonly string[];
+}
+
+export interface ProbePolicy {
+  followUpsUsed: number;
+  maxFollowUpsPerQuestion: number;
 }
 
 export interface ProbeResult {
@@ -440,11 +458,16 @@ export interface Interviewer {
   proposeProbe(
     turn: SubmittedTurn,
     allowedAnchorIds: readonly string[],
+    policy?: ProbePolicy,
+    answerHistory?: AnswerHistoryContext,
   ): Promise<AgentOutcome<ProbeResult>>;
 }
 
 export interface Coach {
-  observe(turn: SubmittedTurn): Promise<AgentOutcome<ObserveResult>>;
+  observe(
+    turn: SubmittedTurn,
+    answerHistory?: AnswerHistoryContext,
+  ): Promise<AgentOutcome<ObserveResult>>;
   review(input: CoachReviewInput): Promise<AgentOutcome<CoachingReview>>;
 }
 

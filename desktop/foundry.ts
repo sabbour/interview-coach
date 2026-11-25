@@ -25,6 +25,7 @@ export const RESEARCH_CONTRACT_RULE = [
   'In suppliedClaims, cite only sourceId values from candidateSources, and copy each quote verbatim as a contiguous substring from that source text. When candidateSources is empty, set suppliedClaims to [].',
   'Give every claim across employerClaims, frameworkClaims, and suppliedClaims a unique id.',
   'Every entry in competencies[].claimIds must match a claim id declared in employerClaims, frameworkClaims, or suppliedClaims. When there are no claims, set claimIds to [].',
+  'When useful company or stage evidence is absent after the bounded searches, list specific unanswered questions in gaps. Do not infer or fabricate missing practices.',
   'Set every generalSuggestions[].label to "general".',
   'Set sourceStatus to "grounded" when at least one claim exists across employerClaims, frameworkClaims, or suppliedClaims; "general_only" when zero claims exist and generalSuggestions is non-empty; or "missing_sources" when both claims and generalSuggestions are empty.',
 ].join(' ');
@@ -130,10 +131,19 @@ export class FoundryResponseError extends AgentAdapterError {
     readonly requestId?: string,
     readonly providerCode?: string,
     readonly providerParam?: string,
+    retryAfterMs?: number,
   ) {
-    super(code, message, true);
+    super(code, message, true, retryAfterMs);
     this.name = 'FoundryResponseError';
   }
+}
+
+export function parseRetryAfterMs(value: string | null | undefined, now = Date.now()) {
+  if (!value?.trim()) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds * 1000);
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
 }
 
 export function adapterError(
@@ -141,9 +151,11 @@ export function adapterError(
   requestId?: string | null,
   providerCode?: string | null,
   providerParam?: string | null,
+  retryAfter?: string | null,
 ): AgentAdapterError {
   const code = providerCode || undefined;
   const param = providerParam || undefined;
+  const retryAfterMs = parseRetryAfterMs(retryAfter);
   if (status === 401 || status === 403) {
     return new FoundryResponseError(
       'credential_required',
@@ -153,9 +165,12 @@ export function adapterError(
       requestId || undefined,
       code,
       param,
+      retryAfterMs,
     );
   }
-  if (status === 429) return new AgentAdapterError('rate_limited', 'Foundry is temporarily rate limited.', true);
+  if (status === 429) {
+    return new AgentAdapterError('rate_limited', 'Foundry is temporarily rate limited.', true, retryAfterMs);
+  }
   if (status === 408 || status === 504) return new AgentAdapterError('deadline', 'Foundry request timed out.', true);
   if (status === 404) {
     return new FoundryResponseError(
@@ -166,6 +181,7 @@ export function adapterError(
       requestId || undefined,
       code,
       param,
+      retryAfterMs,
     );
   }
   if (status === 400) {
@@ -177,6 +193,7 @@ export function adapterError(
       requestId || undefined,
       code,
       param,
+      retryAfterMs,
     );
   }
   return new FoundryResponseError(
@@ -187,6 +204,7 @@ export function adapterError(
     requestId || undefined,
     code,
     param,
+    retryAfterMs,
   );
 }
 
@@ -319,7 +337,13 @@ function createFoundryRequest(options: FoundryOptions) {
         throw new AgentAdapterError('deadline', 'Foundry request timed out.', true);
       }
       if (error instanceof APIError) {
-        throw adapterError(error.status, error.requestID, error.code, error.param);
+        throw adapterError(
+          error.status,
+          error.requestID,
+          error.code,
+          error.param,
+          error.headers?.get('retry-after'),
+        );
       }
       if (error instanceof AgentAdapterError) throw error;
       throw new AgentAdapterError('provider_unavailable', 'Foundry is unavailable.', true);

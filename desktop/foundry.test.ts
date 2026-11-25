@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ResponsesRequest } from '@agent-core';
 import {
-  completedOutputText, createFoundryAdapters, normalizeFoundryEndpoint,
+  adapterError, completedOutputText, createFoundryAdapters, normalizeFoundryEndpoint,
+  parseRetryAfterMs,
   testFoundryResponsesConnection, unwrapJsonCodeFence,
 } from './foundry';
 import { setupSchema } from './setup-chat';
@@ -45,6 +46,13 @@ const request: ResponsesRequest = {
 };
 
 describe('Foundry Responses adapter', () => {
+  it('parses Retry-After seconds and dates for transient retries', () => {
+    expect(parseRetryAfterMs('1.5', 0)).toBe(1_500);
+    expect(parseRetryAfterMs('Thu, 01 Jan 1970 00:00:02 GMT', 0)).toBe(2_000);
+    expect(parseRetryAfterMs('invalid', 0)).toBeUndefined();
+    expect(adapterError(429, null, null, null, '2').retryAfterMs).toBe(2_000);
+  });
+
   it('uses non-empty top-level text, then falls back to nested message text', () => {
     const reject = vi.fn();
     expect(completedOutputText({
