@@ -10,6 +10,7 @@ import {
   assertConnectionTestRequest,
   assertCoverageReply,
   assertCoachAskReply,
+  assertCoachFeedbackReply,
   assertCoachAskRequest,
   assertCancelPrefetchReply,
   assertCancelPrefetchRequest,
@@ -319,6 +320,21 @@ describe('desktop IPC contracts', () => {
       ...probe,
       followUp: { ...probe.followUp, anchorId: 'untrusted-anchor' },
     }, turn)).toThrow();
+    const decisionRecorder = createActivityRecorder({ kind: 'turn', interviewId: turn.interviewId, turnId: turn.turnId });
+    decisionRecorder.start('tool', 'decision-api', {
+      decisionStatus: 'called',
+      decisionSource: 'decision-api',
+      decisionOperation: 'classify',
+      decisionStartedAt: '2025-01-01T00:00:00.000Z',
+      decisionEndedAt: '2025-01-01T00:00:01.000Z',
+      decisionDurationMs: 1000,
+      decisionErrorCode: null,
+    }).complete();
+    expect(() => assertSubmitTurnReply({ ...probe, activities: decisionRecorder.snapshot() }, turn)).not.toThrow();
+    expect(() => assertActivityStep({
+      ...decisionRecorder.snapshot()[0],
+      meta: { decisionSource: 'unknown-source' },
+    })).toThrow();
     expect(() => assertCoverageReply({
       key: {
         interviewId: turn.interviewId,
@@ -345,6 +361,41 @@ describe('desktop IPC contracts', () => {
       source: 'decision',
       coveredAnchorIds: ['unknown'],
     }, turn)).toThrow();
+  });
+
+  it('accepts Coach feedback only for the submitted answer', () => {
+    const feedback = {
+      key: {
+        interviewId: turn.interviewId,
+        turnId: turn.turnId,
+        answerVersion: turn.committedAnswer.version,
+        questionId: turn.question.id,
+      },
+      bundleRevision: turn.bundleRevision,
+      evidenceRevision: turn.evidenceRevision,
+      rubricVersion: turn.rubricVersion,
+      status: 'ready',
+      feedback: { strength: 'You named the result.', improvement: null },
+    } as const;
+    expect(() => assertCoachFeedbackReply(feedback, turn)).not.toThrow();
+    expect(() => assertCoachFeedbackReply({ ...feedback, status: 'unavailable', feedback: null }, turn)).not.toThrow();
+    expect(() => assertCoachFeedbackReply({
+      ...feedback,
+      key: { ...feedback.key, answerVersion: 'answer-0' },
+    }, turn)).toThrow();
+    expect(() => assertCoachFeedbackReply({
+      ...feedback,
+      key: { ...feedback.key, questionId: 'q2' },
+    }, turn)).toThrow();
+    expect(() => assertCoachFeedbackReply({
+      ...feedback,
+      feedback: { strength: null, improvement: null },
+    }, turn)).toThrow();
+    expect(() => assertCoachFeedbackReply({
+      ...feedback,
+      feedback: { strength: '   ', improvement: 'Add a number.' },
+    }, turn)).toThrow();
+    expect(() => assertCoachFeedbackReply({ ...feedback, status: 'unavailable' }, turn)).toThrow();
   });
 
   it('validates speech configuration and bounded synthesis payloads', () => {

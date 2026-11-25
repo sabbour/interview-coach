@@ -169,6 +169,24 @@ export type CoverageReply = {
   coveredAnchorIds: readonly string[];
   activities?: readonly ActivityStep[];
 };
+export type CoachFeedbackText = {
+  strength: string | null;
+  improvement: string | null;
+};
+export type CoachFeedbackReply = {
+  key: {
+    interviewId: string;
+    turnId: string;
+    answerVersion: string;
+    questionId: string;
+  };
+  bundleRevision: string;
+  evidenceRevision: string;
+  rubricVersion: string;
+} & (
+  | { status: 'ready'; feedback: CoachFeedbackText }
+  | { status: 'unavailable'; feedback: null }
+);
 export type CoachAskRequest = {
   interviewId: string;
   requestId: string;
@@ -238,7 +256,7 @@ export type SpeechStatusReply = {
   locale: string;
 };
 export type SpeechRole = 'interviewer' | 'coach';
-export const COACH_SPEECH_RATE = 1.25;
+export const COACH_SPEECH_RATE = 1.1;
 export function speechRateForRole(role: SpeechRole) {
   return role === 'coach' ? COACH_SPEECH_RATE : 1;
 }
@@ -366,6 +384,7 @@ export type InterviewCoachAPI = {
     cancelPrefetch: (request: CancelPrefetchRequest) => Promise<CancelPrefetchReply>;
     submitTurn: (request: SubmittedTurn) => Promise<ProbeReply>;
     coverage: (request: SubmittedTurn) => Promise<CoverageReply>;
+    coachFeedback: (request: SubmittedTurn) => Promise<CoachFeedbackReply>;
     askCoach: (request: CoachAskRequest) => Promise<CoachAskReply>;
     review: (request: ReviewRequest) => Promise<ReviewReply | null>;
     close: (request: CloseRequest) => Promise<CloseReply>;
@@ -455,6 +474,8 @@ function isActivityMeta(value: unknown): value is ActivityMeta | null {
     || !Object.keys(value).every((key) => [
       'sourceCount', 'coveredCount', 'totalCount', 'followUp', 'errorCode', 'failureReason', 'heading', 'body',
       'toolName', 'skillName', 'pageLabel', 'queryLabel', 'fileName',
+      'decisionStatus', 'decisionSource', 'decisionOperation', 'decisionStartedAt', 'decisionEndedAt',
+      'decisionDurationMs', 'decisionErrorCode',
     ].includes(key))) return false;
   return (value.sourceCount === undefined || (Number.isSafeInteger(value.sourceCount) && Number(value.sourceCount) >= 0 && Number(value.sourceCount) <= 10_000))
     && (value.coveredCount === undefined || (Number.isSafeInteger(value.coveredCount) && Number(value.coveredCount) >= 0 && Number(value.coveredCount) <= 10_000))
@@ -471,7 +492,20 @@ function isActivityMeta(value: unknown): value is ActivityMeta | null {
     && (value.skillName === undefined || string(value.skillName, 1, 160))
     && (value.pageLabel === undefined || isSafeActivityPageLabel(value.pageLabel))
     && (value.queryLabel === undefined || isSafeActivityQueryLabel(value.queryLabel))
-    && (value.fileName === undefined || string(value.fileName, 1, 1_000));
+    && (value.fileName === undefined || string(value.fileName, 1, 1_000))
+    && (value.decisionStatus === undefined
+      || ['called', 'cached', 'not_called', 'failed', 'unavailable'].includes(String(value.decisionStatus)))
+    && (value.decisionSource === undefined
+      || value.decisionSource === 'decision-api' || value.decisionSource === 'cache')
+    && (value.decisionOperation === undefined || value.decisionOperation === 'classify')
+    && (value.decisionStartedAt === undefined || value.decisionStartedAt === null
+      || string(value.decisionStartedAt, 1, 64))
+    && (value.decisionEndedAt === undefined || value.decisionEndedAt === null
+      || string(value.decisionEndedAt, 1, 64))
+    && (value.decisionDurationMs === undefined || value.decisionDurationMs === null
+      || (Number.isFinite(value.decisionDurationMs) && Number(value.decisionDurationMs) >= 0))
+    && (value.decisionErrorCode === undefined || value.decisionErrorCode === null
+      || (string(value.decisionErrorCode, 1, 64) && /^[a-z0-9_-]+$/i.test(value.decisionErrorCode)));
 }
 
 function isActivityStep(value: unknown): value is ActivityStep {
@@ -489,7 +523,7 @@ function isActivityStep(value: unknown): value is ActivityStep {
     || ![
       'setup-planner', 'interviewer/research', 'interviewer/prepare', 'interviewer/probe',
       'coach/observe', 'coach/review', 'coach/ask-coach',
-      'web-search', 'web-fetch', 'read-file', 'search-files', 'find-files', 'decider',
+      'web-search', 'web-fetch', 'read-file', 'search-files', 'find-files', 'decider', 'decision-api',
       'skill-invocation',
       'thinking',
       'sample-question', 'local-answer-score', 'local-review',
@@ -504,6 +538,7 @@ function isActivityStep(value: unknown): value is ActivityStep {
     || value.name === 'search-files'
     || value.name === 'find-files'
     || value.name === 'decider'
+    || value.name === 'decision-api'
     || value.name === 'skill-invocation';
   const local = value.name === 'sample-question'
     || value.name === 'local-answer-score'
@@ -1286,6 +1321,34 @@ function isCoverageReply(value: unknown, request: SubmittedTurn): value is Cover
     typeof id === 'string' && request.rubric.some((anchor) => anchor.id === id));
 }
 
+function isFeedbackLine(value: unknown) {
+  return value === null || (string(value, 1, 1_000) && value.trim().length > 0);
+}
+
+function isCoachFeedbackReply(value: unknown, request: SubmittedTurn): value is CoachFeedbackReply {
+  if (!isRecord(value)
+    || !exact(value, [
+      'key', 'bundleRevision', 'evidenceRevision', 'rubricVersion', 'status', 'feedback',
+    ])
+    || !isRecord(value.key)
+    || !exact(value.key, ['interviewId', 'turnId', 'answerVersion', 'questionId'])
+    || value.key.interviewId !== request.interviewId
+    || value.key.turnId !== request.turnId
+    || value.key.answerVersion !== request.committedAnswer.version
+    || value.key.questionId !== request.question.id
+    || value.bundleRevision !== request.bundleRevision
+    || value.evidenceRevision !== request.evidenceRevision
+    || value.rubricVersion !== request.rubricVersion) return false;
+  if (value.status === 'unavailable') return value.feedback === null;
+  const feedback = value.feedback;
+  return value.status === 'ready'
+    && isRecord(feedback)
+    && exact(feedback, ['strength', 'improvement'])
+    && isFeedbackLine(feedback.strength)
+    && isFeedbackLine(feedback.improvement)
+    && (feedback.strength !== null || feedback.improvement !== null);
+}
+
 function isReviewRequest(value: unknown): value is ReviewRequest {
   return isRecord(value)
     && exact(value, ['interviewId', 'bundleRevision', 'evidenceRevision', 'rubricVersion'])
@@ -1551,6 +1614,13 @@ export function assertSubmitTurnReply(value: unknown, request: SubmittedTurn): a
 
 export function assertCoverageReply(value: unknown, request: SubmittedTurn): asserts value is CoverageReply {
   if (!isCoverageReply(value, request)) throw new TypeError('Invalid Coach coverage response.');
+}
+
+export function assertCoachFeedbackReply(
+  value: unknown,
+  request: SubmittedTurn,
+): asserts value is CoachFeedbackReply {
+  if (!isCoachFeedbackReply(value, request)) throw new TypeError('Invalid Coach feedback response.');
 }
 
 export function assertCoachAskRequest(value: unknown): asserts value is CoachAskRequest {

@@ -17,6 +17,7 @@ import {
   assertConnectionTestReply,
   assertConnectionTestRequest,
   assertCoverageReply,
+  assertCoachFeedbackReply,
   assertCoachAskReply,
   assertCoachAskRequest,
   assertFoundryLocalModelStatusReply,
@@ -89,7 +90,12 @@ const api: InterviewCoachAPI = {
   agent: {
     onActivity: (listener) => {
       const handler = (_event: IpcRendererEvent, step: unknown) => {
-        assertActivityStep(step);
+        try {
+          assertActivityStep(step);
+        } catch {
+          // An invalid display step is dropped so that it cannot break the interview.
+          return;
+        }
         listener(step);
       };
       ipcRenderer.on('agent.activity', handler);
@@ -159,6 +165,12 @@ const api: InterviewCoachAPI = {
       assertSubmitTurnRequest(request);
       const reply: unknown = await ipcRenderer.invoke('interview.coverage', request);
       assertCoverageReply(reply, request);
+      return reply;
+    },
+    coachFeedback: async (request) => {
+      assertSubmitTurnRequest(request);
+      const reply: unknown = await ipcRenderer.invoke('interview.coachFeedback', request);
+      assertCoachFeedbackReply(reply, request);
       return reply;
     },
     askCoach: async (request) => {

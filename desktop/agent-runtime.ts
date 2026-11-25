@@ -30,6 +30,7 @@ import type { ActivityName, ActivityRecorder, ActivityRunOptions, ActivityStep }
 import type {
   CoachAskReply,
   CoachAskRequest,
+  CoachFeedbackReply,
   ProviderSettings,
 } from './contracts';
 
@@ -870,10 +871,13 @@ export class AgentRuntime {
     }
     const cacheKey = turnKey(input, 'proposeProbe');
     const fingerprint = JSON.stringify(input);
+    const withActivities = (reply: ProbeReply): ProbeReply =>
+      activities ? { ...reply, activities: activities.snapshot() } : reply;
     const previousFingerprint = session.probeFingerprints.get(cacheKey);
     if (previousFingerprint !== undefined) {
       if (previousFingerprint !== fingerprint) throw new Error('Submitted answer conflicts with a saved attempt.');
-      return session.probeReplies.get(cacheKey)!;
+      // The cache keeps the reply without activities so that a retry gets the current trace.
+      return session.probeReplies.get(cacheKey)!.then(withActivities);
     }
     const question = session.questions[session.nextQuestionIndex];
     if (!question || !isSameTurnQuestion(question, input.question, input.rubric)
@@ -884,10 +888,9 @@ export class AgentRuntime {
       throw new Error('Submitted answer is invalid or duplicated.');
     }
     session.probeFingerprints.set(cacheKey, fingerprint);
-    const result = this.performSubmitTurn(session, input, question, activities).then((reply) =>
-      activities ? { ...reply, activities: activities.snapshot() } : reply);
+    const result = this.performSubmitTurn(session, input, question, activities);
     session.probeReplies.set(cacheKey, result);
-    return result;
+    return result.then(withActivities);
   }
 
   private async performSubmitTurn(
@@ -1150,6 +1153,35 @@ export class AgentRuntime {
       return observations
         .filter(({ rating }) => rating === 'covered')
         .map(({ anchorId }) => anchorId);
+    })();
+  }
+
+  coachFeedback(input: SubmittedTurn): Promise<CoachFeedbackReply> {
+    const session = this.active.get(input.interviewId);
+    const accepted = session?.acceptedTurns.get(input.turnId);
+    if (!session || session.closed || !accepted
+      || JSON.stringify(accepted) !== JSON.stringify(input)
+      || input.bundleRevision !== session.bundle.revision
+      || input.evidenceRevision !== session.evidenceRevision
+      || input.rubricVersion !== session.rubricVersion) {
+      return Promise.reject(new Error('Coach feedback request is stale or does not match a committed turn.'));
+    }
+    const pending = session.pendingCoach.get(input.turnId);
+    return (async () => {
+      if (pending) await pending;
+      const feedback = coachFeedbackText(session.coachFeedback.get(input.turnId));
+      return {
+        key: {
+          interviewId: input.interviewId,
+          turnId: input.turnId,
+          answerVersion: input.committedAnswer.version,
+          questionId: input.question.id,
+        },
+        bundleRevision: input.bundleRevision,
+        evidenceRevision: input.evidenceRevision,
+        rubricVersion: input.rubricVersion,
+        ...(feedback ? { status: 'ready', feedback } : { status: 'unavailable', feedback: null }),
+      };
     })();
   }
 
@@ -1472,4 +1504,10 @@ export class AgentRuntime {
 
 function turnKeyRevision(turn: SubmittedTurn) {
   return turn.bundleRevision;
+}
+
+function coachFeedbackText(feedback: ObserveResult['feedback'] | undefined) {
+  const strength = feedback?.strength?.trim().slice(0, 1000) || null;
+  const improvement = feedback?.improvement?.trim().slice(0, 1000) || null;
+  return strength || improvement ? { strength, improvement } : null;
 }

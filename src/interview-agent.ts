@@ -1,4 +1,5 @@
 import type {
+  CoachFeedbackReply,
   CoverageReply,
   ProbeReply,
   PracticeQuestion,
@@ -8,8 +9,7 @@ import type {
 import type { InterviewSession } from './attempts';
 import { QUESTIONS, type Question } from './data';
 
-const FEEDBACK_PROMPT = 'Use the answer guide to structure your next response.';
-
+// Desktop feedback comes only from Coach for each committed answer.
 export function practiceQuestionToApp(question: PracticeQuestion, index: number): Question {
   const sample = QUESTIONS[index];
   return {
@@ -21,9 +21,8 @@ export function practiceQuestionToApp(question: PracticeQuestion, index: number)
       keywords: anchor.coveredWhen.split(/\s*(?:\||;|,)\s*/).map((item) => item.trim()).filter(Boolean),
       tip: anchor.partialWhen,
     })),
-    feedback: FEEDBACK_PROMPT,
+    feedback: '',
     audio: sample?.audio,
-    feedbackAudio: sample?.feedbackAudio,
     rubricAnchors: question.anchors,
     agentQuestion: question,
   };
@@ -94,7 +93,7 @@ export function probeQuestion(
     id: `followup-${turnId}`,
     text: reply.followUp.text,
     points: [{ ...point, keywords: [...point.keywords] }],
-    feedback: FEEDBACK_PROMPT,
+    feedback: '',
     rubricAnchors: [anchor],
     agentQuestion: rubricQuestion.agentQuestion
       ? {
@@ -135,6 +134,48 @@ export function applyCoachCoverage(session: InterviewSession, reply: ReviewReply
     }
   }
   return { ...session, answers };
+}
+
+export function applyCoachFeedbackReply(
+  session: InterviewSession,
+  reply: CoachFeedbackReply,
+): InterviewSession {
+  if (reply.key.interviewId !== session.id
+    || reply.bundleRevision !== session.bundleRevision
+    || reply.evidenceRevision !== session.evidenceRevision
+    || reply.rubricVersion !== session.rubricVersion) return session;
+  const answer = session.answers[reply.key.questionId];
+  if (!answer
+    || answer.turnId !== reply.key.turnId
+    || answer.answerRevision !== reply.key.answerVersion) return session;
+  const next = reply.status === 'ready'
+    ? {
+        ...answer,
+        coachFeedbackStatus: 'ready' as const,
+        coachFeedback: { ...reply.feedback },
+      }
+    : { ...answer, coachFeedbackStatus: 'unavailable' as const, coachFeedback: undefined };
+  return { ...session, answers: { ...session.answers, [reply.key.questionId]: next } };
+}
+
+export function markCoachFeedbackUnavailable(
+  session: InterviewSession,
+  questionId: string,
+  turnId: string,
+  answerVersion: string,
+): InterviewSession {
+  const answer = session.answers[questionId];
+  if (!answer
+    || answer.turnId !== turnId
+    || answer.answerRevision !== answerVersion
+    || answer.coachFeedbackStatus === 'ready') return session;
+  return {
+    ...session,
+    answers: {
+      ...session.answers,
+      [questionId]: { ...answer, coachFeedbackStatus: 'unavailable', coachFeedback: undefined },
+    },
+  };
 }
 
 export function applyCoverageReply(session: InterviewSession, reply: CoverageReply): InterviewSession {

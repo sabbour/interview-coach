@@ -8,6 +8,8 @@ vi.mock('electron', () => ({
   },
   ipcRenderer: {
     invoke: vi.fn(),
+    on: vi.fn(),
+    removeListener: vi.fn(),
     postMessage: vi.fn((_channel: string, _message: unknown, ports: any[]) => {
       const port = ports[0];
       port.onmessage = ({ data }: MessageEvent<unknown>) => {
@@ -30,6 +32,7 @@ vi.mock('electron', () => ({
 
 import './preload';
 import { ipcRenderer } from 'electron';
+import { createActivityRecorder } from './activity';
 
 it('passes sanitized setup errors through the validated bridge', async () => {
   const request = {
@@ -55,4 +58,46 @@ it('sends the last pushed PCM sequence with finish', async () => {
   expect(result.text).toBe('Fixture transcript.');
   expect(state.messages.map((message) => message.type)).toEqual(['frame', 'frame', 'finish']);
   expect(state.messages[2]).toEqual({ type: 'finish', lastSequence: 1 });
+});
+
+it('drops an invalid activity step without stopping later steps', () => {
+  const listener = vi.fn();
+  const unsubscribe = state.api.agent.onActivity(listener);
+  const handler = vi.mocked(ipcRenderer.on).mock.calls.at(-1)![1] as (event: unknown, step: unknown) => void;
+  const step = createActivityRecorder({ kind: 'turn', interviewId: 'interview-1', turnId: 'turn-1' })
+    .start('tool', 'decision-api', { decisionStatus: 'called' })
+    .complete();
+
+  expect(() => handler({}, { ...step, name: 'unknown-step' })).not.toThrow();
+  handler({}, step);
+
+  expect(listener).toHaveBeenCalledTimes(1);
+  expect(listener).toHaveBeenCalledWith(step);
+  unsubscribe();
+  expect(ipcRenderer.removeListener).toHaveBeenCalledWith('agent.activity', handler);
+});
+
+it('rejects Coach feedback for another answer', async () => {
+  const request = {
+    interviewId: 'interview-1',
+    turnId: 'turn-1',
+    question: { id: 'q1', text: 'Tell me about a project.' },
+    rubric: [{ id: 'impact', label: 'Impact', coveredWhen: 'result', partialWhen: 'some result' }],
+    committedAnswer: { version: 'answer-1', text: 'The result was measurable.' },
+    evidenceRevision: `sha256:${'b'.repeat(64)}`,
+    bundleRevision: 'a'.repeat(64),
+    rubricVersion: 'rubric-v1',
+  };
+  const reply = {
+    key: { interviewId: 'interview-1', turnId: 'turn-1', answerVersion: 'answer-1', questionId: 'q1' },
+    bundleRevision: request.bundleRevision,
+    evidenceRevision: request.evidenceRevision,
+    rubricVersion: request.rubricVersion,
+    status: 'ready',
+    feedback: { strength: 'You named the result.', improvement: null },
+  };
+  vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce(reply);
+  await expect(state.api.interview.coachFeedback(request)).resolves.toEqual(reply);
+  vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce({ ...reply, key: { ...reply.key, answerVersion: 'answer-0' } });
+  await expect(state.api.interview.coachFeedback(request)).rejects.toThrow('Invalid Coach feedback response.');
 });

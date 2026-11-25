@@ -623,6 +623,7 @@ describe('agent runtime acceptance', () => {
         observations: [],
         feedback: null,
       }]);
+      await expect(runtime.coachFeedback(turn)).resolves.toMatchObject({ status: 'unavailable', feedback: null });
       expect(JSON.stringify(diagnostics)).not.toContain('private candidate answer');
       expect(JSON.stringify(diagnostics)).not.toContain(turn.committedAnswer.text);
     } finally {
@@ -1188,6 +1189,58 @@ describe('agent runtime acceptance', () => {
         ...turn,
         committedAnswer: { ...turn.committedAnswer, text: 'A conflicting answer.' },
       })).rejects.toThrow('conflicts');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('gives a submit retry the cached probe with its own activity trace', async () => {
+    const { root, runtime } = await setupRuntime();
+    try {
+      const prepared = await runtime.prepare(request('retry-trace', 1));
+      const turn = submittedTurn(prepared, 0, 'retry-trace-turn', 'retry-trace-answer');
+      const target = { kind: 'turn' as const, interviewId: prepared.interviewId, turnId: turn.turnId };
+      const firstActivities = createActivityRecorder(target);
+      const first = await runtime.submitTurn(turn, firstActivities);
+      const retryActivities = createActivityRecorder(target);
+      const retry = await runtime.submitTurn(turn, retryActivities);
+
+      expect(first.activities?.length).toBeGreaterThan(0);
+      expect(retry.activities).toEqual(retryActivities.snapshot());
+      expect(retry.activities).not.toEqual(first.activities);
+      const { activities: _first, ...firstProbe } = first;
+      const { activities: _retry, ...retryProbe } = retry;
+      expect(retryProbe).toEqual(firstProbe);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('returns Coach feedback only for the committed answer', async () => {
+    const { root, runtime } = await setupRuntime();
+    try {
+      const prepared = await runtime.prepare(request('coach-feedback', 1));
+      const turn = submittedTurn(prepared, 0, 'feedback-turn', 'feedback-answer');
+      await expect(runtime.coachFeedback(turn)).rejects.toThrow('stale');
+      await runtime.submitTurn(turn);
+
+      await expect(runtime.coachFeedback(turn)).resolves.toEqual({
+        key: {
+          interviewId: prepared.interviewId,
+          turnId: turn.turnId,
+          answerVersion: turn.committedAnswer.version,
+          questionId: turn.question.id,
+        },
+        bundleRevision: prepared.bundleRevision,
+        evidenceRevision: prepared.evidenceRevision,
+        rubricVersion: prepared.rubricVersion,
+        status: 'ready',
+        feedback: { strength: 'The answer includes a specific detail.', improvement: null },
+      });
+      await expect(runtime.coachFeedback({
+        ...turn,
+        committedAnswer: { ...turn.committedAnswer, version: 'other-answer' },
+      })).rejects.toThrow('stale');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -4,7 +4,9 @@ import { createSession, DEFAULT_SETTINGS } from './attempts';
 import { QUESTIONS } from './data';
 import {
   applyCoachCoverage,
+  applyCoachFeedbackReply,
   applyCoverageReply,
+  markCoachFeedbackUnavailable,
   practiceQuestionToApp,
   probeQuestion,
   submittedTurn,
@@ -229,5 +231,53 @@ describe('Electron interview mapping', () => {
       }],
     };
     expect(applyCoachCoverage(covered, coachReview).answers['prepared-1'].covered).toEqual(['decision']);
+  });
+
+  it('keeps answer guide text out of desktop feedback', () => {
+    const question = activeSession().questions[0];
+    expect(question.feedback).toBe('');
+    expect(question.feedbackAudio).toBeUndefined();
+  });
+
+  it('applies Coach feedback only to the matching answer and question', () => {
+    const session = activeSession();
+    const answered = {
+      ...session,
+      answers: {
+        'prepared-1': {
+          answer: 'I reduced the rollout risk.',
+          covered: [],
+          turnId: 'turn-1',
+          answerRevision: 'answer-1',
+          coachFeedbackStatus: 'pending' as const,
+        },
+      },
+    };
+    const reply = {
+      key: { interviewId: session.id, turnId: 'turn-1', answerVersion: 'answer-1', questionId: 'prepared-1' },
+      bundleRevision: session.bundleRevision!,
+      evidenceRevision: session.evidenceRevision!,
+      rubricVersion: session.rubricVersion!,
+      status: 'ready' as const,
+      feedback: { strength: 'You named the risk.', improvement: 'Add the result.' },
+    };
+
+    const ready = applyCoachFeedbackReply(answered, reply);
+    expect(ready.answers['prepared-1']).toMatchObject({
+      coachFeedbackStatus: 'ready',
+      coachFeedback: reply.feedback,
+    });
+    expect(applyCoachFeedbackReply(answered, { ...reply, key: { ...reply.key, answerVersion: 'answer-0' } }))
+      .toBe(answered);
+    expect(applyCoachFeedbackReply(answered, { ...reply, key: { ...reply.key, questionId: 'other' } }))
+      .toBe(answered);
+    expect(applyCoachFeedbackReply(answered, { ...reply, rubricVersion: 'old' })).toBe(answered);
+    expect(applyCoachFeedbackReply(answered, { ...reply, status: 'unavailable', feedback: null })
+      .answers['prepared-1'].coachFeedbackStatus).toBe('unavailable');
+
+    expect(markCoachFeedbackUnavailable(answered, 'prepared-1', 'turn-1', 'answer-1')
+      .answers['prepared-1'].coachFeedbackStatus).toBe('unavailable');
+    expect(markCoachFeedbackUnavailable(answered, 'prepared-1', 'turn-1', 'answer-0')).toBe(answered);
+    expect(markCoachFeedbackUnavailable(ready, 'prepared-1', 'turn-1', 'answer-1')).toBe(ready);
   });
 });

@@ -219,9 +219,13 @@ export function createActivityRecorder(
     scopeId,
     start,
     run,
-    snapshot: () => steps.map((step) => ({ ...step, target: { ...step.target }, meta: step.meta && { ...step.meta } })),
+    snapshot: () => steps.slice(-MAX_SNAPSHOT_STEPS)
+      .map((step) => ({ ...step, target: { ...step.target }, meta: step.meta && { ...step.meta } })),
   };
 }
+
+// Matches the IPC contract limit so that a long turn cannot make its reply invalid.
+const MAX_SNAPSHOT_STEPS = 100;
 
 export function runDeciderActivity<T>(
   activities: ActivityRecorder,

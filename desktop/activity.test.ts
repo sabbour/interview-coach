@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createActivityRecorder, runDeciderActivity } from './activity';
 import { activityPageLabel } from './activity-labels';
+import { isActivitySteps } from './contracts';
 
 const target = { kind: 'turn' as const, interviewId: 'interview-1', turnId: 'turn-1' };
 
@@ -90,6 +91,15 @@ describe('activity recorder', () => {
       name: 'sample-question',
       status: 'completed',
     });
+  });
+
+  it('keeps a long trace within the IPC limit', () => {
+    const recorder = createActivityRecorder({ kind: 'turn', interviewId: 'interview-4', turnId: 'turn-1' });
+    for (let index = 0; index < 120; index += 1) recorder.start('tool', 'decision-api').complete();
+    const steps = recorder.snapshot();
+    expect(steps).toHaveLength(100);
+    expect(steps.at(-1)?.seq).toBeGreaterThan(steps[0].seq);
+    expect(isActivitySteps(steps)).toBe(true);
   });
 
   it('keeps preparation activity metadata safe before emitting it', () => {

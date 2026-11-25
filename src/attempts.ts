@@ -18,6 +18,8 @@ export type AnswerResult = {
   turnId?: string;
   answerRevision?: string;
   coverageStatus?: 'pending' | 'decision' | 'coach' | 'unavailable';
+  coachFeedbackStatus?: 'pending' | 'ready' | 'unavailable';
+  coachFeedback?: { strength: string | null; improvement: string | null };
 };
 
 export type Character = 'supportive' | 'neutral' | 'challenging';

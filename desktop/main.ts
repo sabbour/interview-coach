@@ -32,6 +32,7 @@ import {
   assertConnectionTestReply,
   assertConnectionTestRequest,
   assertCoverageReply,
+  assertCoachFeedbackReply,
   assertCoachAskReply,
   assertCoachAskRequest,
   assertFoundryLocalModelStatusReply,
@@ -90,6 +91,7 @@ import {
   assertSetupResult,
 } from './setup-chat';
 import { createActivityRecorder, runDeciderActivity, type ActivityTarget } from './activity';
+import { replyWithValidActivities, submitTurnFailureReason } from './ipc-replies';
 import { createSpeechAdapter, speechErrorMessage } from './speech';
 import { SpeechCaptureManager, fixtureStreamFactory, foundryLocalStreamFactory } from './speech-recognition';
 import { FoundryLocalSpeech, readPcm16Wav, runFoundryLocalSpike } from './foundry-local';
@@ -731,9 +733,9 @@ function registerIpcHandlers() {
     try {
       const activities = activitiesForTurn(request.interviewId, request.turnId);
       const reply = await agentRuntime.submitTurn(request, activities);
-      assertSubmitTurnReply(reply, request);
-      return reply;
-    } catch {
+      return replyWithValidActivities(reply, (value) => assertSubmitTurnReply(value, request), 'submitTurn');
+    } catch (error) {
+      console.warn(`Interview submitTurn failed: ${submitTurnFailureReason(error)}.`);
       throw new Error('The answer was saved, but the interviewer could not prepare a follow-up.');
     }
   });
@@ -764,8 +766,7 @@ function registerIpcHandlers() {
         coveredAnchorIds: validated.anchors.slice(0, 1).map(({ id }) => id),
         activities: activities.snapshot(),
       };
-      assertCoverageReply(reply, request);
-      return reply;
+      return replyWithValidActivities(reply, (value) => assertCoverageReply(value, request), 'coverage');
     }
     if (connection?.coverageEnabled && connection.key && connection.endpoint && connection.deployment) {
       const decisionKey = connection.key;
@@ -787,8 +788,7 @@ function registerIpcHandlers() {
           coveredAnchorIds: result.coveredAnchorIds,
           activities: activities.snapshot(),
         };
-        assertCoverageReply(reply, request);
-        return reply;
+        return replyWithValidActivities(reply, (value) => assertCoverageReply(value, request), 'coverage');
       } catch {
         // Coach observation is the evidence-backed fallback.
       }
@@ -801,8 +801,19 @@ function registerIpcHandlers() {
       coveredAnchorIds: coveredAnchorIds ?? [],
       activities: activities.snapshot(),
     };
-    assertCoverageReply(reply, request);
-    return reply;
+    return replyWithValidActivities(reply, (value) => assertCoverageReply(value, request), 'coverage');
+  });
+
+  ipcMain.handle('interview.coachFeedback', async (event, request: unknown) => {
+    requireTrustedFrame(event);
+    assertSubmitTurnRequest(request);
+    try {
+      const reply = await agentRuntime.coachFeedback(request);
+      assertCoachFeedbackReply(reply, request);
+      return reply;
+    } catch {
+      throw new Error('Coach feedback is unavailable for this answer.');
+    }
   });
 
   ipcMain.handle('interview.askCoach', async (event, request: unknown) => {
@@ -1318,7 +1329,7 @@ async function runVerificationScreenshots(window: BrowserWindow) {
     );
     await waitFor(() => {
       const status = document.querySelector('.coach-evaluation [role="status"]')?.textContent ?? '';
-      return status.includes('Coach evaluated your response')
+      return status.includes('Coach evaluated your last answer')
         && document.querySelectorAll('.coach-evaluation .activity-trace__step').length > 0;
     }, 'Coach evaluation activity');
     recipient.click();
@@ -2263,9 +2274,35 @@ async function runSmoke(window: BrowserWindow) {
     if (document.querySelector('.answer-composer .primary-button')?.textContent?.trim() !== 'Submit answer') {
       throw new Error('The unsaved Interviewer answer button has the wrong label.');
     }
-    if (!slowProbeMode && document.querySelector('.feedback-cue button')) {
+    if (!slowProbeMode && document.querySelector('.feedback-actions button')) {
       throw new Error('Feedback action was visible before the answer was sent.');
     }
+    const coachTurnsBeforeApproach = document.querySelectorAll('.coach-thread-turn').length;
+    const approachButton = document.querySelector('.coach-approach button');
+    if (!(approachButton instanceof HTMLButtonElement) || approachButton.textContent?.trim() !== 'Hear approach') {
+      throw new Error('The Hear approach action is missing.');
+    }
+    approachButton.click();
+    await waitFor(
+      () => document.querySelectorAll('.coach-thread-turn').length === coachTurnsBeforeApproach + 2
+        && document.querySelector('.coach-approach button')?.textContent?.trim() === 'Hear approach',
+      'Coach approach reply',
+    );
+    const approachTurns = Array.from(document.querySelectorAll('.coach-thread-turn'));
+    if (!approachTurns.at(-2)?.textContent?.includes('How should I approach my answer to this question?')
+      || recipientToggle.textContent?.trim() !== 'To: Interviewer'
+      || document.getElementById('answer-draft')?.value !== capturedInterviewDraft) {
+      throw new Error('Hear approach changed the recipient, the draft, or the Coach conversation.');
+    }
+    await waitFor(
+      () => document.querySelector('.coach-thread-turn:last-child button')?.textContent?.includes('Stop reply'),
+      'Coach approach autoplay',
+    );
+    document.querySelector('.coach-thread-turn:last-child button')?.click();
+    await waitFor(
+      () => document.querySelector('.coach-thread-turn:last-child button')?.textContent?.includes('Hear reply'),
+      'Coach approach playback cancellation',
+    );
     const firstSendButton = document.querySelector('.answer-composer .primary-button');
     const firstSendStartedAt = performance.now();
     const firstQuestion = document.querySelector('#question-title')?.textContent?.trim();
@@ -2300,8 +2337,13 @@ async function runSmoke(window: BrowserWindow) {
       await waitFor(() => {
         const status = document.querySelector('.coach-evaluation [role="status"]')?.textContent ?? '';
         const steps = document.querySelectorAll('.coach-evaluation .activity-trace__step');
-        return status.includes('Coach evaluated your response') && steps.length > 0;
+        return status.includes('Coach evaluated your last answer') && steps.length > 0;
       }, 'Coach evaluation activity');
+      const feedbackText = document.querySelector('.coach-evaluation .coach-feedback')?.textContent ?? '';
+      if (!/The answer includes a specific detail\\.|Add one specific example from your experience\\./.test(feedbackText)
+        || /Use the answer guide/i.test(document.querySelector('.answer-content')?.textContent ?? '')) {
+        throw new Error('Coach feedback was missing or generic: ' + feedbackText);
+      }
       await waitFor(() => document.querySelector('.portrait-wrap--speaking'), 'automatic follow-up playback');
     }
     if (slowProbeMode) {
@@ -2338,7 +2380,7 @@ async function runSmoke(window: BrowserWindow) {
     await waitFor(() => document.querySelector('#question-title')?.textContent?.trim() === 'What did you decide, and why?', 'Interviewer probe');
     await waitFor(() => {
       const status = document.querySelector('.coach-evaluation [role="status"]')?.textContent ?? '';
-      return status.includes('Coach evaluated your response')
+      return status.includes('Coach evaluated your last answer')
         && document.querySelectorAll('.coach-evaluation .activity-trace__step').length > 0;
     }, 'Coach evaluation activity');
     await waitFor(() => document.querySelector('.portrait-wrap--speaking'), 'next question autoplay');

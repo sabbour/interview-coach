@@ -1409,6 +1409,37 @@ button:disabled {
   margin: 8px 0 14px;
 }
 
+.coach-feedback {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0 0;
+}
+
+.coach-feedback > div {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--divider);
+}
+
+.coach-feedback dt {
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.coach-feedback dd {
+  max-width: 65ch;
+  margin: 0;
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.coach-feedback-play {
+  margin-top: 12px;
+}
+
 .answer-points {
   display: grid;
   gap: 0;
@@ -1598,6 +1629,25 @@ button:disabled {
 .feedback-actions button {
   flex: 0 0 auto;
   white-space: nowrap;
+}
+
+.coach-approach {
+  display: flex;
+  grid-column: 1 / -1;
+  justify-content: flex-end;
+}
+
+.coach-approach button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.coach-audio-note {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.45;
 }
 
 .feedback-queued {
@@ -2958,6 +3008,16 @@ button:disabled {
 
   .feedback-actions {
     width: 100%;
+  }
+
+  .coach-approach {
+    grid-column: auto;
+    width: 100%;
+  }
+
+  .coach-feedback > div {
+    grid-template-columns: 1fr;
+    gap: 4px;
   }
 
   .answer-compose-wrap {
