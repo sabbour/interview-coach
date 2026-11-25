@@ -25,16 +25,13 @@ import {
 } from './copilot-sdk';
 
 describe('Copilot SDK helpers and transport invariants', () => {
-  it('exposes web_search only during prepare and caps each turn at two calls', async () => {
+  it('keeps web search out of question preparation and other structured operations', async () => {
     const userDataPath = path.resolve('desktop', `.test-prepare-search-${randomUUID()}`);
     const runtime = new CopilotSdkRuntime({ userDataPath });
     const internals = runtime as unknown as {
       ensureClient: () => Promise<unknown>;
       runStructuredOperation: (input: never, options: never) => Promise<unknown>;
     };
-    let responseStatus = 200;
-    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
-      new Response(JSON.stringify({ output: [] }), { status: responseStatus }));
     let sessionConfig: SessionConfig | undefined;
     const client = {
       createSession: vi.fn(async (config: SessionConfig) => {
@@ -48,7 +45,6 @@ describe('Copilot SDK helpers and transport invariants', () => {
       endpoint: 'https://resource.services.ai.azure.com/openai/v1',
       deployment: 'model',
       apiKey: 'key',
-      fetch,
       searchContext: {
         company: 'Not specified',
         role: 'Platform Engineer',
@@ -78,47 +74,14 @@ describe('Copilot SDK helpers and transport invariants', () => {
       const prepared = await run('prepare');
       const searchTool = prepared?.tools?.find(({ name }) => name === 'web_search');
       const fetchTool = prepared?.tools?.find(({ name }) => name === 'web_fetch');
-      expect(searchTool).toBeDefined();
-      expect(fetchTool?.overridesBuiltInTool).toBe(true);
-      expect(JSON.stringify(prepared?.systemMessage)).toContain('Call `web_search` at most twice.');
+      expect(searchTool).toBeUndefined();
+      expect(fetchTool).toBeUndefined();
+      expect(JSON.stringify(prepared?.systemMessage)).toContain(
+        'Do not search or fetch public pages during question preparation.',
+      );
       expect(JSON.stringify(prepared?.systemMessage)).toContain(
         '`dehedge`, `simple-english`, `humanizer`, and `prepare` skills in parallel',
       );
-      const invoke = searchTool?.handler;
-      if (!invoke) throw new Error('Prepare did not register web_search.');
-      expect(searchTool?.description).toContain('after weak, empty, or failed results');
-      const emptyQuery = await invoke(
-        { query: '   ' },
-        { signal: new AbortController().signal } as never,
-      );
-      expect(emptyQuery).toMatchObject({ resultType: 'failure', error: 'invalid_query' });
-      expect(fetch).not.toHaveBeenCalled();
-      const privatePacketQuery = `Acme Platform Engineer System design proprietary. ${'candidate details '.repeat(20)}`;
-      const privatePacketSearch = await invoke(
-        { query: privatePacketQuery },
-        { signal: new AbortController().signal } as never,
-      );
-      expect(privatePacketSearch).toMatchObject({
-        resultType: 'failure',
-        error: 'private_data_query',
-      });
-      expect(fetch).not.toHaveBeenCalled();
-      const args = { query: 'Platform Engineer Node.js System design interview process' };
-      responseStatus = 400;
-      const unavailable = await invoke(args, { signal: new AbortController().signal } as never);
-      expect(unavailable).toMatchObject({
-        resultType: 'failure',
-        error: 'search_unavailable_http_400',
-        textResultForLlm: 'This web_search attempt failed or timed out. Use a remaining attempt with a different query or scope; do not treat the failure as evidence.',
-      });
-      responseStatus = 200;
-      await invoke(args, { signal: new AbortController().signal } as never);
-      const capped = await invoke(args, { signal: new AbortController().signal } as never);
-      expect(capped).toMatchObject({
-        resultType: 'failure',
-        error: 'search_limit_reached',
-      });
-      expect(fetch).toHaveBeenCalledTimes(2);
 
       const probe = await run('proposeProbe');
       expect(probe?.tools?.some(({ name }) => name === 'web_search')).toBe(false);

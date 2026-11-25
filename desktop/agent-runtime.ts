@@ -239,6 +239,8 @@ function normalizedResearchInput(request: PrepareRequest) {
     company: normalize(request.publicContext.company),
     role: normalize(request.publicContext.role),
     interviewType: normalize(request.interviewType),
+    responsesEndpoint: request.providerSettings.responsesEndpoint.trim().replace(/\/+$/, ''),
+    responsesDeployment: request.providerSettings.responsesDeployment.trim(),
     publicLinks,
     privateExcerpts: request.privateExcerpts.map(({ id, label, locator, text }) => ({
       id,

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AgentAdapterError, type ResponsesAdapter, type ResponsesRequest, type SubmittedTurn } from '@agent-core';
 import { AgentAssetStore } from './agent-assets';
 import { AgentRuntime } from './agent-runtime';
@@ -110,6 +110,44 @@ async function setupRuntime(options: {
   };
 }
 
+function setupResearchRequest(interviewId: string, setupConversationId: string) {
+  return {
+    ...request(interviewId),
+    setupConversationId,
+    publicLinks: [{ url: 'https://careers.example.com/role' }],
+    privateExcerpts: [{ id: 'packet-1', label: 'Role notes', locator: 'Role notes', text: 'Role notes.' }],
+  };
+}
+
+async function setupResearchRuntime(
+  name: string,
+  beforeResearch?: (call: number) => void | Promise<void>,
+) {
+  const root = path.resolve('desktop', `.test-setup-research-${name}-${randomUUID()}`);
+  const store = new AgentAssetStore(defaultRoot, path.join(root, 'profile'));
+  await store.initialize();
+  const fixture = createFixtureResponsesAdapter();
+  let researchCalls = 0;
+  const adapters = {
+    ...createFixtureAgentAdapters(),
+    responses: {
+      create: async (input: ResponsesRequest) => {
+        if (input.operation === 'research') {
+          researchCalls += 1;
+          await beforeResearch?.(researchCalls);
+        }
+        return fixture.create(input);
+      },
+    },
+  };
+  return {
+    root,
+    adapters,
+    runtime: new AgentRuntime(store, adapters, 'fixture'),
+    researchCalls: () => researchCalls,
+  };
+}
+
 describe('agent runtime acceptance', () => {
   it('prewarms setup research, reuses it for prepare, and invalidates by fingerprint or clear', async () => {
     const root = path.resolve('desktop', `.test-setup-research-cache-${randomUUID()}`);
@@ -138,8 +176,15 @@ describe('agent runtime acceptance', () => {
     try {
       await runtime.prewarmSetupResearch(preparedRequest, adapters);
       expect(researchCalls).toBe(1);
-      await runtime.prepare(preparedRequest);
+      const startActivities = createActivityRecorder({ kind: 'prepare', interviewId: 'interview-reuse' });
+      const started = await runtime.prepare({
+        ...preparedRequest,
+        publicContext: { ...preparedRequest.publicContext, role: 'Product  Manager' },
+        publicLinks: [{ url: 'https://careers.example.com/role#apply' }],
+      }, startActivities);
       expect(researchCalls).toBe(1);
+      expect(started.questions).toHaveLength(1);
+      expect(startActivities.snapshot().map(({ name }) => name)).not.toContain('interviewer/research');
 
       await runtime.prewarmSetupResearch({
         ...preparedRequest,
@@ -152,6 +197,89 @@ describe('agent runtime acceptance', () => {
       expect(researchCalls).toBe(3);
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('runs fresh setup research at Start practice when a research input changes', async () => {
+    const harness = await setupResearchRuntime('change');
+    const base = {
+      ...setupResearchRequest('start-base', 'setup-change'),
+      providerSettings: {
+        ...providerSettings,
+        responsesEndpoint: 'https://one.services.ai.azure.com',
+        responsesDeployment: 'model-a',
+      },
+    };
+    const changes: Record<string, Partial<typeof base>> = {
+      company: { publicContext: { ...base.publicContext, company: 'Other Co' } },
+      role: { publicContext: { ...base.publicContext, role: 'Platform engineer' } },
+      interviewType: { interviewType: 'Technical interview' },
+      links: { publicLinks: [{ url: 'https://careers.example.com/other-role' }] },
+      excerpts: { privateExcerpts: [{ ...base.privateExcerpts[0], text: 'Updated role notes.' }] },
+      endpoint: { providerSettings: { ...base.providerSettings, responsesEndpoint: 'https://two.services.ai.azure.com' } },
+      deployment: { providerSettings: { ...base.providerSettings, responsesDeployment: 'model-b' } },
+    };
+    try {
+      for (const [field, change] of Object.entries(changes)) {
+        const setupConversationId = `setup-change-${field}`;
+        await harness.runtime.prewarmSetupResearch({ ...base, setupConversationId }, harness.adapters);
+        const before = harness.researchCalls();
+        await harness.runtime.prepare({ ...base, ...change, interviewId: `start-${field}`, setupConversationId });
+        expect(harness.researchCalls(), field).toBe(before + 1);
+      }
+    } finally {
+      await rm(harness.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('shares in-flight setup research with a concurrent Start practice', async () => {
+    let releaseResearch!: () => void;
+    const researchGate = new Promise<void>((resolve) => { releaseResearch = resolve; });
+    const harness = await setupResearchRuntime('concurrent', () => researchGate);
+    const startRequest = setupResearchRequest('start-concurrent', 'setup-concurrent');
+    let prewarm: Promise<void> | undefined;
+    try {
+      prewarm = harness.runtime.prewarmSetupResearch(startRequest, harness.adapters);
+      await vi.waitFor(
+        () => expect(harness.researchCalls()).toBe(1),
+        { timeout: 30_000 },
+      );
+      let started = false;
+      const start = harness.runtime.prepare(startRequest).then((reply) => {
+        started = true;
+        return reply;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(started).toBe(false);
+      expect(harness.researchCalls()).toBe(1);
+
+      releaseResearch();
+      await prewarm;
+      expect((await start).questions).toHaveLength(1);
+      expect(harness.researchCalls()).toBe(1);
+    } finally {
+      releaseResearch();
+      await prewarm?.catch(() => {});
+      await rm(harness.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('retries setup research at Start practice after the setup prewarm fails', async () => {
+    const harness = await setupResearchRuntime('retry', (call) => {
+      if (call === 1) throw new AgentAdapterError('provider_unavailable', 'Research is unavailable.', false);
+    });
+    const startRequest = setupResearchRequest('start-retry', 'setup-retry');
+    try {
+      await expect(harness.runtime.prewarmSetupResearch(startRequest, harness.adapters)).rejects.toThrow();
+      expect(harness.researchCalls()).toBe(1);
+
+      const startActivities = createActivityRecorder({ kind: 'prepare', interviewId: 'start-retry' });
+      const started = await harness.runtime.prepare(startRequest, startActivities);
+      expect(started.questions).toHaveLength(1);
+      expect(harness.researchCalls()).toBe(2);
+      expect(startActivities.snapshot().map(({ name }) => name)).toContain('interviewer/research');
+    } finally {
+      await rm(harness.root, { recursive: true, force: true });
     }
   });
 

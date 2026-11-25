@@ -213,8 +213,7 @@ describe('editable agent assets', () => {
       );
       expect(bundle.roles.interviewer.instructions).toContain('bounded search plan');
       expect(bundle.skills.research.instructions).toContain('official careers or interview guidance');
-      expect(bundle.skills.prepare.instructions).toContain('Call `web_search` at most 2 times.');
-      expect(bundle.skills.prepare.instructions).toContain('respect HTTP 403');
+      expect(bundle.skills.prepare.instructions).toContain('Do not search or fetch public pages during question preparation.');
       expect(bundle.skills.research.instructions).toContain('Use up to five `web_search` calls.');
       expect(bundle.skills.research.instructions).toContain('Do not repeat a failed or weak query.');
       expect(bundle.skills.research.instructions).toContain('Respect HTTP 403');
