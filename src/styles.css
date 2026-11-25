@@ -347,6 +347,7 @@ button:disabled {
 
 .activity-trace {
   position: relative;
+  --activity-surface: var(--workspace);
   min-width: 0;
   color: var(--muted);
 }
@@ -415,7 +416,7 @@ button:disabled {
   height: 22px;
   place-items: center;
   color: var(--muted);
-  background: var(--workspace);
+  background: var(--activity-surface);
 }
 
 .activity-trace__step--running .activity-trace__icon,
@@ -1392,6 +1393,7 @@ button:disabled {
 }
 
 .answer-pane .activity-trace {
+  --activity-surface: var(--surface);
   margin: 18px 0;
 }
 
