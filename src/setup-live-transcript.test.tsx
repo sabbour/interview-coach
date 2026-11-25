@@ -1,0 +1,190 @@
+// @vitest-environment happy-dom
+
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import type { IModel } from 'foundry-local-sdk';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { InterviewCoachAPI } from '../desktop/contracts';
+import type { FoundryLocalAudioSdk } from '../desktop/foundry-local';
+import type { CapturePort, SpeechCaptureManager } from '../desktop/speech-recognition';
+
+const state = vi.hoisted(() => ({
+  api: null as InterviewCoachAPI | null,
+  manager: null as SpeechCaptureManager | null,
+}));
+
+vi.mock('electron', () => ({
+  contextBridge: {
+    exposeInMainWorld: (_name: string, api: InterviewCoachAPI) => { state.api = api; },
+  },
+  ipcRenderer: {
+    invoke: vi.fn(),
+    on: vi.fn(),
+    removeListener: vi.fn(),
+    postMessage: (channel: string, _request: unknown, ports: MessagePort[]) => {
+      if (channel !== 'speech.capture' || !state.manager) throw new Error(`Unexpected channel ${channel}.`);
+      state.manager.open(domCapturePort(ports[0]));
+    },
+  },
+}));
+
+function domCapturePort(port: MessagePort): CapturePort {
+  return {
+    postMessage: (message) => port.postMessage(message),
+    onMessage: (listener) => {
+      const receive = (event: MessageEvent<unknown>) => listener(event.data);
+      port.addEventListener('message', receive);
+      port.start();
+      return () => port.removeEventListener('message', receive);
+    },
+    close: () => port.close(),
+  };
+}
+
+// Each PCM frame releases one burst of kind "none" token deltas, as the real Nemotron stream does.
+function nemotronShapedSdk(bursts: string[][]): FoundryLocalAudioSdk {
+  const tokens = bursts.flat();
+  const pending: string[] = [];
+  let wake: (() => void) | null = null;
+  let frame = 0;
+  const notify = () => {
+    wake?.();
+    wake = null;
+  };
+  const queue = {
+    finished: false,
+    push: () => {
+      pending.push(...(bursts[frame] ?? []));
+      frame += 1;
+      notify();
+    },
+    markFinished: () => {
+      queue.finished = true;
+      notify();
+    },
+    dispose: () => {},
+  };
+  const stream = {
+    response: Promise.resolve({
+      finishReason: 'stop',
+      output: [{
+        type: 'speechResult',
+        text: tokens.join(''),
+        segments: tokens.map((text) => ({ type: 'speechSegment', kind: 'none', text })),
+      }],
+    }),
+    async *[Symbol.asyncIterator]() {
+      while (true) {
+        while (pending.length > 0) {
+          yield { type: 'speechSegment', kind: 'none', text: pending.shift()!, utteranceStart: false, words: [] };
+        }
+        if (queue.finished) return;
+        await new Promise<void>((resolve) => { wake = resolve; });
+      }
+    },
+  };
+  return {
+    audioSession: () => ({ processStreamingRequest: () => stream, dispose: () => {} }),
+    itemQueue: () => queue,
+    request: () => ({
+      addItem(this: object) { return this; },
+      setOptions(this: object) { return this; },
+    }),
+    audioDescriptor: () => ({ type: 'audio' }),
+    bytes: (data: Uint8Array) => ({ type: 'bytes', data }),
+  } as unknown as FoundryLocalAudioSdk;
+}
+
+function voicedFrame() {
+  const frame = new Uint8Array(640);
+  for (let index = 0; index < frame.length; index += 2) frame[index + 1] = index % 4 === 0 ? 0x20 : 0xe0;
+  return frame;
+}
+
+async function waitFor(check: () => boolean, label: string) {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (check()) return;
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 5)); });
+  }
+  throw new Error(`Timed out waiting for ${label}.`);
+}
+
+let root: Root | null = null;
+
+afterEach(async () => {
+  if (root) await act(async () => root!.unmount());
+  root = null;
+  document.body.innerHTML = '';
+  delete window.interviewCoach;
+});
+
+it('shows live Foundry Local words in the Setup composer before Stop, then adds the final text once', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  (window as unknown as { happyDOM: { setURL: (url: string) => void } }).happyDOM
+    .setURL('app://interview-coach/index.html');
+  const [{ createFoundryLocalRecognitionStream }, { SpeechCaptureManager: Manager }] = await Promise.all([
+    import('../desktop/foundry-local'),
+    import('../desktop/speech-recognition'),
+  ]);
+  state.manager = new Manager(() => ({ backend: 'foundry-local', locale: 'en-US' }), {
+    streamFactory: async () => createFoundryLocalRecognitionStream({} as IModel, nemotronShapedSdk([
+      [' Th', 'is', ' s', 'am', 'ple'],
+      [' v', 'o', 'ice', ' rec', 'ord'],
+      ['ing'],
+    ])),
+  });
+  await import('../desktop/preload');
+  const preload = state.api!;
+  window.interviewCoach = {
+    agent: { onActivity: () => () => {} },
+    connections: { defaults: () => Promise.reject(new Error('Not used.')) },
+    foundryLocal: { status: () => Promise.reject(new Error('Not used.')) },
+    speech: {
+      captureStatus: async () => ({ backend: 'foundry-local', ready: true, locale: 'en-US' }),
+      status: () => Promise.reject(new Error('Not used.')),
+      openCapture: preload.speech.openCapture,
+    },
+  } as unknown as InterviewCoachAPI;
+  let sendFrame: ((pcm: Uint8Array) => void) | null = null;
+  Object.assign(window, {
+    __interviewCoachAudioCaptureFixture: async (send: (pcm: Uint8Array) => void) => {
+      sendFrame = send;
+      return async () => {};
+    },
+  });
+  const { default: App } = await import('./App');
+  const container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () => root!.render(createElement(App)));
+
+  const draft = () => container.querySelector<HTMLTextAreaElement>('#setup-draft')!;
+  const type = async (value: string) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft(), value);
+      draft().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  const micButton = () => container.querySelector<HTMLButtonElement>('.setup-dictation-button')!;
+  const interim = () => container.querySelector('.capture-interim span')?.textContent ?? null;
+
+  await type('Staff engineer.');
+  await waitFor(() => micButton().getAttribute('aria-label') === 'Start voice dictation', 'the mic button');
+  await act(async () => micButton().click());
+  await waitFor(() => micButton().getAttribute('aria-label') === 'Stop dictation' && sendFrame !== null, 'listening');
+
+  await act(async () => sendFrame!(voicedFrame()));
+  await waitFor(() => interim() === 'This sample', 'the first live words');
+  await type('Staff engineer. Platform team.');
+  await act(async () => sendFrame!(voicedFrame()));
+  await waitFor(() => interim() === 'This sample voice record', 'more live words');
+  await act(async () => sendFrame!(voicedFrame()));
+  await waitFor(() => interim() === 'This sample voice recording', 'the last live words');
+  expect(draft().value).toBe('Staff engineer. Platform team.');
+
+  await act(async () => micButton().click());
+  await waitFor(() => micButton().getAttribute('aria-label') === 'Start voice dictation', 'dictation to stop');
+
+  expect(draft().value).toBe('Staff engineer. Platform team. This sample voice recording');
+  expect(container.querySelector('.capture-interim')).toBeNull();
+});

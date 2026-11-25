@@ -289,6 +289,72 @@ describe('Foundry Local PCM session', () => {
     expect(finals).toEqual([FOUNDRY_LOCAL_SAMPLE_PHRASE]);
   });
 
+  it('shows live words from streamed token deltas before the final text', async () => {
+    // Shape captured from nemotron-speech-streaming-en-0.6b: kind "none" token deltas, no partial or final items.
+    const deltas = [' Th', 'is', ' s', 'am', 'ple', ' v', 'o', 'ice'];
+    let finishQueue!: () => void;
+    const queue = {
+      finished: false,
+      push: vi.fn(),
+      markFinished: () => {
+        queue.finished = true;
+        finishQueue();
+      },
+      dispose: vi.fn(),
+    };
+    const fakeStream = {
+      response: Promise.resolve({
+        finishReason: 'stop',
+        output: [{
+          type: 'speechResult',
+          text: ' This sample voice',
+          segments: deltas.map((text) => ({ type: 'speechSegment', kind: 'none', text })),
+        }],
+      }),
+      async *[Symbol.asyncIterator]() {
+        for (const text of deltas) {
+          yield { type: 'speechSegment', kind: 'none', text, utteranceStart: false, words: [] };
+        }
+        await new Promise<void>((resolve) => { finishQueue = resolve; });
+      },
+    };
+    const sdk = {
+      audioSession: () => ({ processStreamingRequest: () => fakeStream, dispose: vi.fn() }),
+      itemQueue: () => queue,
+      request: () => ({
+        addItem: vi.fn(function addItem(this: object) { return this; }),
+        setOptions: vi.fn(function setOptions(this: object) { return this; }),
+      }),
+      audioDescriptor: () => ({ type: 'audio' }),
+      bytes: (data: Uint8Array) => ({ type: 'bytes', data }),
+    } as unknown as FoundryLocalAudioSdk;
+    const stream = createFoundryLocalRecognitionStream({} as IModel, sdk);
+    const events: string[] = [];
+
+    await stream.start({
+      partial: (text) => events.push(`partial:${text}`),
+      final: (text) => events.push(`final:${text}`),
+      error: () => events.push('error'),
+    });
+    stream.write(new Uint8Array([0, 128]).buffer);
+    await vi.waitFor(() => expect(events).toHaveLength(deltas.length));
+
+    expect(events).toEqual([
+      'partial:Th',
+      'partial:This',
+      'partial:This s',
+      'partial:This sam',
+      'partial:This sample',
+      'partial:This sample v',
+      'partial:This sample vo',
+      'partial:This sample voice',
+    ]);
+
+    await stream.finish();
+
+    expect(events.slice(deltas.length)).toEqual(['final:This sample voice']);
+  });
+
   it('sends PCM to the streaming queue and returns final segments in order', async () => {
     let finishQueue!: () => void;
     const frameBytes: Uint8Array[] = [];

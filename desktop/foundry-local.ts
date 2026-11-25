@@ -186,6 +186,7 @@ export function createFoundryLocalRecognitionStream(
   let controller: AbortController | null = null;
   let listeners: LocalRecognitionEvents | null = null;
   let finalCount = 0;
+  let hypothesis = '';
 
   const emitResponseResults = async () => {
     if (!stream) return;
@@ -233,13 +234,18 @@ export function createFoundryLocalRecognitionStream(
         try {
           for await (const item of stream!) {
             if (item.type !== 'speechSegment') continue;
-            const text = item.text.trim();
-            if (!text) continue;
-            if (item.kind === 'partial') listeners?.partial(text);
             if (item.kind === 'final') {
+              hypothesis = '';
+              const text = item.text.trim();
+              if (!text) continue;
               finalCount += 1;
               listeners?.final(text);
+              continue;
             }
+            // Streaming Nemotron sends kind "none" token deltas such as " Th", "is"; partial text is cumulative.
+            hypothesis = item.kind === 'partial' ? item.text : `${hypothesis}${item.text}`;
+            const text = hypothesis.trim();
+            if (text) listeners?.partial(text);
           }
           await emitResponseResults();
         } catch {
