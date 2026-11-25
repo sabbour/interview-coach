@@ -99,6 +99,7 @@ import {
 } from './setup-epoch';
 import {
   MAX_PACKET_FILE_BYTES,
+  SUBMIT_TURN_REJECTED_MESSAGE,
   type PrepareReply,
   type PrepareRequest,
   type ProbeReply,
@@ -3112,9 +3113,11 @@ function App() {
         }
       }
       return { accepted: true, hasFollowUp: false };
-    } catch {
+    } catch (error) {
       setTurnSubmissionFailed(true);
-      setAssessmentError('Your answer is saved. The interviewer could not prepare the next question.');
+      setAssessmentError(cleanDesktopErrorMessage(error) === SUBMIT_TURN_REJECTED_MESSAGE
+        ? 'Your answer is saved. The interviewer follow-up did not pass checks, so it is not shown. Select Retry interviewer to ask again.'
+        : 'Your answer is saved. The interviewer could not prepare the next question.');
       return { accepted: false, hasFollowUp: false };
     }
   };

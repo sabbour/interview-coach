@@ -78,6 +78,9 @@ The desktop runtime uses a default limit of three follow-up questions per base
 question. It passes the configured limit and the number already asked in
 `probePolicy`, enforces the limit, and moves to the next base question when the
 limit is reached. Keep the prompt, skill, tool schema, and runtime policy in sync.
+A follow-up can use any anchor of its base question, also when it answers an
+earlier follow-up. The desktop IPC check compares the anchor with the base
+question's anchors, not only with the anchor of the current follow-up.
 
 The Responses adapter implements `create(request)` and returns JSON text plus a
 provider version. The research adapter implements `research(request)` and

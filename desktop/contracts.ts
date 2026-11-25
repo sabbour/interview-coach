@@ -21,6 +21,8 @@ export const SPEECH_CAPTURE_DRAIN_MS = 8_000;
 export const MAX_PACKET_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_PACKET_PAGES = 30;
 export const MAX_PACKET_CHARS = 24_000;
+export const SUBMIT_TURN_FAILED_MESSAGE = 'The answer was saved, but the interviewer could not prepare a follow-up.';
+export const SUBMIT_TURN_REJECTED_MESSAGE = 'The answer was saved, but the interviewer follow-up did not pass checks.';
 export type PacketExtractRequest = {
   name: string;
   bytes: Uint8Array;
@@ -1275,26 +1277,39 @@ function isCoachAskReply(value: unknown, request: CoachAskRequest): value is Coa
     && string(value.text, 1, 4_000);
 }
 
-function isProbeReply(value: unknown, request: SubmittedTurn): value is ProbeReply {
+/**
+ * Returns the name of the first reply field that fails the contract, or null.
+ * A follow-up turn can ask about any anchor of its base question, but its own
+ * rubric holds only one anchor. The main process passes the base question's
+ * anchor ids. The bridge does not know them, so for a follow-up turn it checks
+ * only the anchor id shape.
+ */
+export function submitTurnReplyProblem(
+  value: unknown,
+  request: SubmittedTurn,
+  followUpAnchorIds?: readonly string[],
+): string | null {
   if (!isRecord(value)
-    || !exactOptional(value, ['key', 'bundleRevision', 'status', 'followUp'], ['activities'])
-    || !hasActivities(value)
-    || !isRecord(value.key)
+    || !exactOptional(value, ['key', 'bundleRevision', 'status', 'followUp'], ['activities'])) return 'reply';
+  if (!hasActivities(value)) return 'activities';
+  if (!isRecord(value.key)
     || !exact(value.key, ['interviewId', 'turnId', 'answerVersion', 'operation'])
     || value.key.interviewId !== request.interviewId
     || value.key.turnId !== request.turnId
     || value.key.answerVersion !== request.committedAnswer.version
-    || value.key.operation !== 'proposeProbe'
-    || value.bundleRevision !== request.bundleRevision
-    || !['completed', 'deadline', 'failed', 'stale'].includes(String(value.status))) return false;
+    || value.key.operation !== 'proposeProbe') return 'key';
+  if (value.bundleRevision !== request.bundleRevision) return 'bundleRevision';
+  if (!['completed', 'deadline', 'failed', 'stale'].includes(String(value.status))) return 'status';
   const followUp = value.followUp;
-  if (followUp === null) return true;
-  return value.status === 'completed'
-    && isRecord(followUp)
-    && exact(followUp, ['anchorId', 'text'])
-    && string(followUp.anchorId, 1, 128)
-    && request.rubric.some(({ id }) => id === followUp.anchorId)
-    && string(followUp.text, 1, 500);
+  if (followUp === null) return null;
+  if (value.status !== 'completed') return 'status';
+  if (!isRecord(followUp) || !exact(followUp, ['anchorId', 'text'])) return 'followUp';
+  const anchorIds = followUpAnchorIds
+    ?? (request.question.id.startsWith('followup-') ? null : request.rubric.map(({ id }) => id));
+  if (!string(followUp.anchorId, 1, 128)
+    || (anchorIds !== null && !anchorIds.includes(followUp.anchorId))) return 'followUp.anchorId';
+  if (!string(followUp.text, 1, 500)) return 'followUp.text';
+  return null;
 }
 
 function isCoverageReply(value: unknown, request: SubmittedTurn): value is CoverageReply {
@@ -1608,8 +1623,14 @@ export function assertSubmitTurnRequest(value: unknown): asserts value is Submit
   if (!isSubmittedTurn(value)) throw new TypeError('Invalid submitted turn.');
 }
 
-export function assertSubmitTurnReply(value: unknown, request: SubmittedTurn): asserts value is ProbeReply {
-  if (!isProbeReply(value, request)) throw new TypeError('Invalid interviewer response.');
+export function assertSubmitTurnReply(
+  value: unknown,
+  request: SubmittedTurn,
+  followUpAnchorIds?: readonly string[],
+): asserts value is ProbeReply {
+  if (submitTurnReplyProblem(value, request, followUpAnchorIds) !== null) {
+    throw new TypeError('Invalid interviewer response.');
+  }
 }
 
 export function assertCoverageReply(value: unknown, request: SubmittedTurn): asserts value is CoverageReply {

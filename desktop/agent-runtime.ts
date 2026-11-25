@@ -440,6 +440,14 @@ function answerHistoryFor(session: ActiveInterview, turn: SubmittedTurn): Answer
   });
 }
 
+function followUpParentOf(session: ActiveInterview, question: Pick<PracticeQuestion, 'id' | 'anchors'>) {
+  const parentQuestionId = session.followUpParent.get(question.id) ?? question.id;
+  const parentQuestion = session.baseQuestions.find(({ id }) => id === parentQuestionId)
+    ?? session.baseQuestions.find(({ id }) => id === question.id)
+    ?? question;
+  return { parentQuestionId, parentQuestion };
+}
+
 function isSameTurnQuestion(first: PracticeQuestion, second: SubmittedTurn['question'], rubric: SubmittedTurn['rubric']) {
   return first.id === second.id
     && first.text === second.text
@@ -876,8 +884,18 @@ export class AgentRuntime {
     const previousFingerprint = session.probeFingerprints.get(cacheKey);
     if (previousFingerprint !== undefined) {
       if (previousFingerprint !== fingerprint) throw new Error('Submitted answer conflicts with a saved attempt.');
+      const cached = session.probeReplies.get(cacheKey);
       // The cache keeps the reply without activities so that a retry gets the current trace.
-      return session.probeReplies.get(cacheKey)!.then(withActivities);
+      if (cached) return cached.then(withActivities);
+      // discardProbe removed a rejected reply. Ask again for the turn that is already saved.
+      const question = session.questions[session.nextQuestionIndex - 1];
+      const turn = session.acceptedTurns.get(input.turnId);
+      if (!turn || !question || session.latestProbeKey !== cacheKey || question.id !== input.question.id) {
+        throw new Error('Submitted answer is stale.');
+      }
+      const result = this.proposeProbe(session, turn, question, activities);
+      session.probeReplies.set(cacheKey, result);
+      return result.then(withActivities);
     }
     const question = session.questions[session.nextQuestionIndex];
     if (!question || !isSameTurnQuestion(question, input.question, input.rubric)
@@ -888,27 +906,68 @@ export class AgentRuntime {
       throw new Error('Submitted answer is invalid or duplicated.');
     }
     session.probeFingerprints.set(cacheKey, fingerprint);
-    const result = this.performSubmitTurn(session, input, question, activities);
+    const turn = this.acceptTurn(session, input, question, activities);
+    const result = this.proposeProbe(session, turn, question, activities);
     session.probeReplies.set(cacheKey, result);
     return result.then(withActivities);
   }
 
-  private async performSubmitTurn(
+  /** The anchors a follow-up may target: those of the turn's base question. */
+  followUpAnchorIds(input: SubmittedTurn): readonly string[] {
+    const session = this.active.get(input.interviewId);
+    if (!session) return input.rubric.map(({ id }) => id);
+    return followUpParentOf(session, { id: input.question.id, anchors: input.rubric })
+      .parentQuestion.anchors.map(({ id }) => id);
+  }
+
+  /**
+   * Drops a probe reply that failed the IPC contract, so that the same turn can
+   * ask the interviewer again. The saved answer and Coach work stay. A follow-up
+   * that the reply added is removed only if it is still the next question.
+   */
+  discardProbe(input: SubmittedTurn) {
+    const session = this.active.get(input.interviewId);
+    const cacheKey = turnKey(input, 'proposeProbe');
+    if (!session || session.closed
+      || session.probeFingerprints.get(cacheKey) !== JSON.stringify(input)
+      || session.latestProbeKey !== cacheKey) return;
+    const followUpId = `followup-${input.turnId}`;
+    if (session.questions[session.nextQuestionIndex]?.id === followUpId) {
+      session.questions.splice(session.nextQuestionIndex, 1);
+      const parentQuestionId = session.followUpParent.get(followUpId);
+      session.followUpParent.delete(followUpId);
+      if (parentQuestionId !== undefined) {
+        const count = session.followUpsByQuestion.get(parentQuestionId) ?? 0;
+        session.followUpsByQuestion.set(parentQuestionId, Math.max(0, count - 1));
+      }
+    }
+    session.probeReplies.delete(cacheKey);
+  }
+
+  private acceptTurn(
     session: ActiveInterview,
     input: SubmittedTurn,
     question: PracticeQuestion,
     activities?: ActivityRecorder,
-  ): Promise<ProbeReply> {
+  ): SubmittedTurn {
     const turn = immutable(input);
     session.turnIds.add(turn.turnId);
     session.answerVersions.add(turn.committedAnswer.version);
     session.acceptedTurns.set(turn.turnId, turn);
     session.nextQuestionIndex += 1;
     if (session.bufferedBase?.id === question.id) session.bufferedBase = null;
-    const parentQuestionId = session.followUpParent.get(question.id) ?? question.id;
-    const parentQuestion = session.baseQuestions.find(({ id }) => id === parentQuestionId)
-      ?? session.baseQuestions.find(({ id }) => id === question.id)
-      ?? question;
+    session.latestProbeKey = turnKey(turn, 'proposeProbe');
+    this.enqueueCoach(session, turn, answerHistoryFor(session, turn), activities);
+    return turn;
+  }
+
+  private async proposeProbe(
+    session: ActiveInterview,
+    turn: SubmittedTurn,
+    question: PracticeQuestion,
+    activities?: ActivityRecorder,
+  ): Promise<ProbeReply> {
+    const { parentQuestionId, parentQuestion } = followUpParentOf(session, question);
     const answerHistory = answerHistoryFor(session, turn);
     const followUpCount = session.followUpsByQuestion.get(parentQuestionId) ?? 0;
     const allowedAnchorIds = followUpCount < session.maxFollowUpsPerQuestion
@@ -918,8 +977,6 @@ export class AgentRuntime {
       ? immutable({ ...turn, rubric: parentQuestion.anchors })
       : turn;
     const keyText = turnKey(turn, 'proposeProbe');
-    session.latestProbeKey = keyText;
-    this.enqueueCoach(session, turn, answerHistory, activities);
 
     if (allowedAnchorIds.length === 0) {
       return {

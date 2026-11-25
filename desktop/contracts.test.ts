@@ -31,6 +31,7 @@ import {
   assertSubmitTurnRequest,
   assertWindowRequest,
   assertWindowStateReply,
+  submitTurnReplyProblem,
 } from './contracts';
 import { createActivityRecorder } from './activity';
 import type { PrepareRequest } from './agent-runtime';
@@ -359,8 +360,49 @@ describe('desktop IPC contracts', () => {
       evidenceRevision: turn.evidenceRevision,
       rubricVersion: turn.rubricVersion,
       source: 'decision',
-      coveredAnchorIds: ['unknown'],
     }, turn)).toThrow();
+  });
+
+  it('accepts a chained follow-up on another base anchor, which main rejected before', () => {
+    const baseAnchorIds = ['q1-context', 'q1-role', 'q1-outcome'];
+    const followUpTurn = {
+      ...turn,
+      turnId: 'turn-follow-up',
+      question: {
+        id: 'followup-turn-original',
+        text: 'Alongside the suggestion to call the branch, what does the product tell the organizer about whether their activity is allowed?',
+      },
+      rubric: [{ ...anchor, id: 'q1-context' }],
+      committedAnswer: { version: 'v-follow-up', text: 'Call the branch for the latest information.' },
+    };
+    // The exact reply from the failure log: its anchor is a base anchor, not the follow-up's own anchor.
+    const reply = {
+      key: {
+        interviewId: followUpTurn.interviewId,
+        turnId: 'turn-follow-up',
+        answerVersion: 'v-follow-up',
+        operation: 'proposeProbe',
+      },
+      bundleRevision: followUpTurn.bundleRevision,
+      status: 'completed',
+      followUp: { anchorId: 'q1-role', text: 'What would you measure to know the message works?' },
+    } as const;
+
+    expect(() => assertSubmitTurnReply(reply, followUpTurn, baseAnchorIds)).not.toThrow();
+    expect(() => assertSubmitTurnReply(reply, followUpTurn)).not.toThrow();
+    expect(submitTurnReplyProblem(reply, followUpTurn, ['q1-context'])).toBe('followUp.anchorId');
+    expect(submitTurnReplyProblem({
+      ...reply,
+      followUp: { ...reply.followUp, anchorId: 'untrusted-anchor' },
+    }, followUpTurn, baseAnchorIds)).toBe('followUp.anchorId');
+    expect(submitTurnReplyProblem({
+      ...reply,
+      key: { ...reply.key, operation: 'review' },
+    }, followUpTurn, baseAnchorIds)).toBe('key');
+    expect(submitTurnReplyProblem({
+      ...reply,
+      key: { ...reply.key, turnId: turn.turnId, answerVersion: turn.committedAnswer.version },
+    }, turn)).toBe('followUp.anchorId');
   });
 
   it('accepts Coach feedback only for the submitted answer', () => {

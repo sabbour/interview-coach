@@ -55,9 +55,10 @@ import {
   assertSpeechConnectionTestRequest,
   assertSpeechSynthesizeReply,
   assertSpeechSynthesizeRequest,
-  assertSubmitTurnReply,
   assertSubmitTurnRequest,
+  SUBMIT_TURN_FAILED_MESSAGE,
   type PrepareRequest,
+  type ProbeReply,
   type ProviderSettings,
   type SpeechSettings,
 } from './contracts';
@@ -91,7 +92,7 @@ import {
   assertSetupResult,
 } from './setup-chat';
 import { createActivityRecorder, runDeciderActivity, type ActivityTarget } from './activity';
-import { replyWithValidActivities, submitTurnFailureReason } from './ipc-replies';
+import { replyWithValidActivities, submitTurnFailureReason, validSubmitTurnReply } from './ipc-replies';
 import { createSpeechAdapter, speechErrorMessage } from './speech';
 import { SpeechCaptureManager, fixtureStreamFactory, foundryLocalStreamFactory } from './speech-recognition';
 import { FoundryLocalSpeech, readPcm16Wav, runFoundryLocalSpike } from './foundry-local';
@@ -730,14 +731,20 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.submitTurn', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSubmitTurnRequest(request);
+    let reply: ProbeReply;
     try {
       const activities = activitiesForTurn(request.interviewId, request.turnId);
-      const reply = await agentRuntime.submitTurn(request, activities);
-      return replyWithValidActivities(reply, (value) => assertSubmitTurnReply(value, request), 'submitTurn');
+      reply = await agentRuntime.submitTurn(request, activities);
     } catch (error) {
       console.warn(`Interview submitTurn failed: ${submitTurnFailureReason(error)}.`);
-      throw new Error('The answer was saved, but the interviewer could not prepare a follow-up.');
+      throw new Error(SUBMIT_TURN_FAILED_MESSAGE);
     }
+    return validSubmitTurnReply(
+      reply,
+      request,
+      agentRuntime.followUpAnchorIds(request),
+      () => agentRuntime.discardProbe(request),
+    );
   });
 
   ipcMain.handle('interview.coverage', async (event, request: unknown) => {

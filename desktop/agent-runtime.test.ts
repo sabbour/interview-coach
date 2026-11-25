@@ -8,6 +8,7 @@ import { AgentAssetStore } from './agent-assets';
 import { AgentRuntime } from './agent-runtime';
 import { createFixtureAgentAdapters, createFixtureResponsesAdapter } from './fixture-responses';
 import { createActivityRecorder } from './activity';
+import { assertSubmitTurnReply } from './contracts';
 
 const defaultRoot = path.resolve('agent-assets');
 const providerSettings = {
@@ -950,6 +951,96 @@ describe('agent runtime acceptance', () => {
         status: 'completed',
         followUp: { text: 'How did you measure success for the product launch?' },
       });
+    } finally {
+      await rm(root, { recursive: true });
+    }
+  });
+
+  it('asks again after main rejects a probe reply, without a second turn or Coach run', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    const requests: ResponsesRequest[] = [];
+    const texts = [
+      'Alongside the suggestion to call the branch, what does the product tell the organizer about whether their activity is allowed?',
+      'What would you measure to know the message works?',
+      'Which signal would show that the organizer trusted the message?',
+      'Who reviewed the message before it went live?',
+      'How did support teams learn about the new message?',
+    ];
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        requests.push(input);
+        if (input.operation !== 'proposeProbe') return fixture.create(input);
+        const parsed = JSON.parse(input.input) as { allowedAnchorIds: string[] };
+        const call = requests.filter(({ operation }) => operation === 'proposeProbe').length;
+        return {
+          outputText: JSON.stringify({
+            followUp: { anchorId: parsed.allowedAnchorIds[call === 1 ? 0 : 1], text: texts[call - 1] },
+          }),
+          providerVersion: 'fixture-responses-v1',
+        };
+      },
+    };
+    const probes = () => requests
+      .filter(({ operation }) => operation === 'proposeProbe')
+      .map(({ input }) => JSON.parse(input) as { followUpPolicy: { followUpsUsed: number } });
+    const observeCount = () => requests.filter(({ operation }) => operation === 'observe').length;
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare({ ...request('rejected-probe', 1), maxFollowUpsPerQuestion: 3 });
+      const base = prepared.questions[0];
+      const baseAnchorIds = base.anchors.map(({ id }) => id);
+      const baseTurn = submittedTurn(prepared, 0, 'turn-original', 'v-original');
+      const first = await runtime.submitTurn(baseTurn);
+      expect(first.followUp).toEqual({ anchorId: baseAnchorIds[0], text: texts[0] });
+      const followUpTurn: SubmittedTurn = {
+        ...submittedTurn(prepared, 0, 'turn-follow-up', 'v-follow-up'),
+        question: { id: 'followup-turn-original', text: texts[0] },
+        rubric: [base.anchors[0]],
+      };
+
+      const second = await runtime.submitTurn(followUpTurn);
+      expect(second.followUp).toEqual({ anchorId: baseAnchorIds[1], text: texts[1] });
+      expect(runtime.followUpAnchorIds(followUpTurn)).toEqual(baseAnchorIds);
+      expect(() => assertSubmitTurnReply(second, followUpTurn, runtime.followUpAnchorIds(followUpTurn)))
+        .not.toThrow();
+      await runtime.coachCoverage(followUpTurn);
+      const observed = observeCount();
+
+      // Without discardProbe, Retry replays the same reply and asks the model nothing.
+      expect((await runtime.submitTurn(followUpTurn)).followUp).toEqual(second.followUp);
+      expect(probes()).toHaveLength(2);
+
+      for (const [attempt, text] of [[3, texts[2]], [4, texts[3]]] as const) {
+        runtime.discardProbe(followUpTurn);
+        const retried = await runtime.submitTurn(followUpTurn);
+        expect(retried).toMatchObject({ status: 'completed', followUp: { anchorId: baseAnchorIds[1], text } });
+        expect(probes()).toHaveLength(attempt);
+        expect(probes()[attempt - 1].followUpPolicy.followUpsUsed).toBe(1);
+      }
+      await runtime.coachCoverage(followUpTurn);
+      expect(observeCount()).toBe(observed);
+      await expect(runtime.submitTurn({
+        ...followUpTurn,
+        committedAnswer: { ...followUpTurn.committedAnswer, text: 'A different answer.' },
+      })).rejects.toThrow('Submitted answer conflicts with a saved attempt.');
+
+      const nextTurn: SubmittedTurn = {
+        ...submittedTurn(prepared, 0, 'turn-next', 'v-next'),
+        question: { id: 'followup-turn-follow-up', text: texts[3] },
+        rubric: [base.anchors[1]],
+      };
+      await expect(runtime.submitTurn({
+        ...nextTurn,
+        question: { ...nextTurn.question, text: texts[1] },
+      })).rejects.toThrow('Submitted answer is invalid or duplicated.');
+      await expect(runtime.submitTurn(nextTurn)).resolves.toMatchObject({ status: 'completed' });
+      // Two follow-ups were really added. Rejected ones do not count against the limit.
+      expect(probes()[4].followUpPolicy.followUpsUsed).toBe(2);
+
+      // After the interview moves on, discardProbe does nothing and Retry replays the reply.
+      runtime.discardProbe(followUpTurn);
+      expect((await runtime.submitTurn(followUpTurn)).followUp?.text).toBe(texts[3]);
+      expect(probes()).toHaveLength(5);
     } finally {
       await rm(root, { recursive: true });
     }

@@ -16,6 +16,7 @@ import type {
   SpeechSynthesizeRequest,
   SubmittedTurn,
 } from '../desktop/contracts';
+import { SUBMIT_TURN_REJECTED_MESSAGE } from '../desktop/contracts';
 
 const QUESTION = 'Tell me about a rule you changed for residents.';
 const FOLLOW_UP = 'What do residents see when the rules do not answer their question?';
@@ -114,10 +115,11 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function startCall({ feedback = null as string | null, holdTurn = false } = {}) {
+async function startCall({ feedback = null as string | null, holdTurn = false, rejectTurns = 0 } = {}) {
   const synthesized: string[] = [];
   const heldSpeech = new Map<string, Deferred<void>>();
   const coachRequests: { request: CoachAskRequest; reply: Deferred<string> }[] = [];
+  const submittedTurns: SubmittedTurn[] = [];
   const turnGate = holdTurn ? deferred<void>() : null;
   let activityListener: ((step: ActivityStep) => void) | null = null;
   FakeAudio.textForSize = (size) => synthesized[size - 1] ?? '';
@@ -173,6 +175,10 @@ async function startCall({ feedback = null as string | null, holdTurn = false } 
       },
       submitTurn: async (turn: SubmittedTurn): Promise<ProbeReply> => {
         await turnGate?.promise;
+        submittedTurns.push(turn);
+        if (submittedTurns.length <= rejectTurns) {
+          throw new Error(`Error invoking remote method 'interview.submitTurn': Error: ${SUBMIT_TURN_REJECTED_MESSAGE}`);
+        }
         return {
           key: {
             interviewId: turn.interviewId,
@@ -229,6 +235,7 @@ async function startCall({ feedback = null as string | null, holdTurn = false } 
   return {
     container,
     synthesized,
+    submittedTurns,
     played: FakeAudio.played,
     coachRequests,
     questionTitle,
@@ -279,6 +286,26 @@ async function startCall({ feedback = null as string | null, holdTurn = false } 
     },
   };
 }
+
+it('keeps the saved answer and asks again each time Retry follows a rejected follow-up', async () => {
+  const call = await startCall({ rejectTurns: 2 });
+  const error = () => call.container.querySelector('.assessment-error')?.textContent ?? '';
+  const retry = () => [...call.container.querySelectorAll<HTMLButtonElement>('.assessment-error button')]
+    .find((button) => button.textContent?.trim() === 'Retry interviewer');
+
+  await call.submitAnswer('I changed the decision rule for residents.');
+  for (const attempt of [1, 2]) {
+    await waitFor(() => call.submittedTurns.length === attempt && Boolean(retry()) && !retry()!.disabled, 'Retry interviewer');
+    expect(error()).toContain('The interviewer follow-up did not pass checks, so it is not shown.');
+    expect(call.questionTitle()).toBe(QUESTION);
+    await act(async () => retry()!.click());
+  }
+  await call.reachFollowUp();
+
+  expect(call.submittedTurns).toHaveLength(3);
+  expect(new Set(call.submittedTurns.map((turn) => JSON.stringify(turn))).size).toBe(1);
+  expect(error()).toBe('');
+});
 
 it('drops an approach reply that arrives while the answer is submitting', async () => {
   const call = await startCall({ holdTurn: true });

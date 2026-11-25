@@ -1,4 +1,11 @@
 import type { ActivityStep } from './activity';
+import {
+  SUBMIT_TURN_REJECTED_MESSAGE,
+  assertSubmitTurnReply,
+  submitTurnReplyProblem,
+  type ProbeReply,
+  type SubmittedTurn,
+} from './contracts';
 
 type WithActivities = { activities?: readonly ActivityStep[] };
 
@@ -24,8 +31,36 @@ export function replyWithValidActivities<T extends WithActivities>(
   }
 }
 
+/**
+ * Checks an interviewer reply against the base question's anchors. If the reply
+ * itself is invalid, `discard` drops the cached reply and the unseen follow-up so
+ * that Retry asks the interviewer again. The answer stays saved.
+ */
+export function validSubmitTurnReply(
+  reply: ProbeReply,
+  request: SubmittedTurn,
+  followUpAnchorIds: readonly string[],
+  discard: () => void,
+  warn: (message: string) => void = console.warn,
+): ProbeReply {
+  try {
+    return replyWithValidActivities(
+      reply,
+      (value) => assertSubmitTurnReply(value, request, followUpAnchorIds),
+      'submitTurn',
+      warn,
+    );
+  } catch {
+    const { activities: _activities, ...core } = reply;
+    const field = submitTurnReplyProblem(core, request, followUpAnchorIds) ?? 'reply';
+    discard();
+    warn(`Interview submitTurn failed: contract_rejected at ${field}. The follow-up was discarded so Retry can ask again.`);
+    throw new Error(SUBMIT_TURN_REJECTED_MESSAGE);
+  }
+}
+
 export function submitTurnFailureReason(error: unknown) {
-  if (error instanceof TypeError) return 'contract_rejected';
+  if (error instanceof TypeError) return 'runtime_error';
   if (!(error instanceof Error)) return 'unknown';
   if (error.message === 'Submitted answer is stale.') return 'stale';
   if (error.message === 'Submitted answer conflicts with a saved attempt.') return 'conflict';
