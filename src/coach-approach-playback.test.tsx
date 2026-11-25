@@ -311,7 +311,8 @@ it('drops an approach reply that arrives while the answer is submitting', async 
   const call = await startCall({ holdTurn: true });
   const approach = await call.askApproach();
   await call.showCoachActivity(approach.request);
-  expect(call.coachActivity()).toContain('Answer Coach question');
+  expect(call.coachActivity()).toContain('Thinking…');
+  expect(call.coachActivity()).not.toContain('Answer Coach question');
 
   await call.submitAnswer('I changed the decision rule for residents.');
   await act(async () => approach.reply.resolve(APPROACH));
@@ -327,6 +328,7 @@ it('drops an approach reply that arrives while the answer is submitting', async 
   expect(call.played).not.toContain(APPROACH);
   expect(call.coachTurns()).toEqual([]);
   expect(call.coachActivity()).not.toContain('Answer Coach question');
+  expect(call.container.querySelector('.coach-request-status')).toBeNull();
   expect(call.coachRequests).toHaveLength(1);
 });
 

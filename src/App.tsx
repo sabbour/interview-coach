@@ -714,12 +714,6 @@ function App() {
         });
       })()
     : [];
-  const coachActivitySteps = session && coachActivityRequestId
-    ? activitySteps.filter((step) => matchesActivityTarget(
-      step.target,
-      { kind: 'askCoach', interviewId: session.id, requestId: coachActivityRequestId },
-    ))
-    : [];
   const coachEvaluationSteps = session && coachEvaluation?.interviewId === session.id
     ? selectCoachEvaluationSteps(activitySteps, coachEvaluation)
     : [];
@@ -2268,7 +2262,6 @@ function App() {
     liveCovered.join('|'),
     savedAnswer?.turnId,
     activityTraceRevision(callActivitySteps),
-    activityTraceRevision(coachActivitySteps),
     feedback.played,
     feedbackPlaying,
     feedbackPlaybackPending,
@@ -4753,9 +4746,11 @@ function App() {
                 <p className="coach-pane-copy">
                   Ask Coach about this question or the guide. Your answer draft stays unchanged.
                 </p>
-                <ActivityTrace label="Coach activity" steps={coachActivitySteps} />
                 {coachRequestPending && (
-                  <p className="coach-request-status" role="status">Coach is preparing a reply…</p>
+                  <div className="coach-request-status" role="status">
+                    <span className="activity-trace__spinner" aria-hidden="true" />
+                    <span>Thinking…</span>
+                  </div>
                 )}
                 {coachRequestError && (
                   <p className="assessment-error" role="alert">{coachRequestError}</p>
