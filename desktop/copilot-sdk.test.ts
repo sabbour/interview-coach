@@ -11,6 +11,7 @@ import type {
 } from '@github/copilot-sdk';
 import { AgentAdapterError } from '@agent-core';
 import { createActivityRecorder, runDeciderActivity } from './activity';
+import { isActivitySteps } from './contracts';
 import { createDecisionCoverageCache } from './decision-coverage';
 import {
   FoundryCopilotRequestHandler,
@@ -469,6 +470,18 @@ describe('Copilot SDK helpers and transport invariants', () => {
       ['web_fetch', { message: 'http_403' }, 'HTTP 403', 'http_403'],
       ['web_fetch', { message: 'timeout' }, 'Timed out', 'timed_out'],
       ['web_fetch', { message: 'dns_failed' }, 'DNS lookup failed', 'dns_failed'],
+      ['web_fetch', { message: 'private_network_blocked' }, 'Unsafe destination blocked', 'private_network_blocked'],
+      ['web_fetch', { message: 'unsafe_url' }, 'Unsafe URL', 'unsafe_url'],
+      ['web_fetch', { message: 'body_too_large' }, 'Response too large', 'body_too_large'],
+      ['web_fetch', { message: 'source_not_allowed' }, 'Link not from you or search', 'source_not_allowed'],
+      ['web_fetch', { message: JSON.stringify({
+        errorCode: 'source_not_allowed',
+        url: 'https://example.com/http_404/timeout',
+      }) }, 'Link not from you or search', 'source_not_allowed'],
+      ['web_fetch', { message: 'unsupported_content_type' }, 'Unsupported page type', 'unsupported_content_type'],
+      ['web_fetch', { message: 'redirect_limit' }, 'Too many redirects', 'redirect_limit'],
+      ['web_fetch', { message: 'redirect_invalid' }, 'Invalid redirect', 'redirect_invalid'],
+      ['web_fetch', { message: 'invalid_arguments' }, 'Invalid fetch request', 'invalid_arguments'],
       ['web_fetch', { message: 'raw secret network detail' }, 'Fetch failed', 'fetch_failed'],
       ['web_search', { message: 'search_unavailable_http_400' }, 'HTTP 400', 'http_400'],
       ['web_search', { message: 'search_unavailable_timeout' }, 'Timed out', 'timed_out'],
@@ -502,6 +515,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       failures.map(([, , , reasonCode]) => reasonCode),
     );
     expect(JSON.stringify(recorder.snapshot())).not.toContain('raw secret network detail');
+    expect(isActivitySteps(recorder.snapshot())).toBe(true);
     bridge.dispose();
   });
 
@@ -601,6 +615,64 @@ describe('Copilot SDK helpers and transport invariants', () => {
         unreadableUrls: ['example.com/fail'],
         packetNames: [],
       });
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('lets Setup fetch links from the user message and refuses other links', async () => {
+    const userDataPath = path.resolve('desktop', `.test-setup-user-links-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    let sessionConfig: SessionConfig | undefined;
+    const fetchResults: unknown[] = [];
+    // Private IP literals stop inside the fetcher with no network call, after the allowlist check.
+    const userUrl = 'https://127.0.0.1/hcmUI/jobs/350611?utm_medium=jobboard&utm_source=LinkedIn';
+    const session = {
+      on: () => () => {},
+      sendAndWait: async () => {
+        const fetchTool = sessionConfig?.tools?.find(({ name }) => name === 'web_fetch');
+        if (!fetchTool?.handler) throw new Error('Missing setup fetch tool.');
+        for (const url of [userUrl, 'https://127.0.0.2/hcmUI/jobs/350611']) {
+          fetchResults.push(await fetchTool.handler({ url }, {
+            sessionId: 'setup-session',
+            toolCallId: `fetch-${fetchResults.length}`,
+            toolName: 'web_fetch',
+            signal: new AbortController().signal,
+          } as never));
+        }
+        return {
+          data: {
+            content: JSON.stringify({
+              kind: 'question',
+              message: 'Which round do you want to practice?',
+              choices: [],
+              optional: false,
+              role: '',
+              interviewType: '',
+            }),
+          },
+        };
+      },
+      disconnect: async () => {},
+    };
+    const client = {
+      createSession: vi.fn(async (config: SessionConfig) => {
+        sessionConfig = config;
+        return session as unknown as CopilotSession;
+      }),
+      deleteSession: vi.fn(async () => []),
+    };
+    (runtime as unknown as { ensureClient: () => Promise<unknown> }).ensureClient = async () => client;
+
+    try {
+      await runtime.runSetupTurn({
+        messages: [{ role: 'user', text: `Help me prepare for ${userUrl}` }],
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'model',
+        apiKey: 'key',
+      } as never);
+      expect(fetchResults[0]).toMatchObject({ resultType: 'failure', error: 'private_network_blocked' });
+      expect(fetchResults[1]).toMatchObject({ resultType: 'failure', error: 'source_not_allowed' });
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }

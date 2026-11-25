@@ -295,11 +295,23 @@ describe('activity trace', () => {
           name: 'web-search',
           meta: { toolName: 'web_search', failureReason: 'private network response' },
         }),
+        activity('failed', {
+          id: 'scope-1:3',
+          seq: 3,
+          category: 'tool',
+          name: 'web-fetch',
+          meta: {
+            toolName: 'web_fetch',
+            url: 'https://example.com/other',
+            failureReason: 'Link not from you or search',
+          },
+        }),
       ]} />,
     );
 
     expect(markup).toContain('Failed (HTTP 404)');
     expect(markup).toContain('Failed (Search failed)');
+    expect(markup).toContain('Failed (Link not from you or search)');
     expect(markup).toContain('Failed</span>');
     expect(markup).not.toContain('private network response');
   });

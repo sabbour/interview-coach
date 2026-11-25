@@ -11,6 +11,29 @@ export type SkillId = "research" | "prepare" | "probe" | "observe" | "review";
 export const DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION = 3;
 export const MAX_FOLLOW_UPS_PER_QUESTION = 5;
 
+export const ACTIVITY_FAILURE_REASONS = [
+  "Fetch failed",
+  "Timed out",
+  "Transport error",
+  "Limit reached",
+  "Search failed",
+  "DNS lookup failed",
+  "Unsafe destination blocked",
+  "Unsafe URL",
+  "Response too large",
+  "Link not from you or search",
+  "Unsupported page type",
+  "Too many redirects",
+  "Invalid redirect",
+  "Invalid fetch request",
+] as const;
+
+export function isActivityFailureReason(value: unknown): value is string {
+  return typeof value === "string"
+    && (/^HTTP \d{3}$/.test(value)
+      || (ACTIVITY_FAILURE_REASONS as readonly string[]).includes(value));
+}
+
 export type AgentErrorCode =
   | "invalid_input"
   | "invalid_output"

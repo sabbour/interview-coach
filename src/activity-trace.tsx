@@ -5,6 +5,7 @@ import type {
   ActivityStep,
   ActivityTarget,
 } from '../desktop/activity';
+import { isActivityFailureReason } from './agent/types';
 import { Icon } from './ui';
 
 const activityLabels: Record<ActivityName, string> = {
@@ -239,9 +240,7 @@ function ReasoningItem({ step }: { step: ActivityStep }) {
 function ToolItem({ step }: { step: ActivityStep }) {
   const { label, icon } = toolPresentation(step);
   const reason = step.meta?.failureReason;
-  const safeReason = reason && /^(?:HTTP \d{3}|Fetch failed|Timed out|Transport error|Limit reached|Search failed)$/.test(reason)
-    ? reason
-    : undefined;
+  const safeReason = isActivityFailureReason(reason) ? reason : undefined;
   const failureLabel = step.status === 'failed'
     ? `Failed${step.name === 'decision-api' && step.meta?.decisionErrorCode
       ? ` (${step.meta.decisionErrorCode})`

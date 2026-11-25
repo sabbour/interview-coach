@@ -1179,7 +1179,7 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
             sources: callSources,
             ...(result.summary ? { summary: result.summary } : {}),
             note: result.urls.length > 0
-              ? 'Use web_fetch to read relevant URLs before citing employerClaims or frameworkClaims. The source title, URL, and search query are provenance.'
+              ? 'Use web_fetch to read relevant URLs from `urls` before citing employerClaims or frameworkClaims. Links inside `summary` are not fetchable unless they are in `urls`. The source title, URL, and search query are provenance.'
               : 'No matching public URLs were found for this attempt. If useful evidence is still absent, reform the query and use a remaining attempt.',
           }),
         };
@@ -1348,28 +1348,34 @@ export function attachActivityBridge(
   const httpStatusFromMessage = (message: string) =>
     message.match(/\bHTTP(?:\s+status)?(?:\s+code)?\s*[:=]?\s*(\d{3})\b/i)?.[1]
       ?? message.match(/\bstatus(?:\s+code)?\s*[:=]?\s*(\d{3})\b/i)?.[1];
-  const toolFailure = (toolName: string, error: unknown) => {
+  const webFetchFailures: Record<string, { reasonCode: string; failureReason: string }> = {
+    timeout: { reasonCode: 'timed_out', failureReason: 'Timed out' },
+    timed_out: { reasonCode: 'timed_out', failureReason: 'Timed out' },
+    dns_failed: { reasonCode: 'dns_failed', failureReason: 'DNS lookup failed' },
+    private_network_blocked: { reasonCode: 'private_network_blocked', failureReason: 'Unsafe destination blocked' },
+    unsafe_url: { reasonCode: 'unsafe_url', failureReason: 'Unsafe URL' },
+    body_too_large: { reasonCode: 'body_too_large', failureReason: 'Response too large' },
+    source_not_allowed: { reasonCode: 'source_not_allowed', failureReason: 'Link not from you or search' },
+    unsupported_content_type: { reasonCode: 'unsupported_content_type', failureReason: 'Unsupported page type' },
+    redirect_limit: { reasonCode: 'redirect_limit', failureReason: 'Too many redirects' },
+    redirect_invalid: { reasonCode: 'redirect_invalid', failureReason: 'Invalid redirect' },
+    invalid_arguments: { reasonCode: 'invalid_arguments', failureReason: 'Invalid fetch request' },
+    fetch_failed: { reasonCode: 'fetch_failed', failureReason: 'Fetch failed' },
+  };
+  const toolFailure = (toolName: string, error: unknown): { reasonCode: string; failureReason?: string } => {
     const message = failureMessage(error);
     if (toolName === 'web_fetch') {
+      const exactCode = (message.match(/"errorCode"\s*:\s*"([a-z0-9_]+)"/i)?.[1]
+        ?? message.trim().match(/^[a-z0-9_]+$/i)?.[0])?.toLowerCase();
+      const exactStatus = exactCode?.match(/^http_(\d{3})$/)?.[1];
+      if (exactStatus) return { reasonCode: `http_${exactStatus}`, failureReason: `HTTP ${exactStatus}` };
+      if (exactCode && webFetchFailures[exactCode]) return webFetchFailures[exactCode];
       const code = message.match(/\bhttp_(\d{3})\b/i)?.[0]?.toLowerCase();
       const status = code?.slice('http_'.length) ?? httpStatusFromMessage(message);
       if (status) return { reasonCode: `http_${status}`, failureReason: `HTTP ${status}` };
-      if (/\b(?:timeout|timed_out)\b/i.test(message)) {
-        return { reasonCode: 'timed_out', failureReason: 'Timed out' };
-      }
-      if (/\bdns_failed\b/i.test(message)) {
-        return { reasonCode: 'dns_failed', failureReason: 'DNS lookup failed' };
-      }
-      if (/\bprivate_network_blocked\b/i.test(message)) {
-        return { reasonCode: 'private_network_blocked', failureReason: 'Unsafe destination blocked' };
-      }
-      if (/\bunsafe_url\b/i.test(message)) {
-        return { reasonCode: 'unsafe_url', failureReason: 'Unsafe URL' };
-      }
-      if (/\bbody_too_large\b/i.test(message)) {
-        return { reasonCode: 'body_too_large', failureReason: 'Response too large' };
-      }
-      return { reasonCode: 'fetch_failed', failureReason: 'Fetch failed' };
+      const knownCode = Object.keys(webFetchFailures)
+        .find((candidate) => new RegExp(`\\b${candidate}\\b`, 'i').test(message));
+      return webFetchFailures[knownCode ?? 'fetch_failed'];
     }
     if (toolName === 'web_search') {
       const code = message.match(/\bsearch_unavailable_http_(\d{3})\b/i)?.[1]
@@ -2434,9 +2440,12 @@ export class CopilotSdkRuntime {
       isIncrementalContinuation ? input.messages.slice(-1) : input.messages,
       10,
     ).slice(-3);
-    const candidateSourceUrls = new Set(extractSetupUrls(input.messages, 10)
-      .map(sanitizeHttpsUrl)
-      .filter((url): url is string => Boolean(url)));
+    const candidateSourceUrls = new Map<string, string>();
+    for (const rawUrl of extractSetupUrls(input.messages, 10)) {
+      const displayUrl = sanitizeUrlForPrompt(rawUrl);
+      const key = publicWebUrlKey(displayUrl);
+      if (key) candidateSourceUrls.set(key, displayUrl);
+    }
 
     if (entry && !isIncrementalContinuation) {
       await this.deleteSetupConversation(conversationId);
@@ -2577,6 +2586,8 @@ export class CopilotSdkRuntime {
     for (const packet of packets) privateTexts.add(packet.text);
     const candidatePromptUrls = rawUserUrls.map(sanitizeUrlForPrompt)
       .filter((url) => url !== '[link omitted]');
+    // User-supplied links are fetchable in Setup, in the same form the model sees them.
+    for (const url of candidateSourceUrls.keys()) attemptedUrls.add(url);
     const sessionCtx: SessionTransportContext = {
       operation: 'setup',
       endpoint: input.endpoint,
@@ -2649,7 +2660,7 @@ export class CopilotSdkRuntime {
           undefined,
           sessionCtx,
           (rawUrl, success) => {
-            const url = sanitizeHttpsUrl(rawUrl);
+            const url = publicWebUrlKey(sanitizeUrlForPrompt(rawUrl));
             if (!url || !candidateSourceUrls.has(url)) return;
             if (success) {
               readUrls.add(url);
@@ -2740,10 +2751,10 @@ export class CopilotSdkRuntime {
       }
       const readUrlsForDisplay = [...new Set([...turnState.readUrls]
         .filter((url) => candidateSourceUrls.has(url))
-        .map((url) => sanitizeSetupUrlDisplay(url, false)))];
+        .map((url) => sanitizeSetupUrlDisplay(candidateSourceUrls.get(url)!, false)))];
       const unreadableUrlsForDisplay = [...new Set([...turnState.unreadableUrls]
         .filter((url) => candidateSourceUrls.has(url))
-        .map((url) => sanitizeSetupUrlDisplay(url, false)))];
+        .map((url) => sanitizeSetupUrlDisplay(candidateSourceUrls.get(url)!, false)))];
       const names = packets.map((packet) => packet.name);
       const sources: SetupSourceSummary | undefined =
         readUrlsForDisplay.length > 0 || unreadableUrlsForDisplay.length > 0 || names.length > 0

@@ -1,6 +1,7 @@
 import type { SetupRequest, SetupResult } from './setup-chat';
 import type { ActivityMeta, ActivityStep } from './activity';
 import {
+  isActivityFailureReason,
   MAX_FOLLOW_UPS_PER_QUESTION,
 } from '../src/agent/types';
 
@@ -458,7 +459,7 @@ function isActivityMeta(value: unknown): value is ActivityMeta | null {
     && (value.errorCode === undefined || (string(value.errorCode, 1, 64) && /^[a-z0-9_-]+$/i.test(value.errorCode)))
     && (value.failureReason === undefined || (
       string(value.failureReason, 1, 80)
-      && /^(?:HTTP \d{3}|Fetch failed|Timed out|Transport error|Limit reached|Search failed)$/.test(value.failureReason)
+      && isActivityFailureReason(value.failureReason)
     ))
     && (value.heading === undefined || string(value.heading, 1, 120))
     && (value.body === undefined || string(value.body, 0, 12_000))

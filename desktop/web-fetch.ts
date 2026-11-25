@@ -538,7 +538,7 @@ function errorText(code: PublicFetchErrorCode) {
     case 'dns_failed': return 'The page hostname could not be resolved. Use another source.';
     case 'private_network_blocked': return 'The page resolved to a non-public network address and was blocked.';
     case 'unsafe_url': return 'Only public HTTPS URLs without embedded credentials or credential-like query parameters can be fetched.';
-    case 'source_not_allowed': return 'Fetch only a URL supplied by the user or returned by web_search.';
+    case 'source_not_allowed': return 'Fetch only an exact URL from the user message or from a web_search `urls` list. Links inside a search summary are not fetchable unless they are in `urls`.';
     case 'body_too_large': return 'The page exceeded the response-size limit and was not read.';
     case 'unsupported_content_type': return 'Only bounded HTML or text pages can be read.';
     case 'redirect_limit': return 'The page exceeded the redirect limit.';
