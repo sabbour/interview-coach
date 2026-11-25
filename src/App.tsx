@@ -33,6 +33,7 @@ import {
   saveSettings,
 } from './preferences';
 import { SettingsPanel } from './SettingsPanel';
+import { ReviewCoach, type DesktopReviewContent } from './ReviewCoach';
 import {
   MAI_VOICE_URI,
   pinVoiceSettings,
@@ -461,12 +462,7 @@ function App() {
     answerVersion: string;
     status: 'pending' | 'completed' | 'unavailable';
   } | null>(null);
-  const [desktopReview, setDesktopReview] = useState<{
-    interviewId: string;
-    keep: string[];
-    change: string[];
-    exercise: string[];
-  } | null>(null);
+  const [desktopReview, setDesktopReview] = useState<DesktopReviewContent | null>(null);
   const [desktopReviewPending, setDesktopReviewPending] = useState(false);
   const [desktopReviewError, setDesktopReviewError] = useState('');
   const [feedback, setFeedback] = useState<FeedbackState>(freshFeedback);
@@ -738,6 +734,7 @@ function App() {
       { kind: 'review', interviewId: session.id },
     ))
     : [];
+  const reviewAnswerCount = session ? Object.keys(session.answers).length : 0;
   const liveCovered = currentQuestion
     ? savedAnswer?.covered ?? (isDesktopApp ? [] : scoreAnswer(answerDraft, currentQuestion))
     : [];
@@ -4948,40 +4945,15 @@ function App() {
           </section>
           <ActivityTrace label="Review activity" steps={reviewActivitySteps} />
 
-          {desktopReviewPending && (
-            <section className="question-review" aria-label="Coach review status">
-              <h2>Coach review</h2>
-              <p>Coach review is in progress. Your answer summary is available below.</p>
-            </section>
-          )}
-          {desktopReviewError && (
-            <section className="question-review" aria-label="Coach review status">
-              <h2>Coach review</h2>
-              <p role="status">{desktopReviewError}</p>
-            </section>
-          )}
-          {desktopReview?.interviewId === session.id && (
-            <section className="question-review" aria-labelledby="desktop-review-title">
-              <h2 id="desktop-review-title">Coach review</h2>
-              {([
-                ['Keep doing', desktopReview.keep],
-                ['Change', desktopReview.change],
-                ['Practice', desktopReview.exercise],
-              ] as const).map(([label, items]) => items.length > 0 && (
-                <div className="review-list" key={label}>
-                  <h3>{label}</h3>
-                  {items.map((text, index) => (
-                    <article className="review-row" key={`${label}-${index}`}>
-                      <MarkdownText text={text} />
-                    </article>
-                  ))}
-                </div>
-              ))}
-            </section>
-          )}
+          <ReviewCoach
+            interviewId={session.id}
+            review={desktopReview}
+            pending={desktopReviewPending}
+            error={desktopReviewError}
+          />
 
-          <section className="review-summary">
-            {Object.keys(session.answers).length > 0 ? (
+          <section className={`review-summary${reviewAnswerCount === 0 ? ' review-summary--empty' : ''}`}>
+            {reviewAnswerCount > 0 ? (
               <>
                 <div className="coverage-total">
                   <strong>
@@ -4999,9 +4971,9 @@ function App() {
                   <span>answer points covered</span>
                 </div>
                 <div>
-                  <strong>{Object.keys(session.answers).length} questions answered</strong>
+                  <strong>{reviewAnswerCount} questions answered</strong>
                   <span>
-                    {session.questions.length - Object.keys(session.answers).length} not practiced
+                    {session.questions.length - reviewAnswerCount} not practiced
                   </span>
                 </div>
               </>
