@@ -137,6 +137,7 @@ import {
 import {
   COACH_APPROACH_MESSAGE,
   canStartCoachPlayback,
+  coachAutoplayBelongsTo,
   coachAutoplayDecision,
   coachEvaluationForAnswer,
   coachEvaluationMessage,
@@ -147,6 +148,7 @@ import {
   interviewerStatusText,
   isActiveCoachAnswer,
   usesRuntimeFeedback,
+  type CoachAutoplayItem,
 } from './coach-feedback';
 import { contiguousAnsweredCount, nextReadyQuestion, shouldPrefetchBase } from './question-buffer';
 import {
@@ -470,12 +472,9 @@ function App() {
   const [feedbackPlaybackPending, setFeedbackPlaybackPending] = useState(false);
   const [questionPlaybackPending, setQuestionPlaybackPending] = useState(false);
   const questionPlaybackPendingRef = useRef(false);
-  const [coachAutoplay, setCoachAutoplay] = useState<{
-    key: string;
-    text: string;
-    source: 'reply' | 'feedback';
-  } | null>(null);
+  const [coachAutoplay, setCoachAutoplay] = useState<CoachAutoplayItem | null>(null);
   const coachAutoplayedRef = useRef(new Set<string>());
+  const coachPlaybackQuestionKeyRef = useRef('');
   const [, setCoachAutoplayCheck] = useState(0);
   const coachEvaluationKeyRef = useRef('');
   const [coachAudioNote, setCoachAudioNote] = useState('');
@@ -736,6 +735,7 @@ function App() {
     : '';
   const coachAudioActive = feedbackPlaying || feedbackPlaybackPending;
   const playingCoachKey = coachAudioActive ? coachPlayingKey : '';
+  const playingLastAnswerFeedback = playingCoachKey.startsWith('feedback:');
   const reviewActivitySteps = session
     ? activitySteps.filter((step) => matchesActivityTarget(
       step.target,
@@ -1405,6 +1405,7 @@ function App() {
 
   const stopAudio = () => {
     localSpeechGenerationRef.current += 1;
+    coachPlaybackQuestionKeyRef.current = '';
     questionAudioRef.current?.pause();
     feedbackAudioRef.current?.pause();
     stopCloudAudio();
@@ -1841,8 +1842,12 @@ function App() {
     key: string,
     text: string,
     onFailure: () => void,
+    questionKey?: string,
   ) => {
     if (!session) return;
+    const current = sessionRef.current;
+    if (questionKey && (!current
+      || `${current.id}:${current.questions[current.currentIndex]?.id}` !== questionKey)) return;
     const speechText = stripMarkdownForSpeech(text);
     if (!speechText) return;
     coachAutoplayedRef.current.add(key);
@@ -1856,6 +1861,8 @@ function App() {
       session.providerSettings ?? providerSettings,
       session.id,
     );
+    // playRoleAudio stops older audio first, so bind this reply to its question after that.
+    if (questionKey) coachPlaybackQuestionKeyRef.current = questionKey;
     const generation = localSpeechGenerationRef.current;
     setCoachPlayingKey(key);
     setFeedbackPlaybackPending(true);
@@ -2017,7 +2024,7 @@ function App() {
       if (!isCurrentRequest()) return;
       mergeActivities(reply.activities);
       setCoachThread((thread) => [...thread, { role: 'coach', text: reply.text, key: `reply:${requestId}` }]);
-      setCoachAutoplay({ key: `reply:${requestId}`, text: reply.text, source: 'reply' });
+      setCoachAutoplay({ key: `reply:${requestId}`, text: reply.text, source: 'reply', questionKey });
     } catch {
       if (isCurrentRequest()) {
         setCoachRequestError(kind === 'approach'
@@ -2035,14 +2042,14 @@ function App() {
   const sendCoachMessage = () => askCoachWith('message');
 
   const hearCoachReply = async (turn: CoachTurn) => {
-    if (!turn.key) return;
+    if (!turn.key || !session || !currentQuestion) return;
     if (playingCoachKey === turn.key) {
       stopAudio();
       return;
     }
     await playCoachAudio(turn.key, turn.text, () => {
       setCoachRequestError('The reply is ready. Audio could not start.');
-    });
+    }, `${session.id}:${currentQuestion.id}`);
   };
 
   const toggleEvaluatedFeedback = () => {
@@ -2161,6 +2168,10 @@ function App() {
     const questionKey = session && currentQuestion ? `${session.id}:${currentQuestion.id}` : '';
     if (currentQuestionKeyRef.current !== questionKey) {
       currentQuestionKeyRef.current = questionKey;
+      if (coachPlaybackQuestionKeyRef.current && coachPlaybackQuestionKeyRef.current !== questionKey) {
+        stopAudio();
+      }
+      setCoachActivityRequestId(null);
       setActiveTurn(null);
       setActivePrefetch((current) => {
         if (!session || !currentQuestion || !current || current.interviewId !== session.id) return null;
@@ -2233,8 +2244,8 @@ function App() {
           coachEvaluationKeyRef.current = '';
         }
       }
-      setCoachAutoplay((current) => current?.source === 'feedback'
-        && current.key.startsWith(`feedback:${session.id}:`) ? current : null);
+      setCoachAutoplay((current) => current
+        && coachAutoplayBelongsTo(current, session.id, questionKey) ? current : null);
     }
   }, [session?.id, currentQuestion?.id]);
 
@@ -2292,6 +2303,8 @@ function App() {
     const synthBusy = Boolean(synth?.speaking || synth?.pending);
     const decision = coachAutoplayDecision({
       alreadyPlayed: coachAutoplayedRef.current.has(coachAutoplay.key),
+      forCurrentQuestion: Boolean(session)
+        && coachAutoplayBelongsTo(coachAutoplay, session?.id ?? '', questionKey),
       onCallScreen: screen === 'call' && Boolean(questionKey),
       visible: pageVisible,
       settingsOpen,
@@ -2317,7 +2330,12 @@ function App() {
       setCoachAutoplay(null);
       return;
     }
-    void playCoachAudio(coachAutoplay.key, coachAutoplay.text, coachAudioFailed);
+    void playCoachAudio(
+      coachAutoplay.key,
+      coachAutoplay.text,
+      coachAudioFailed,
+      coachAutoplay.source === 'reply' ? coachAutoplay.questionKey : undefined,
+    );
   });
 
   useEffect(() => {
@@ -4661,7 +4679,9 @@ function App() {
                 <div className="feedback-cue-copy">
                   <span>Coaching cue</span>
                   <strong>
-                    {runtimeFeedback
+                    {playingLastAnswerFeedback
+                      ? 'Feedback on your last answer'
+                      : runtimeFeedback
                       ? 'Ask Coach how to approach this question.'
                       : feedback.pending ? 'Feedback waits until you finish your answer' : 'Hear feedback when you are ready'}
                   </strong>
