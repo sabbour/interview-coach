@@ -1,6 +1,7 @@
 import type {
   SpeechCaptureEvent,
   SpeechCaptureFinished,
+  SpeechCaptureSegment,
   SpeechCaptureSession,
 } from '../desktop/contracts';
 import {
@@ -8,6 +9,12 @@ import {
   microphoneStartErrorMessage,
 } from './microphones';
 import { appendDictationText } from './dictation';
+
+export type CommittedSpeechSegment = SpeechCaptureSegment & {
+  start: number;
+  end: number;
+  draft: string;
+};
 
 export type StartAudioCapture = (
   sendFrame: (pcm: Uint8Array) => void,
@@ -29,6 +36,7 @@ export function appendMissingCaptureText(
   const capturedInDraft = draft.startsWith(initialDraft)
     ? draft.slice(initialDraft.length).trim()
     : '';
+  if (capturedInDraft.includes(text) || draft.includes(text)) return draft;
   if (text.startsWith(capturedInDraft)) {
     const missing = text.slice(capturedInDraft.length).trim();
     return missing ? appendDictationText(draft, missing) : draft;
@@ -37,10 +45,76 @@ export function appendMissingCaptureText(
   return appendDictationText(draft, text);
 }
 
+export function reconcileCaptureSegments(
+  draft: string,
+  initialDraft: string,
+  emittedSegments: readonly CommittedSpeechSegment[],
+  result: SpeechCaptureFinished,
+) {
+  if (result.segments.length === 0) {
+    return appendMissingCaptureText(draft, initialDraft, result.text);
+  }
+  const resultText = result.text.trim();
+  if (resultText && draft.trimEnd().endsWith(resultText)) return draft;
+
+  const emittedBySequence = new Map(emittedSegments.map((segment) => [segment.sequence, segment]));
+  const replacements: { start: number; end: number; text: string }[] = [];
+  const additions: string[] = [];
+  for (const segment of result.segments) {
+    const emitted = emittedBySequence.get(segment.sequence);
+    if (!emitted) {
+      additions.push(segment.text);
+      continue;
+    }
+    if (emitted.text === segment.text) continue;
+
+    const range = remapCaptureRange(emitted.draft, draft, emitted.start, emitted.end);
+    if (range) {
+      replacements.push({ ...range, text: segment.text });
+    } else {
+      additions.push(segment.text);
+    }
+  }
+  let nextDraft = draft;
+  for (const replacement of replacements.sort((left, right) => right.start - left.start)) {
+    nextDraft = `${nextDraft.slice(0, replacement.start)}${replacement.text}${nextDraft.slice(replacement.end)}`;
+  }
+  for (const addition of additions) nextDraft = appendDictationText(nextDraft, addition);
+  return nextDraft;
+}
+
+function remapCaptureRange(
+  previousDraft: string,
+  currentDraft: string,
+  start: number,
+  end: number,
+) {
+  let prefix = 0;
+  const prefixLimit = Math.min(previousDraft.length, currentDraft.length);
+  while (prefix < prefixLimit && previousDraft[prefix] === currentDraft[prefix]) prefix += 1;
+
+  let suffix = 0;
+  const suffixLimit = Math.min(previousDraft.length - prefix, currentDraft.length - prefix);
+  while (suffix < suffixLimit
+    && previousDraft[previousDraft.length - 1 - suffix] === currentDraft[currentDraft.length - 1 - suffix]) {
+    suffix += 1;
+  }
+
+  const oldEditEnd = previousDraft.length - suffix;
+  const newEditEnd = currentDraft.length - suffix;
+  if (prefix >= end) return { start, end };
+  if (oldEditEnd <= start) {
+    const delta = newEditEnd - oldEditEnd;
+    return { start: start + delta, end: end + delta };
+  }
+  return null;
+}
+
 export function createDesktopCaptureLifecycle(options: {
   openCapture: () => Promise<SpeechCaptureSession>;
   startAudio: StartAudioCapture;
-  onFinalText: (text: string) => void;
+  onFinalText: (text: string, sequence: number) => void;
+  onPartialText?: (text: string) => void;
   onError: (message: string) => void;
 }) {
   let state: 'idle' | 'starting' | 'active' | 'finishing' | 'cancelling' | 'closed' = 'idle';
@@ -50,6 +124,7 @@ export function createDesktopCaptureLifecycle(options: {
   let frameSequence = 0;
   let segmentSequence = 0;
   const pendingFrames: Uint8Array[] = [];
+  const isStopped = () => state === 'closed' || state === 'cancelling';
 
   const sendFrame = (pcm: Uint8Array) => {
     if (state === 'active' && session) {
@@ -75,15 +150,22 @@ export function createDesktopCaptureLifecycle(options: {
 
   const handleEvent = (event: SpeechCaptureEvent) => {
     if (state === 'closed' || state === 'cancelling') return;
-    if (event.type === 'final') {
+    if (event.type === 'partial') {
+      if (state === 'active' || state === 'finishing') options.onPartialText?.(event.text);
+    } else if (event.type === 'final') {
       if (event.sequence !== segmentSequence) {
         options.onError('Speech recognition returned an out-of-order segment. Type the rest of your answer.');
         void cancel();
         return;
       }
       segmentSequence += 1;
-      options.onFinalText(event.text);
+      options.onPartialText?.('');
+      options.onFinalText(event.text, event.sequence);
+    } else if (event.type === 'finished') {
+      options.onPartialText?.('');
+      state = 'closed';
     } else if (event.type === 'error') {
+      options.onPartialText?.('');
       options.onError('Speech recognition stopped. Type or continue from the captured text.');
       void cancel();
     }
@@ -122,7 +204,11 @@ export function createDesktopCaptureLifecycle(options: {
       stopAudio = null;
       return await session.finish();
     } catch (error) {
-      options.onError('Speech recognition could not finish. Type or continue from the captured text.');
+      if (!isStopped()) {
+        state = 'closed';
+        options.onPartialText?.('');
+        options.onError('Speech recognition could not finish. Type or continue from the captured text.');
+      }
       throw error;
     } finally {
       await cleanup();
@@ -132,6 +218,7 @@ export function createDesktopCaptureLifecycle(options: {
   const cancel = async () => {
     if (state === 'closed') return;
     state = 'cancelling';
+    options.onPartialText?.('');
     try {
       await stopAudio?.();
       stopAudio = null;

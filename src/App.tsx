@@ -66,7 +66,7 @@ import { SetupSourceSummaryRows } from './setup-source-summary';
 import { WindowControls } from './WindowControls';
 import { isFoundryReady } from './provider-readiness';
 import { composerEnterAction, insertComposerNewline } from './composer-keyboard';
-import { runSingleFlight, serializeAsync } from './async-control';
+import { serializeAsync } from './async-control';
 import {
   activityTraceRevision,
   canSkipQuestion,
@@ -150,10 +150,11 @@ import {
 } from './coach-feedback';
 import { contiguousAnsweredCount, nextReadyQuestion, shouldPrefetchBase } from './question-buffer';
 import {
-  appendMissingCaptureText,
   createDesktopCaptureLifecycle,
   isCompletedEmptyCapture,
+  reconcileCaptureSegments,
   startPcmAudioWorklet,
+  type CommittedSpeechSegment,
 } from './speech-capture';
 
 type Screen = 'setup' | 'call' | 'review';
@@ -421,6 +422,7 @@ function App() {
   const [microphoneDeviceId, setMicrophoneDeviceId] = useState(loadMicrophoneDeviceId);
   const microphoneRefreshSeqRef = useRef(0);
   const [speechCapturePending, setSpeechCapturePending] = useState(false);
+  const [desktopCaptureInterim, setDesktopCaptureInterim] = useState('');
   const [speechPreviewMessage, setSpeechPreviewMessage] = useState<Partial<Record<VoiceRole, string>>>({});
   const [savedAttempts, setSavedAttempts] = useState<SavedAttempt[]>([]);
   const [attemptsLoading, setAttemptsLoading] = useState(false);
@@ -510,7 +512,9 @@ function App() {
   const desktopCapturePurposeRef = useRef<'setup' | 'answer' | 'coach' | 'test' | null>(null);
   const desktopCaptureStartRef = useRef<Promise<void> | null>(null);
   const desktopCaptureFinishRef = useRef<Promise<SpeechCaptureFinished | null> | null>(null);
+  const desktopCaptureFinishOwnerRef = useRef<ReturnType<typeof createDesktopCaptureLifecycle> | null>(null);
   const desktopCaptureDraftStartRef = useRef('');
+  const desktopCaptureFinalSegmentsRef = useRef<CommittedSpeechSegment[]>([]);
   const recipientSwitchQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const localModelTestTranscriptRef = useRef('');
   const localModelTestGenerationRef = useRef(0);
@@ -917,30 +921,62 @@ function App() {
     const setupGeneration = purpose === 'setup' ? setupChatGeneration.current : null;
     const isCurrentCapture = () => setupGeneration === null
       || isCurrentSetupEpoch(setupChatGeneration, setupGeneration);
-    if (purpose === 'answer') desktopCaptureDraftStartRef.current = answerDraftRef.current;
+    desktopCaptureDraftStartRef.current = purpose === 'setup'
+      ? draftRef.current
+      : purpose === 'answer'
+        ? answerDraftRef.current
+        : purpose === 'coach'
+          ? coachDraftRef.current
+          : localModelTestTranscriptRef.current;
+    desktopCaptureFinalSegmentsRef.current = [];
+    setDesktopCaptureInterim('');
     let capture: ReturnType<typeof createDesktopCaptureLifecycle>;
     capture = createDesktopCaptureLifecycle({
       openCapture: () => window.interviewCoach!.speech.openCapture(),
       startAudio: (sendFrame) => startPcmAudioWorklet(sendFrame, microphoneDeviceId),
-      onFinalText: (text) => {
+      onPartialText: (text) => {
         if (desktopCaptureRef.current !== capture || !isCurrentCapture()) return;
+        setDesktopCaptureInterim(text.trim());
+      },
+      onFinalText: (text, sequence) => {
+        if (desktopCaptureRef.current !== capture || !isCurrentCapture()) return;
+        const record = (before: string, after: string) => {
+          const cleanText = text.trim();
+          if (!cleanText || !after.startsWith(before)) return;
+          const start = after.length - cleanText.length;
+          desktopCaptureFinalSegmentsRef.current.push({
+            sequence,
+            text: cleanText,
+            start,
+            end: after.length,
+            draft: after,
+          });
+        };
         if (purpose === 'test') {
+          const before = localModelTestTranscriptRef.current;
           const next = appendDictationText(localModelTestTranscriptRef.current, text);
+          record(before, next);
           localModelTestTranscriptRef.current = next;
           setLocalModelTestTranscript(next);
           return;
         }
         if (purpose === 'setup') {
+          const before = draftRef.current;
           const next = appendDictationText(draftRef.current, text);
+          record(before, next);
           draftRef.current = next;
           setDraft(next);
           setSetupMessage('');
         } else if (purpose === 'coach') {
+          const before = coachDraftRef.current;
           const next = appendDictationText(coachDraftRef.current, text);
+          record(before, next);
           coachDraftRef.current = next;
           setCoachDraft(next);
         } else {
+          const before = answerDraftRef.current;
           const next = appendDictationText(answerDraftRef.current, text);
+          record(before, next);
           answerDraftRef.current = next;
           setAnswerDraft(next);
           setMicRetrySuggested(false);
@@ -949,10 +985,16 @@ function App() {
       },
       onError: (message) => {
         if (desktopCaptureRef.current !== capture || !isCurrentCapture()) return;
+        setDesktopCaptureInterim('');
+        desktopCaptureDraftStartRef.current = '';
+        desktopCaptureFinalSegmentsRef.current = [];
         desktopCaptureRef.current = null;
         desktopCapturePurposeRef.current = null;
         desktopCaptureStartRef.current = null;
-        desktopCaptureFinishRef.current = null;
+        if (desktopCaptureFinishOwnerRef.current === capture) {
+          desktopCaptureFinishOwnerRef.current = null;
+          desktopCaptureFinishRef.current = null;
+        }
         setSpeechCapturePending(false);
         if (purpose === 'test') {
           if (localModelTestTimeoutRef.current !== null) {
@@ -1000,17 +1042,17 @@ function App() {
       if (desktopCaptureRef.current !== capture || !capture.isActive() || !isCurrentCapture()) return;
       if (purpose === 'setup') {
         setSetupDictationListening(true);
-        setSetupDictationNote('Listening on this PC. Final text is added to your draft.');
+        setSetupDictationNote('Listening on this PC. Live words appear below; final words are added to your draft.');
       } else if (purpose === 'test') {
         setLocalModelTestRunning(true);
         setLocalModelTestMessage('Listening. Say a few words, then select Stop test.');
       } else if (purpose === 'coach') {
         setListening(true);
-        setMicNote('Listening on this PC. Select Send to coach when you are done.');
+        setMicNote('Listening on this PC. Live words appear below. Select Send to coach when you are done.');
       } else {
         setListening(true);
         setSpokenTurn(true);
-        setMicNote('Listening on this PC. Finish answer when you are done.');
+        setMicNote('Listening on this PC. Live words appear below. Finish answer when you are done.');
       }
     } catch {
       // The helper reports a safe message; typed input remains available.
@@ -1029,13 +1071,14 @@ function App() {
     }
   };
 
-  const finishDesktopCaptureWork = async (): Promise<SpeechCaptureFinished | null> => {
-    const capture = desktopCaptureRef.current;
-    const purpose = desktopCapturePurposeRef.current;
-    if (!capture || !purpose) return null;
+  const finishDesktopCaptureWork = async (
+    capture: ReturnType<typeof createDesktopCaptureLifecycle>,
+    purpose: 'setup' | 'answer' | 'coach' | 'test',
+  ): Promise<SpeechCaptureFinished | null> => {
     const setupGeneration = purpose === 'setup' ? setupChatGeneration.current : null;
     const isCurrentCapture = () => setupGeneration === null
       || isCurrentSetupEpoch(setupChatGeneration, setupGeneration);
+    const initialDraft = desktopCaptureDraftStartRef.current;
     await desktopCaptureStartRef.current?.catch(() => {});
     if (!capture.isActive()) {
       if (desktopCaptureRef.current === capture) {
@@ -1046,9 +1089,16 @@ function App() {
     }
     try {
       const result = await capture.finish();
-      if (!isCurrentCapture()) return null;
+      if (!isCurrentCapture() || desktopCaptureRef.current !== capture) return null;
+      const emittedSegments = [...desktopCaptureFinalSegmentsRef.current];
+      setDesktopCaptureInterim('');
       if (purpose === 'test') {
-        const transcript = localModelTestTranscriptRef.current.trim() || result.text.trim();
+        const transcript = reconcileCaptureSegments(
+          localModelTestTranscriptRef.current,
+          initialDraft,
+          emittedSegments,
+          result,
+        ).trim();
         if (result.status === 'completed' && transcript) {
           localModelTestTranscriptRef.current = transcript;
           setLocalModelTestTranscript(transcript);
@@ -1065,11 +1115,24 @@ function App() {
           setLocalModelTestTranscript('');
           setLocalModelTestMessage('Audio reached the local recognizer, but it found no words. Select Test microphone, then speak a short sentence while the test runs.');
         }
+      } else if (purpose === 'setup') {
+        const nextDraft = reconcileCaptureSegments(
+          draftRef.current,
+          initialDraft,
+          emittedSegments,
+          result,
+        );
+        if (nextDraft !== draftRef.current) {
+          draftRef.current = nextDraft;
+          setDraft(nextDraft);
+          setSetupMessage('');
+        }
       } else if (purpose === 'answer') {
-        const nextDraft = appendMissingCaptureText(
+        const nextDraft = reconcileCaptureSegments(
           answerDraftRef.current,
-          desktopCaptureDraftStartRef.current,
-          result.text,
+          initialDraft,
+          emittedSegments,
+          result,
         );
         if (nextDraft !== answerDraftRef.current) {
           answerDraftRef.current = nextDraft;
@@ -1094,6 +1157,16 @@ function App() {
           setMicNote('Speech capture finished. Captured words are saved in your draft.');
         }
       } else if (purpose === 'coach') {
+        const nextDraft = reconcileCaptureSegments(
+          coachDraftRef.current,
+          initialDraft,
+          emittedSegments,
+          result,
+        );
+        if (nextDraft !== coachDraftRef.current) {
+          coachDraftRef.current = nextDraft;
+          setCoachDraft(nextDraft);
+        }
         setMicNote('Speech capture finished. You can continue typing to Coach.');
       }
       return result;
@@ -1101,6 +1174,9 @@ function App() {
       return null;
     } finally {
       if (desktopCaptureRef.current === capture && isCurrentCapture()) {
+        setDesktopCaptureInterim('');
+        desktopCaptureDraftStartRef.current = '';
+        desktopCaptureFinalSegmentsRef.current = [];
         desktopCaptureRef.current = null;
         desktopCapturePurposeRef.current = null;
         setSpeechCapturePending(false);
@@ -1121,10 +1197,32 @@ function App() {
     }
   };
 
-  const finishDesktopCapture = () => runSingleFlight(
-    desktopCaptureFinishRef,
-    finishDesktopCaptureWork,
-  );
+  const finishDesktopCapture = () => {
+    const capture = desktopCaptureRef.current;
+    const purpose = desktopCapturePurposeRef.current;
+    if (!capture || !purpose) return Promise.resolve<SpeechCaptureFinished | null>(null);
+    if (desktopCaptureFinishOwnerRef.current === capture && desktopCaptureFinishRef.current) {
+      return desktopCaptureFinishRef.current;
+    }
+    const pending = finishDesktopCaptureWork(capture, purpose);
+    desktopCaptureFinishOwnerRef.current = capture;
+    desktopCaptureFinishRef.current = pending;
+    void pending.then(
+      () => {
+        if (desktopCaptureFinishOwnerRef.current === capture) {
+          desktopCaptureFinishOwnerRef.current = null;
+          desktopCaptureFinishRef.current = null;
+        }
+      },
+      () => {
+        if (desktopCaptureFinishOwnerRef.current === capture) {
+          desktopCaptureFinishOwnerRef.current = null;
+          desktopCaptureFinishRef.current = null;
+        }
+      },
+    );
+    return pending;
+  };
 
   const cancelDesktopCapture = async (note?: string) => {
     const capture = desktopCaptureRef.current;
@@ -1135,6 +1233,13 @@ function App() {
       || isCurrentSetupEpoch(setupChatGeneration, setupGeneration);
     desktopCaptureRef.current = null;
     desktopCapturePurposeRef.current = null;
+    if (desktopCaptureFinishOwnerRef.current === capture) {
+      desktopCaptureFinishOwnerRef.current = null;
+      desktopCaptureFinishRef.current = null;
+    }
+    setDesktopCaptureInterim('');
+    desktopCaptureDraftStartRef.current = '';
+    desktopCaptureFinalSegmentsRef.current = [];
     try {
       await capture.cancel();
     } finally {
@@ -4296,6 +4401,12 @@ function App() {
                       : setupDictationNote
                 )}</p>
               </div>
+              {setupDictationListening && desktopCaptureInterim && (
+                <p className="capture-interim" role="status" aria-live="polite">
+                      <strong>Live transcript · not saved</strong>
+                      <span>{desktopCaptureInterim}</span>
+                </p>
+              )}
               <div className="setup-meta setup-footer">
                 <button
                   className="sample-button"
@@ -4656,6 +4767,12 @@ function App() {
                   {microphoneBlockReason ?? micNote}
                 </p>
               </div>
+              {listening && desktopCaptureInterim && (
+                <p className="capture-interim capture-interim--call" role="status" aria-live="polite">
+                  <strong>Live transcript · not saved</strong>
+                  <span>{desktopCaptureInterim}</span>
+                </p>
+              )}
               <div className={`answer-composer${composerDestination === 'coach' ? ' coach-composer' : ''}`}>
                 <label className="sr-only" htmlFor="answer-draft">
                   {composerDestination === 'coach' ? 'Message to Coach' : 'Type your answer'}
@@ -4928,6 +5045,7 @@ function App() {
           localModelTestMessage={localModelTestMessage}
           localModelTestRunning={localModelTestRunning}
           localModelTestTranscript={localModelTestTranscript}
+          localModelTestInterimTranscript={desktopCaptureInterim}
           microphoneDevices={microphoneDevices}
           microphoneDeviceId={microphoneDeviceId}
           microphoneDeviceMissing={microphoneMissing}

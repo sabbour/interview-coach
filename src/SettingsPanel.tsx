@@ -36,6 +36,7 @@ type SettingsPanelProps = {
   localModelTestMessage: string;
   localModelTestRunning: boolean;
   localModelTestTranscript: string;
+  localModelTestInterimTranscript: string;
   microphoneDevices: MicrophoneChoice[];
   microphoneDeviceId: string;
   microphoneDeviceMissing: boolean;
@@ -310,6 +311,7 @@ export function SettingsPanel({
   localModelTestMessage,
   localModelTestRunning,
   localModelTestTranscript,
+  localModelTestInterimTranscript,
   microphoneDevices,
   microphoneDeviceId,
   microphoneDeviceMissing,
@@ -551,6 +553,12 @@ export function SettingsPanel({
                   <p className="local-model-transcript" role="status">
                     <strong>Captured words</strong>
                     <span>{localModelTestTranscript}</span>
+                  </p>
+                )}
+                {localModelTestRunning && localModelTestInterimTranscript && (
+                  <p className="capture-interim capture-interim--settings" role="status" aria-live="polite">
+                    <strong>Live transcript · not saved</strong>
+                    <span>{localModelTestInterimTranscript}</span>
                   </p>
                 )}
                 {localModelTestMessage && <p className="connection-test" role="status">{localModelTestMessage}</p>}
