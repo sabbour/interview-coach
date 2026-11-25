@@ -108,6 +108,15 @@ export function coachEvaluationMessage(
   return 'Coach could not evaluate your last answer.';
 }
 
+export function coachFeedbackBadgeLabel(
+  evaluation: CoachEvaluationStatus,
+  feedback: CoachFeedbackView | null,
+) {
+  if (feedback?.status === 'ready') return 'Ready';
+  if (evaluation === 'pending' || feedback?.status === 'pending') return 'Checking';
+  return 'Unavailable';
+}
+
 export function interviewerStatusText(state: {
   speaking: boolean;
   failed: boolean;

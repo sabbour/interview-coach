@@ -1432,14 +1432,51 @@ button:disabled {
   font-size: 14px;
 }
 
-.coach-evaluation > p {
-  margin: 12px 0 0;
+.coach-evaluation {
+  margin-top: 22px;
+  padding: 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--field);
+}
+
+.coach-evaluation-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.coach-evaluation-heading > div > span,
+.coach-evaluation-heading > span {
+  display: block;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.coach-evaluation-heading h3 {
+  margin: 2px 0 0;
+  font-size: 18px;
+  letter-spacing: -0.01em;
+}
+
+.coach-evaluation-heading > span {
+  flex: 0 0 auto;
+  padding: 4px 8px;
+  border: 1px solid var(--divider);
+  border-radius: 999px;
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.coach-evaluation-status {
+  margin: 10px 0 0;
   color: var(--muted);
   font-size: 14px;
 }
 
 .coach-evaluation .activity-trace {
-  margin: 8px 0 14px;
+  margin: 10px 0 0;
 }
 
 .coach-feedback {

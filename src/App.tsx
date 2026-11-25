@@ -141,6 +141,7 @@ import {
   coachAutoplayDecision,
   coachEvaluationForAnswer,
   coachEvaluationMessage,
+  coachFeedbackBadgeLabel,
   coachFeedbackLines,
   coachFeedbackSpeech,
   coachFeedbackView,
@@ -4591,7 +4592,18 @@ function App() {
               <ActivityTrace label="Interview activity" steps={callActivitySteps} />
               {coachEvaluation?.interviewId === session.id && (
                 <div className="coach-evaluation" aria-label="Coach evaluation">
-                  <p role="status">{coachEvaluationMessage(coachEvaluation.status, evaluatedFeedback)}</p>
+                  <div className="coach-evaluation-heading">
+                    <div>
+                      <span>From your previous answer</span>
+                      <h3>Coach feedback</h3>
+                    </div>
+                    <span role="status">
+                      {coachFeedbackBadgeLabel(coachEvaluation.status, evaluatedFeedback)}
+                    </span>
+                  </div>
+                  <p className="coach-evaluation-status">
+                    {coachEvaluationMessage(coachEvaluation.status, evaluatedFeedback)}
+                  </p>
                   {evaluatedFeedback?.status === 'ready' && (
                     <>
                       <dl className="coach-feedback">
@@ -4677,12 +4689,12 @@ function App() {
                   </span>
                 </div>
                 <div className="feedback-cue-copy">
-                  <span>Coaching cue</span>
+                  <span>{playingLastAnswerFeedback ? 'From your previous answer' : 'For this question'}</span>
                   <strong>
                     {playingLastAnswerFeedback
                       ? 'Feedback on your last answer'
                       : runtimeFeedback
-                      ? 'Ask Coach how to approach this question.'
+                      ? 'Want a suggested approach?'
                       : feedback.pending ? 'Feedback waits until you finish your answer' : 'Hear feedback when you are ready'}
                   </strong>
                 </div>

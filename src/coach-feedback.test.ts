@@ -6,6 +6,7 @@ import {
   coachAutoplayDecision,
   coachEvaluationForAnswer,
   coachEvaluationMessage,
+  coachFeedbackBadgeLabel,
   coachFeedbackView,
   feedbackSpeechText,
   interviewerStatusText,
@@ -94,6 +95,17 @@ describe('Coach feedback view', () => {
     expect(interviewerStatusText({ speaking: false, failed: false, preparing: true }))
       .toBe('Interviewer is preparing…');
     expect(interviewerStatusText({ speaking: false, failed: false, preparing: false })).toBe('Interviewer ready');
+  });
+
+  it('keeps the feedback badge checking until written feedback resolves', () => {
+    expect(coachFeedbackBadgeLabel('completed', { status: 'pending' })).toBe('Checking');
+    expect(coachFeedbackBadgeLabel('pending', { status: 'unavailable' })).toBe('Checking');
+    expect(coachFeedbackBadgeLabel('completed', { status: 'unavailable' })).toBe('Unavailable');
+    expect(coachFeedbackBadgeLabel('unavailable', {
+      status: 'ready',
+      lines: [],
+      speech: '',
+    })).toBe('Ready');
   });
 });
 

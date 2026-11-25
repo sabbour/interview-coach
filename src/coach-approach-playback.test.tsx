@@ -344,8 +344,19 @@ it('still plays viewed feedback, a new reply once, and manual replays', async ()
   await call.reachFollowUp();
   await waitFor(() => call.played.includes(FEEDBACK), 'feedback autoplay');
   expect(call.played.indexOf(FEEDBACK)).toBeGreaterThan(call.played.indexOf(FOLLOW_UP));
+  expect(call.container.querySelector('.coach-evaluation-heading h3')?.textContent)
+    .toBe('Coach feedback');
+  expect(call.container.querySelector('.coach-evaluation-heading > div > span')?.textContent)
+    .toBe('From your previous answer');
   expect(call.container.querySelector('.feedback-cue-copy strong')?.textContent)
     .toBe('Feedback on your last answer');
+  expect(call.container.querySelector('.feedback-cue-copy > span')?.textContent)
+    .toBe('From your previous answer');
+  await settle();
+  expect(call.container.querySelector('.feedback-cue-copy strong')?.textContent)
+    .toBe('Want a suggested approach?');
+  expect(call.container.querySelector('.feedback-cue-copy > span')?.textContent)
+    .toBe('For this question');
 
   const approach = await call.askApproach();
   expect(approach.request.question.text).toBe(FOLLOW_UP);
