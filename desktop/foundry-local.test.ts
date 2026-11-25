@@ -5,7 +5,9 @@ import {
   createFoundryLocalRecognitionStream,
   FOUNDRY_LOCAL_MODEL_ALIAS,
   FOUNDRY_LOCAL_SAMPLE_PHRASE,
+  FoundryLocalRuntimeMissingError,
   FoundryLocalSpeech,
+  missingFoundryLocalRuntimeFiles,
   readPcm16Wav,
   type FoundryLocalAudioSdk,
 } from './foundry-local';
@@ -101,9 +103,55 @@ describe('Foundry Local model lifecycle', () => {
     }));
     await service.initialize();
     expect(service.status()).toMatchObject({ state: 'error', ready: false });
+    expect(service.status().message).toContain('Reason: native failure.');
     service.retry();
     await waitForState(service, 'ready');
     expect(attempts).toBe(2);
+  });
+
+  it('names the missing Windows runtime files', () => {
+    const libraryPath = 'C:\\app\\prebuilds\\win32-arm64';
+    const present = new Set([path.join(libraryPath, 'foundry_local.dll')]);
+    expect(missingFoundryLocalRuntimeFiles(libraryPath, 'win32', (file) => present.has(file)))
+      .toEqual(['onnxruntime.dll', 'onnxruntime-genai.dll']);
+    expect(missingFoundryLocalRuntimeFiles(libraryPath, 'linux', () => false)).toEqual([]);
+  });
+
+  it('shows the native load cause and recovers on retry', async () => {
+    const libraryPath = 'C:\\app\\prebuilds\\win32-arm64';
+    const failures: Error[] = [
+      new FoundryLocalRuntimeMissingError(['onnxruntime-genai.dll']),
+      new Error(`Failed to configure native loader: Failed to pre-load native library at ${libraryPath}\\foundry_local.dll: `
+        + `LoadLibraryExW failed for '${libraryPath}\\foundry_local.dll': The specified procedure could not be found. (code 127)`),
+    ];
+    const manager = { catalog: { getModel: async () => fakeModel(true) }, dispose: vi.fn() };
+    const service = new FoundryLocalSpeech({
+      appDataPath: 'C:\\fixture',
+      packaged: true,
+      resourcesPath: 'C:\\resources',
+      createManager: () => {
+        const failure = failures.shift();
+        if (failure) throw failure;
+        return manager as never;
+      },
+    });
+
+    await service.initialize();
+    expect(service.status()).toMatchObject({ state: 'error', ready: false });
+    expect(service.status().message).toBe(
+      'Local speech files are missing: onnxruntime-genai.dll. Reinstall Interview Coach. Then select Retry in Settings.',
+    );
+
+    service.retry();
+    await waitForState(service, 'error');
+    expect(service.status().message).toBe(
+      'Local speech could not load foundry_local.dll. Reason: The specified procedure could not be found. (code 127) '
+        + 'Reinstall Interview Coach. Then select Retry in Settings.',
+    );
+
+    service.retry();
+    await waitForState(service, 'ready');
+    expect(service.status()).toMatchObject({ cached: true, ready: true });
   });
 
   it('fails the transcription test when no expected words are returned', async () => {

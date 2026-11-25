@@ -447,6 +447,46 @@ function normalizedQuestionText(text: string) {
   return text.trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US');
 }
 
+const QUESTION_FILLER_WORDS = new Set([
+  'about', 'after', 'before', 'could', 'would', 'should', 'what', 'when', 'where',
+  'which', 'while', 'with', 'your', 'that', 'this', 'then', 'than', 'they', 'have',
+  'from', 'into', 'just', 'tell', 'time', 'make', 'made', 'more', 'most', 'same',
+  'did', 'does', 'were', 'will', 'been', 'being', 'through', 'experience',
+]);
+const QUESTION_ACTION_WORDS = new Set([
+  'build', 'change', 'choose', 'compare', 'decide', 'define', 'describe',
+  'evaluate', 'explain', 'handle', 'identify', 'improve', 'learn', 'measure',
+  'own', 'resolve', 'trade', 'weigh',
+]);
+
+function questionConcepts(text: string) {
+  return new Set(
+    normalizedQuestionText(text)
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .split(' ')
+      .filter((word) => word.length >= 4 && !QUESTION_FILLER_WORDS.has(word))
+      .map((word) => word
+        .replace(/(ingly|edly|ing|ed|es|s)$/u, '')
+        .replace(/^un/u, '')),
+  );
+}
+
+function questionsRepeat(first: string, second: string) {
+  if (normalizedQuestionText(first) === normalizedQuestionText(second)) return true;
+  const firstConcepts = questionConcepts(first);
+  const secondConcepts = questionConcepts(second);
+  const smaller = Math.min(firstConcepts.size, secondConcepts.size);
+  if (smaller < 3) return false;
+  if (Math.abs(firstConcepts.size - secondConcepts.size) > 1) return false;
+  const firstActions = [...firstConcepts].filter((concept) => QUESTION_ACTION_WORDS.has(concept));
+  const secondActions = [...secondConcepts].filter((concept) => QUESTION_ACTION_WORDS.has(concept));
+  if (firstActions.length > 0
+    && secondActions.length > 0
+    && !firstActions.some((action) => secondActions.includes(action))) return false;
+  const shared = [...firstConcepts].filter((concept) => secondConcepts.has(concept)).length;
+  return shared / smaller >= 0.75;
+}
+
 function validateQuestionSequence(questions: readonly PracticeQuestion[]) {
   const ids = new Set<string>();
   const text = new Set<string>();
@@ -957,7 +997,10 @@ export class AgentRuntime {
       };
       if (session.questions.some((existing) =>
         existing.id === followUpQuestion.id
-        || normalizedQuestionText(existing.text) === normalizedQuestionText(followUpQuestion.text))) {
+        || normalizedQuestionText(existing.text) === normalizedQuestionText(followUpQuestion.text)
+        || ((existing.id === parentQuestionId
+          || session.followUpParent.get(existing.id) === parentQuestionId)
+          && questionsRepeat(existing.text, followUpQuestion.text)))) {
         return {
           key: {
             interviewId: turn.interviewId,
@@ -966,7 +1009,7 @@ export class AgentRuntime {
             operation: 'proposeProbe',
           },
           bundleRevision: session.bundle.revision,
-          status: 'failed',
+          status: 'completed',
           followUp: null,
         };
       }

@@ -34,6 +34,11 @@ type ResearchAttempt = {
   errorCode: string | null;
 };
 
+type QuestionResearch = {
+  sources: ResearchSource[];
+  attempts: ResearchAttempt[];
+};
+
 export type AutomaticProtocolOptions = {
   endpoint: string;
   deployment: string;
@@ -106,6 +111,47 @@ function companyResearchContext(request: JsonRecord) {
   return { company, role, stage };
 }
 
+function fallbackResearchQueries(context: { company: string; role: string; stage: string }) {
+  return [
+    `${context.company} careers interview process ${context.role}`,
+    `${context.company} interview preparation ${context.role} ${context.stage}`,
+    `${context.company} ${context.role} interview candidate guidance`,
+  ]
+    .map((query) => query.trim().slice(0, 200))
+    .filter((query, index, values) => values.indexOf(query) === index);
+}
+
+function questionResearchKey(request: JsonRecord) {
+  const context = companyResearchContext(request);
+  return context
+    ? JSON.stringify([context.company.toLowerCase(), context.role.toLowerCase(), context.stage.toLowerCase()])
+    : null;
+}
+
+async function fetchResearchPage(
+  url: string,
+  options: AutomaticProtocolOptions,
+) {
+  const fetchPage = options.fetchPage ?? fetchPublicWebPage;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return await fetchPage(url, { maxLength: 12_000 });
+    } catch (error) {
+      const code = error instanceof PublicFetchError
+        ? error.code
+        : error instanceof DOMException && error.name === 'TimeoutError'
+          ? 'timeout'
+          : 'fetch_failed';
+      if (attempt === 0 && ['http_429', 'timeout', 'fetch_failed'].includes(code)) {
+        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new TypeError('Public page fetch exhausted its retry budget.');
+}
+
 async function planQuestionJudgeResearch(
   context: { company: string; role: string; stage: string },
   priorAttempts: readonly ResearchAttempt[],
@@ -167,7 +213,21 @@ async function findQuestionJudgeResearch(
   const seenUrls = new Set<string>();
   try {
     for (let round = 0; round < 2 && sources.length < 6 && attempts.length < 6; round += 1) {
-      const queries = await planQuestionJudgeResearch(context, attempts, options);
+      let queries: string[];
+      try {
+        queries = await planQuestionJudgeResearch(context, attempts, options);
+      } catch (error) {
+        attempts.push({
+          query: 'independent research plan',
+          status: 'failed',
+          sourceCount: 0,
+          errorCode: error instanceof Error ? error.message.slice(0, 80) : 'query_plan_failed',
+        });
+        queries = sources.length === 0
+          ? fallbackResearchQueries(context)
+            .filter((query) => !attempts.some((attempt) => attempt.query === query))
+          : [];
+      }
       for (const query of queries) {
         let sourceFailure: string | null = null;
         try {
@@ -194,9 +254,7 @@ async function findQuestionJudgeResearch(
               ? raw.title.trim().slice(0, 300)
               : parsedUrl.href;
             try {
-              const fetched = await (options.fetchPage ?? fetchPublicWebPage)(parsedUrl.href, {
-                maxLength: 12_000,
-              });
+              const fetched = await fetchResearchPage(parsedUrl.href, options);
               text = fetched.text;
               title = fetched.title || title;
             } catch (error) {
@@ -322,6 +380,7 @@ function providerSchema(value: unknown): unknown {
 
 export class AutomaticFoundryResponder {
   private passes = 0;
+  private readonly questionResearch = new Map<string, Promise<QuestionResearch>>();
 
   constructor(private readonly options: AutomaticProtocolOptions) {
     if (!options.endpoint || !options.deployment || !options.apiKey) {
@@ -350,9 +409,24 @@ export class AutomaticFoundryResponder {
       && isRecord(request.context)
       && typeof request.context.company === 'string'
       && Boolean(request.context.company.trim());
-    const research = phase === 'question_judge' && !legacyQuestionJudge && isRecord(request)
-      ? await findQuestionJudgeResearch(request, this.options)
-      : { sources: [], attempts: [] };
+    const researchKey = phase === 'question_judge' && !legacyQuestionJudge && isRecord(request)
+      ? questionResearchKey(request)
+      : null;
+    let research: QuestionResearch = { sources: [], attempts: [] };
+    if (researchKey !== null) {
+      let pending = this.questionResearch.get(researchKey);
+      if (!pending) {
+        pending = findQuestionJudgeResearch(request as JsonRecord, this.options);
+        this.questionResearch.set(researchKey, pending);
+      }
+      try {
+        research = await pending;
+        if (research.sources.length === 0) this.questionResearch.delete(researchKey);
+      } catch (error) {
+        this.questionResearch.delete(researchKey);
+        throw error;
+      }
+    }
     const schema = JSON.parse(await readFile(
       path.join(this.options.schemaDirectory, responseSchemaFile(phase, request)),
       'utf8',

@@ -114,6 +114,11 @@ function fakeResponse(phase: string, request: Record<string, unknown>) {
     };
   }
   if (phase === 'question_judge') {
+    const requestQuestion = request.question && typeof request.question === 'object'
+      && !Array.isArray(request.question)
+      ? request.question as Record<string, unknown>
+      : {};
+    const questionRef = `question:${String(requestQuestion.id ?? 'question-1')}`;
     if (request.schemaVersion === 'interview-coach-judge-request/v1') {
       return {
         schemaVersion: 'interview-coach-judge-response/v1',
@@ -123,8 +128,8 @@ function fakeResponse(phase: string, request: Record<string, unknown>) {
         judgeModelId: 'untrusted-model-name',
         overallScore: 8,
         dimensions: {
-          focusSelection: { ...dimension(), classification: 'appropriate' },
-          questionGeneration: dimension(),
+          focusSelection: { ...dimension([questionRef]), classification: 'appropriate' },
+          questionGeneration: dimension([questionRef]),
         },
         recommendations: [],
       };
@@ -137,11 +142,11 @@ function fakeResponse(phase: string, request: Record<string, unknown>) {
       judgeModelId: 'untrusted-model-name',
       overallScore: 8,
       dimensions: {
-        focusSelection: { ...dimension(), classification: 'appropriate' },
+        focusSelection: { ...dimension([questionRef]), classification: 'appropriate' },
         roleRelevance: { ...dimension(['context:role']), classification: 'relevant' },
         companyRelevance: { ...dimension(['research:research-1']), classification: 'relevant' },
-        selectedFocusRelevance: { ...dimension(), classification: 'relevant' },
-        questionGeneration: dimension(),
+        selectedFocusRelevance: { ...dimension([questionRef]), classification: 'relevant' },
+        questionGeneration: dimension([questionRef]),
       },
       companyEvidence: {
         status: 'available',
@@ -239,20 +244,23 @@ function phaseName(request: Record<string, unknown>) {
 function makeFetcher(requestBodies: Record<string, unknown>[], overrides: {
   modelOutputs?: unknown[];
   searchSources?: Record<string, unknown>[];
+  plannerOutputs?: unknown[];
 } = {}): typeof globalThis.fetch {
   const modelOutputs = [...(overrides.modelOutputs ?? [])];
+  const plannerOutputs = [...(overrides.plannerOutputs ?? [])];
   return (async (_input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
     requestBodies.push(body);
     if (String(body.instructions).includes('planning independent public research')) {
+      const planned = plannerOutputs.length ? plannerOutputs.shift() : {
+        queries: [
+          'Microsoft principal product manager hiring manager official interview guidance',
+          'Microsoft product manager interview stage guidance',
+        ],
+      };
       return new Response(JSON.stringify({
         status: 'completed',
-        output_text: JSON.stringify({
-          queries: [
-            'Microsoft principal product manager hiring manager official interview guidance',
-            'Microsoft product manager interview stage guidance',
-          ],
-        }),
+        output_text: JSON.stringify(planned),
       }), { status: 200 });
     }
     if (Array.isArray(body.tools)) {
@@ -443,6 +451,124 @@ describe('automatic Foundry evaluation protocol', () => {
       phase: 'question',
     });
     expect(requestBodies.filter((body) => Array.isArray(body.tools))).toHaveLength(0);
+  });
+
+  it('reuses fetched company research for later questions with the same context', async () => {
+    const requests = requestByPhase();
+    const requestBodies: Record<string, unknown>[] = [];
+    const fetchPage = vi.fn(async (url: string) => ({
+      requestedUrl: url,
+      url,
+      title: searchedTitle,
+      contentType: 'text/html',
+      text: searchedExcerpt,
+      truncated: false,
+    }));
+    const responder = makeResponder(makeFetcher(requestBodies), 128, fetchPage);
+    const second = {
+      ...requests.questionJudge,
+      requestId: randomUUID(),
+      responseContract: {
+        ...(requests.questionJudge.responseContract as Record<string, unknown>),
+        requestId: randomUUID(),
+      },
+      question: {
+        id: 'question-2',
+        text: 'How would you test a launch decision?',
+      },
+    };
+    (second.responseContract as { requestId: string }).requestId = second.requestId;
+
+    await responder.respond(
+      requests.questionJudge,
+      (value) => assertQuestionJudgeResponse(
+        value,
+        requests.questionJudge,
+        requests.questionJudge.requestId,
+      ),
+    );
+    const searchCallCount = requestBodies.filter((body) => Array.isArray(body.tools)).length;
+    const fetchCallCount = fetchPage.mock.calls.length;
+    await responder.respond(
+      second,
+      (value) => assertQuestionJudgeResponse(value, second, second.requestId),
+    );
+
+    expect(requestBodies.filter((body) => Array.isArray(body.tools))).toHaveLength(searchCallCount);
+    expect(fetchPage).toHaveBeenCalledTimes(fetchCallCount);
+  });
+
+  it('uses deterministic public queries when research planning returns no queries', async () => {
+    const requestBodies: Record<string, unknown>[] = [];
+    const fetchPage = vi.fn(async (url: string) => ({
+      requestedUrl: url,
+      url,
+      title: searchedTitle,
+      contentType: 'text/html',
+      text: searchedExcerpt,
+      truncated: false,
+    }));
+    const responder = makeResponder(makeFetcher(requestBodies, {
+      plannerOutputs: [{ queries: [] }, { queries: [] }],
+    }), 128, fetchPage);
+    const request = createQuestionJudgeRequest({
+      role: 'Principal Product Manager',
+      company: 'Microsoft',
+      stage: 'Hiring manager',
+      level: 'principal',
+    }, question, randomUUID());
+
+    await expect(responder.respond(
+      request,
+      (value) => assertQuestionJudgeResponse(value, request, request.requestId),
+    )).resolves.toBeDefined();
+    expect(requestBodies.filter((body) => Array.isArray(body.tools)).length).toBeGreaterThan(0);
+    expect(fetchPage).toHaveBeenCalled();
+  });
+
+  it('retries research after a temporary empty result', async () => {
+    const requestBodies: Record<string, unknown>[] = [];
+    let recovered = false;
+    const fetchPage = vi.fn(async (url: string) => {
+      if (!recovered) {
+        throw new (await import('../web-fetch')).PublicFetchError('http_429');
+      }
+      return {
+        requestedUrl: url,
+        url,
+        title: searchedTitle,
+        contentType: 'text/html',
+        text: searchedExcerpt,
+        truncated: false,
+      };
+    });
+    const responder = makeResponder(makeFetcher(requestBodies), 128, fetchPage);
+    const first = createQuestionJudgeRequest({
+      role: 'Principal Product Manager',
+      company: 'Microsoft',
+      stage: 'Hiring manager',
+      level: 'principal',
+    }, question, randomUUID());
+
+    await responder.respond(
+      first,
+      (value) => assertQuestionJudgeResponse(value, first, first.requestId),
+    );
+    const failedSearches = requestBodies.filter((body) => Array.isArray(body.tools)).length;
+    recovered = true;
+    const second = {
+      ...first,
+      requestId: randomUUID(),
+      responseContract: { ...first.responseContract, requestId: '' },
+    };
+    second.responseContract.requestId = second.requestId;
+    await responder.respond(
+      second,
+      (value) => assertQuestionJudgeResponse(value, second, second.requestId),
+    );
+
+    expect(requestBodies.filter((body) => Array.isArray(body.tools)).length)
+      .toBeGreaterThan(failedSearches);
   });
 
   it('repairs malformed model output once without writing an invalid file', async () => {

@@ -37,9 +37,9 @@ import {
   MAI_VOICE_URI,
   pinVoiceSettings,
   resolveLocalVoice,
+  speechCaptureRoute,
   speechCaptureUnavailableMessage,
   speechRateForRole,
-  useDesktopSpeechCapture,
   VOICE_PREVIEW_TEXT,
   voiceURIForRole,
   type LocalVoice,
@@ -1142,11 +1142,14 @@ function App() {
 
   const toggleSetupDictation = () => {
     setSetupMessage('');
+    const route = speechCaptureRoute(isDesktopApp, speechCaptureStatus?.ready);
     if (desktopCapturePurposeRef.current === 'setup') {
       void finishDesktopCapture();
     } else if (setupDictation.isActive()) {
       stopSetupDictation('Dictation stopped. You can continue typing.');
-    } else if (useDesktopSpeechCapture(isDesktopApp, speechCaptureStatus?.ready)) {
+    } else if (route === 'desktop-not-ready') {
+      setSetupDictationNote(speechCaptureUnavailableMessage(localModelStatus));
+    } else if (route === 'desktop') {
       setupDictationEpochRef.current = setupChatGeneration.current;
       void startDesktopCapture('setup');
     } else {
@@ -1572,14 +1575,15 @@ function App() {
       return;
     }
 
-    if (useDesktopSpeechCapture(isDesktopApp, speechCaptureStatus?.ready)) {
-      const ready = speechCaptureStatus?.ready === true && !microphoneMissing;
+    const route = speechCaptureRoute(isDesktopApp, speechCaptureStatus?.ready);
+    if (route !== 'browser') {
+      const ready = route === 'desktop' && !microphoneMissing;
       setMicAvailable(ready);
-      setMicNote(microphoneMissing
-        ? 'The selected microphone is unavailable. Choose another microphone in Settings, then retry.'
-        : ready
-          ? 'Local microphone capture is ready. Select Use microphone to start.'
-          : speechCaptureUnavailableMessage(localModelStatus));
+      setMicNote(route === 'desktop-not-ready'
+        ? speechCaptureUnavailableMessage(localModelStatus)
+        : microphoneMissing
+          ? 'The selected microphone is unavailable. Choose another microphone in Settings, then retry.'
+          : 'Local microphone capture is ready. Select Use microphone to start.');
       return;
     }
 
@@ -2535,7 +2539,13 @@ function App() {
 
   const startRecognition = () => {
     const destination = composerDestinationRef.current;
-    if (useDesktopSpeechCapture(isDesktopApp, speechCaptureStatus?.ready)) {
+    const route = speechCaptureRoute(isDesktopApp, speechCaptureStatus?.ready);
+    if (route === 'desktop-not-ready') {
+      setMicNote(speechCaptureUnavailableMessage(localModelStatus));
+      answerRef.current?.focus();
+      return;
+    }
+    if (route === 'desktop') {
       if (microphoneMissing) {
         setMicNote('The selected microphone is unavailable. Choose another microphone in Settings, then retry.');
         answerRef.current?.focus();

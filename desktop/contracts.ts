@@ -233,7 +233,7 @@ export type SpeechStatusReply = {
   locale: string;
 };
 export type SpeechRole = 'interviewer' | 'coach';
-export const COACH_SPEECH_RATE = 1.15;
+export const COACH_SPEECH_RATE = 1.1;
 export function speechRateForRole(role: SpeechRole) {
   return role === 'coach' ? COACH_SPEECH_RATE : 1;
 }

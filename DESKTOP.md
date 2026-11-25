@@ -104,7 +104,9 @@ Automated model checks keep the bundled CC0 sample `public/audio/transcription-t
 
 Packaged model cache: `%APPDATA%\Interview Coach\foundry-local\models`. Development cache: `%APPDATA%\Electron\foundry-local\models`.
 
-If the model is not ready, the app uses browser-local recognition or typing.
+If the model is not ready, the desktop app shows the reason and you can type your answers. It does not use browser recognition, because Electron does not provide on-device browser recognition.
+
+`npm run desktop:build` checks that `foundry_local.dll`, `onnxruntime.dll`, and `onnxruntime-genai.dll` are in `node_modules\foundry-local-sdk\prebuilds\win32-arm64`. If a file is missing, the build runs the SDK installer to get it. If the files are still missing, the build stops. Without these files, Windows can load other ONNX Runtime copies from PATH, and the model cannot load.
 
 ## Speech output
 

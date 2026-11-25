@@ -4,9 +4,9 @@ import {
   MAI_VOICE_URI,
   pinVoiceSettings,
   resolveLocalVoice,
+  speechCaptureRoute,
   speechCaptureUnavailableMessage,
   speechRateForRole,
-  useDesktopSpeechCapture,
   voiceURIForRole,
   type LocalVoice,
 } from './voice-settings';
@@ -48,7 +48,7 @@ describe('role voice settings', () => {
   });
 
   it('speeds up Coach speech without changing the interviewer rate', () => {
-    expect(speechRateForRole('coach')).toBe(1.15);
+    expect(speechRateForRole('coach')).toBe(1.1);
     expect(speechRateForRole('interviewer')).toBe(1);
   });
 
@@ -56,15 +56,16 @@ describe('role voice settings', () => {
     expect(speechCaptureUnavailableMessage({ ready: true })).toBe('');
     expect(speechCaptureUnavailableMessage({ state: 'not-downloaded' }))
       .toContain('download the model');
-    expect(speechCaptureUnavailableMessage({ state: 'downloading', progress: 0.42 }))
-      .toContain('42%');
+    expect(speechCaptureUnavailableMessage({ state: 'downloading', progress: 42 }))
+      .toContain('(42%)');
     expect(speechCaptureUnavailableMessage({ state: 'error', message: 'Model load failed.' }))
       .toContain('Model load failed.');
   });
 
-  it('falls back to browser recognition when desktop capture is not ready', () => {
-    expect(useDesktopSpeechCapture(true, true)).toBe(true);
-    expect(useDesktopSpeechCapture(true, false)).toBe(false);
-    expect(useDesktopSpeechCapture(false, true)).toBe(false);
+  it('keeps the desktop app on local capture when the model is not ready', () => {
+    expect(speechCaptureRoute(true, true)).toBe('desktop');
+    expect(speechCaptureRoute(true, false)).toBe('desktop-not-ready');
+    expect(speechCaptureRoute(true, undefined)).toBe('desktop-not-ready');
+    expect(speechCaptureRoute(false, true)).toBe('browser');
   });
 });

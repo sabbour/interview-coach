@@ -593,8 +593,7 @@ describe('agent runtime acceptance', () => {
       let currentTurn = submittedTurn(prepared, 0, 'buffer-turn', 'buffer-answer');
       let probe = await runtime.submitTurn(currentTurn);
       for (let depth = 1; depth <= 3; depth += 1) {
-        expect(probe.followUp).not.toBeNull();
-        if (!probe.followUp) throw new Error('Expected the configured follow-up question.');
+        if (!probe.followUp) break;
         const anchor = prepared.questions[0].anchors.find(({ id }) => id === probe.followUp!.anchorId)!;
         const followUp: SubmittedTurn = {
           ...submittedTurn(prepared, 0, `buffer-follow-up-${depth}`, `buffer-follow-up-answer-${depth}`),
@@ -710,6 +709,120 @@ describe('agent runtime acceptance', () => {
       expect(requests.filter(({ operation }) => operation === 'proposeProbe')).toHaveLength(probeCountBeforeZeroLimit);
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects repeated probes and evaluates chained follow-ups against the base rubric', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    const requests: ResponsesRequest[] = [];
+    let probeCalls = 0;
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        requests.push(input);
+        if (input.operation !== 'proposeProbe') return fixture.create(input);
+        const parsed = JSON.parse(input.input) as { allowedAnchorIds: string[] };
+        probeCalls += 1;
+        return {
+          outputText: JSON.stringify({
+            followUp: {
+              anchorId: parsed.allowedAnchorIds[probeCalls - 1],
+              text: probeCalls === 1
+                ? 'What roadmap decision changed because of this experience?'
+                : 'Because of this experience, what decision changed on the roadmap?',
+            },
+          }),
+          providerVersion: 'fixture-responses-v1',
+        };
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare({
+        ...request('semantic-probe', 1),
+        maxFollowUpsPerQuestion: 2,
+      });
+      expect(prepared.questions[0].anchors.length).toBeGreaterThan(1);
+      const baseTurn = submittedTurn(prepared, 0, 'semantic-base', 'semantic-base-answer');
+      const first = await runtime.submitTurn(baseTurn);
+      expect(first.followUp).not.toBeNull();
+      if (!first.followUp) throw new Error('Expected the first follow-up.');
+      const firstAnchor = prepared.questions[0].anchors.find(
+        ({ id }) => id === first.followUp!.anchorId,
+      )!;
+      const followUpTurn: SubmittedTurn = {
+        ...submittedTurn(prepared, 0, 'semantic-follow-up', 'semantic-follow-up-answer'),
+        question: {
+          id: `followup-${baseTurn.turnId}`,
+          text: first.followUp.text,
+        },
+        rubric: [firstAnchor],
+      };
+
+      const second = await runtime.submitTurn(followUpTurn);
+      expect(second).toMatchObject({ status: 'completed', followUp: null });
+      const probeRequests = requests.filter(({ operation }) => operation === 'proposeProbe');
+      expect(probeRequests).toHaveLength(2);
+      const secondInput = JSON.parse(probeRequests[1].input) as {
+        turn: SubmittedTurn;
+        allowedAnchorIds: string[];
+      };
+      expect(secondInput.turn.rubric.map(({ id }) => id))
+        .toEqual(prepared.questions[0].anchors.map(({ id }) => id));
+      expect(secondInput.allowedAnchorIds).toEqual(
+        prepared.questions[0].anchors.map(({ id }) => id),
+      );
+    } finally {
+      await rm(root, { recursive: true });
+    }
+  });
+
+  it('keeps distinct follow-ups that ask for different evidence', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    let probeCalls = 0;
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        if (input.operation !== 'proposeProbe') return fixture.create(input);
+        const parsed = JSON.parse(input.input) as { allowedAnchorIds: string[] };
+        probeCalls += 1;
+        return {
+          outputText: JSON.stringify({
+            followUp: {
+              anchorId: parsed.allowedAnchorIds[probeCalls - 1],
+              text: probeCalls === 1
+                ? 'How did you define success for the product launch?'
+                : 'How did you measure success for the product launch?',
+            },
+          }),
+          providerVersion: 'fixture-responses-v1',
+        };
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare({
+        ...request('distinct-probe', 1),
+        maxFollowUpsPerQuestion: 2,
+      });
+      const baseTurn = submittedTurn(prepared, 0, 'distinct-base', 'distinct-base-answer');
+      const first = await runtime.submitTurn(baseTurn);
+      expect(first.followUp?.text).toContain('define');
+      if (!first.followUp) throw new Error('Expected the first follow-up.');
+      const anchor = prepared.questions[0].anchors.find(({ id }) => id === first.followUp!.anchorId)!;
+      const second = await runtime.submitTurn({
+        ...submittedTurn(prepared, 0, 'distinct-follow-up', 'distinct-follow-up-answer'),
+        question: {
+          id: `followup-${baseTurn.turnId}`,
+          text: first.followUp.text,
+        },
+        rubric: [anchor],
+      });
+
+      expect(second).toMatchObject({
+        status: 'completed',
+        followUp: { text: 'How did you measure success for the product launch?' },
+      });
+    } finally {
+      await rm(root, { recursive: true });
     }
   });
 

@@ -24,7 +24,7 @@ export function speechCaptureUnavailableMessage(status: {
   }
   if (status?.state === 'downloading' || status?.state === 'loading' || status?.state === 'initializing') {
     const progress = typeof status.progress === 'number'
-      ? ` (${Math.round(status.progress * 100)}%)`
+      ? ` (${Math.round(Math.max(0, Math.min(100, status.progress)))}%)`
       : '';
     return `The local speech model is still loading${progress}. Wait for it to finish, then retry.`;
   }
@@ -37,8 +37,12 @@ export function speechCaptureUnavailableMessage(status: {
   return 'Local speech capture is not ready. Open Settings to check the local speech model, or keep typing.';
 }
 
-export function useDesktopSpeechCapture(isDesktopApp: boolean, ready: boolean | undefined) {
-  return isDesktopApp && ready === true;
+export type SpeechCaptureRoute = 'desktop' | 'desktop-not-ready' | 'browser';
+
+// Electron reports browser speech recognition as unavailable, so the desktop app never falls back to it.
+export function speechCaptureRoute(isDesktopApp: boolean, ready: boolean | undefined): SpeechCaptureRoute {
+  if (!isDesktopApp) return 'browser';
+  return ready === true ? 'desktop' : 'desktop-not-ready';
 }
 
 export const VOICE_PREVIEW_TEXT: Record<VoiceRole, string> = {

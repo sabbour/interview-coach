@@ -346,7 +346,7 @@ export function SettingsPanel({
     ? 'Foundry Local is ready'
     : speechCaptureStatus?.backend === 'fixture'
       ? 'Fixture transcription'
-      : 'Use browser recognition or type while the model is unavailable.';
+      : 'Type your answers until the local model is ready.';
   const statusTest = (key: 'responses' | 'decision' | 'speech') => {
     const test = connectionTests[key];
     return test.message ? (
@@ -458,7 +458,11 @@ export function SettingsPanel({
           <div className="settings-row settings-row--audio">
             <div>
               <h3>Microphone</h3>
-              <p>Foundry Local keeps microphone audio on this PC. Browser recognition and typing remain available.</p>
+              <p>
+                {desktopApp
+                  ? 'Foundry Local keeps microphone audio on this PC. You can always type instead.'
+                  : 'Foundry Local keeps microphone audio on this PC. Browser recognition and typing remain available.'}
+              </p>
               {desktopApp && (
                 <p className="speech-status" role="status">{captureStatusText}</p>
               )}

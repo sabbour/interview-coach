@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import {
   AudioSession,
@@ -72,6 +73,57 @@ export function resolveFoundryLocalLibraryPath(options: {
     'prebuilds',
     `${options.platform ?? process.platform}-${options.arch ?? process.arch}`,
   );
+}
+
+// foundry_local.dll needs these exact ONNX Runtime files next to it. If they are missing,
+// Windows loads other copies from PATH and the load fails with code 127.
+const WINDOWS_RUNTIME_FILES = ['foundry_local.dll', 'onnxruntime.dll', 'onnxruntime-genai.dll'];
+
+export function missingFoundryLocalRuntimeFiles(
+  libraryPath: string,
+  platform: NodeJS.Platform = process.platform,
+  exists: (filePath: string) => boolean = existsSync,
+) {
+  if (platform !== 'win32') return [];
+  return WINDOWS_RUNTIME_FILES.filter((name) => !exists(path.join(libraryPath, name)));
+}
+
+export class FoundryLocalRuntimeMissingError extends Error {
+  constructor(readonly missing: string[]) {
+    super(`Missing local speech files: ${missing.join(', ')}.`);
+    this.name = 'FoundryLocalRuntimeMissingError';
+  }
+}
+
+function createFoundryLocalManager(config: Parameters<typeof FoundryLocalManager.create>[0]) {
+  const missing = missingFoundryLocalRuntimeFiles(config.libraryPath ?? '');
+  if (missing.length) throw new FoundryLocalRuntimeMissingError(missing);
+  return FoundryLocalManager.create(config);
+}
+
+const REINSTALL_ACTION = 'Reinstall Interview Coach. Then select Retry in Settings.';
+const RETRY_ACTION = 'Select Retry in Settings.';
+
+function sentence(text: string) {
+  return /[.!?)]$/.test(text) ? text : `${text}.`;
+}
+
+export function foundryLocalErrorMessage(error: unknown, summary: string) {
+  if (error instanceof FoundryLocalRuntimeMissingError) {
+    return `Local speech files are missing: ${error.missing.join(', ')}. ${REINSTALL_ACTION}`;
+  }
+  const detail = (error instanceof Error ? error.message : String(error ?? ''))
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (/native (?:library|loader)|LoadLibrary|dlopen/i.test(detail)) {
+    const file = detail.match(/([^\\/'"\s:]+\.(?:dll|dylib|so(?:\.\d+)*))/i)?.[1] ?? 'the speech runtime';
+    const reason = detail.split(/:\s+/).pop()?.trim() ?? '';
+    const cause = reason && reason !== detail ? ` Reason: ${sentence(reason)}` : '';
+    return `Local speech could not load ${file}.${cause} ${REINSTALL_ACTION}`;
+  }
+  if (!detail) return `${summary} ${RETRY_ACTION}`;
+  const short = detail.length > 240 ? `${detail.slice(0, 237)}...` : detail;
+  return `${summary} Reason: ${sentence(short)} ${RETRY_ACTION}`;
 }
 
 export async function readPcm16Wav(filePath: string) {
@@ -267,7 +319,7 @@ export class FoundryLocalSpeech {
   private async getModel() {
     if (this.model) return this.model;
     if (!this.manager) {
-      const createManager = this.options.createManager ?? FoundryLocalManager.create;
+      const createManager = this.options.createManager ?? createFoundryLocalManager;
       const dataPath = path.join(this.options.appDataPath, 'foundry-local');
       this.manager = createManager({
         appName: 'InterviewCoach',
@@ -297,9 +349,9 @@ export class FoundryLocalSpeech {
       await model.load();
       this.state = 'ready';
       this.message = 'Nemotron Speech Streaming is ready on this PC.';
-    } catch {
+    } catch (error) {
       this.state = 'error';
-      this.message = 'Foundry Local could not start. Retry the model load.';
+      this.message = foundryLocalErrorMessage(error, 'Foundry Local could not start.');
     }
   }
 
@@ -340,12 +392,12 @@ export class FoundryLocalSpeech {
       this.state = 'ready';
       this.progress = 100;
       this.message = 'Nemotron Speech Streaming is ready on this PC.';
-    } catch {
+    } catch (error) {
       this.state = signal.aborted ? 'not-downloaded' : 'error';
       this.progress = null;
       this.message = signal.aborted
         ? 'Download stopped. You can try again.'
-        : 'The model could not be downloaded or loaded. Retry.';
+        : foundryLocalErrorMessage(error, 'The model could not be downloaded or loaded.');
     }
   }
 
@@ -446,7 +498,7 @@ export async function runFoundryLocalSpike(options: {
 }) {
   const libraryPath = resolveFoundryLocalLibraryPath(options);
   const dataPath = path.join(options.appDataPath, 'foundry-local');
-  const manager = FoundryLocalManager.create({
+  const manager = createFoundryLocalManager({
     appName: 'InterviewCoach',
     appDataDir: dataPath,
     modelCacheDir: path.join(dataPath, 'models'),
