@@ -135,10 +135,22 @@ it('shows live Foundry Local words in the Setup composer before Stop, then adds 
   });
   await import('../desktop/preload');
   const preload = state.api!;
+  let finishSetup!: (reply: {
+    kind: 'question';
+    message: string;
+    choices: string[];
+    optional: boolean;
+    role: string;
+    interviewType: string;
+    activities: [];
+  }) => void;
   window.interviewCoach = {
     agent: { onActivity: () => () => {} },
     connections: { defaults: () => Promise.reject(new Error('Not used.')) },
     foundryLocal: { status: () => Promise.reject(new Error('Not used.')) },
+    interview: {
+      setup: () => new Promise((resolve) => { finishSetup = resolve; }),
+    },
     speech: {
       captureStatus: async () => ({ backend: 'foundry-local', ready: true, locale: 'en-US' }),
       status: () => Promise.reject(new Error('Not used.')),
@@ -187,4 +199,31 @@ it('shows live Foundry Local words in the Setup composer before Stop, then adds 
 
   expect(draft().value).toBe('Staff engineer. Platform team. This sample voice recording');
   expect(container.querySelector('.capture-interim')).toBeNull();
+
+  await type('Product manager for an AI team');
+  await act(async () => container.querySelector<HTMLButtonElement>('.send-button')!.click());
+  await waitFor(
+    () => Boolean(container.querySelector('.setup-chat-message--assistant .setup-chat-wait')),
+    'pending Setup assistant state',
+  );
+  const pendingAssistant = container.querySelector('.setup-chat-message--assistant')!;
+  expect(pendingAssistant.classList.contains('setup-chat-message--assistant')).toBe(true);
+
+  await act(async () => finishSetup({
+    kind: 'question',
+    message: 'Which interview stage do you want to practice?',
+    choices: [],
+    optional: false,
+    role: '',
+    interviewType: '',
+    activities: [],
+  }));
+  await waitFor(
+    () => container.textContent?.includes('Which interview stage do you want to practice?') === true,
+    'completed Setup assistant state',
+  );
+  expect(
+    [...container.querySelectorAll('.setup-chat-message--assistant')]
+      .every((element) => element.classList.contains('setup-chat-message--assistant')),
+  ).toBe(true);
 });

@@ -4206,8 +4206,15 @@ function App() {
                     </div>
                   );
                 })}
-                {setupChatPending && <p className="setup-chat-wait">Preparing your setup…</p>}
-                <ActivityTrace label="Setup activity" steps={setupActivitySteps} />
+                {(setupChatPending || setupActivitySteps.length > 0) && (
+                  <div className="setup-chat-message setup-chat-message--assistant">
+                    <strong className="setup-chat-author">Interview Coach</strong>
+                    {setupChatPending && (
+                      <p className="setup-chat-wait">Preparing your setup…</p>
+                    )}
+                    <ActivityTrace label="Setup activity" steps={setupActivitySteps} />
+                  </div>
+                )}
                 {(setupPending || prepareActivitySteps.length > 0) && (
                   <div className="setup-chat-message setup-chat-message--assistant">
                     <strong className="setup-chat-author">Interview Coach</strong>
