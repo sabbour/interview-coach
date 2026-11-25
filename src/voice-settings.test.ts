@@ -48,7 +48,7 @@ describe('role voice settings', () => {
   });
 
   it('speeds up Coach speech without changing the interviewer rate', () => {
-    expect(speechRateForRole('coach')).toBe(1.1);
+    expect(speechRateForRole('coach')).toBe(1.25);
     expect(speechRateForRole('interviewer')).toBe(1);
   });
 
