@@ -4,22 +4,25 @@ import {
   fetchPublicWebPage,
   isPublicIpAddress,
   PublicFetchError,
+  WEB_FETCH_ACCEPT,
   WEB_FETCH_USER_AGENT,
   type PublicFetchDependencies,
   type PublicFetchRequest,
   type PublicFetchResponse,
 } from './web-fetch';
+import type { PdfLoadingTaskLike, PdfTaskOpener } from './packet-extractor';
+import { buildMinimalPdf } from './test-pdf-fixture';
 
 function response(
   statusCode: number,
   headers: PublicFetchResponse['headers'] = {},
-  chunks: readonly string[] = [],
+  chunks: readonly (string | Uint8Array)[] = [],
 ): PublicFetchResponse {
   return {
     statusCode,
     headers,
     body: (async function* () {
-      for (const chunk of chunks) yield Buffer.from(chunk);
+      for (const chunk of chunks) yield typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
     })(),
   };
 }
@@ -192,6 +195,98 @@ describe('app-owned public web fetch', () => {
       { maxLength: 4 },
       dependencies(async () => response(200, { 'content-type': 'text/plain' }, ['123456'])),
     )).resolves.toMatchObject({ text: '1234', truncated: true });
+  });
+
+  it('reads a public PDF with its own byte bound and sends no cookies after a redirect', async () => {
+    const pdf = buildMinimalPdf(['Teacher interview answers', 'Classroom management examples']);
+    const seen: PublicFetchRequest[] = [];
+    const request = async (next: PublicFetchRequest) => {
+      seen.push(next);
+      if (next.url.pathname === '/start') {
+        return response(302, { location: '/files/guide.pdf', 'set-cookie': ['session=abc; Path=/'] });
+      }
+      return response(200, { 'content-type': 'application/pdf', 'set-cookie': 'track=1' }, [
+        pdf.subarray(0, 100),
+        pdf.subarray(100),
+      ]);
+    };
+
+    const result = await fetchPublicWebPage(
+      'https://school.example/start',
+      {},
+      dependencies(request, undefined, { maxBodyBytes: 64 }),
+    );
+    expect(WEB_FETCH_ACCEPT).toContain('application/pdf');
+    expect(seen.map(({ headers }) => headers.Accept)).toEqual([WEB_FETCH_ACCEPT, WEB_FETCH_ACCEPT]);
+    expect(Object.keys(seen[1]!.headers).some((key) => /authorization|cookie/i.test(key))).toBe(false);
+    expect(result).toEqual({
+      requestedUrl: 'https://school.example/start',
+      url: 'https://school.example/files/guide.pdf',
+      title: 'school.example',
+      contentType: 'application/pdf',
+      text: 'Teacher interview answers\n\nClassroom management examples',
+      truncated: false,
+    });
+
+    await expect(fetchPublicWebPage(
+      'https://school.example/start',
+      { maxLength: 10 },
+      dependencies(request),
+    )).resolves.toMatchObject({ text: 'Teacher in', truncated: true });
+    await expect(fetchPublicWebPage(
+      'https://school.example/start',
+      {},
+      dependencies(request, undefined, { maxPdfBodyBytes: pdf.byteLength - 1 }),
+    )).rejects.toMatchObject({ code: 'body_too_large' });
+  });
+
+  it.each([
+    ['image/png', undefined, 'unsupported_content_type'],
+    ['application/octet-stream', undefined, 'unsupported_content_type'],
+    ['text/html', 'gzip', 'unsupported_content_encoding'],
+    ['application/pdf', 'identity, br', 'unsupported_content_encoding'],
+  ] as const)('rejects %s with encoding %s as %s without parsing it', async (contentType, encoding, code) => {
+    const openPdfTask = vi.fn<PdfTaskOpener>();
+    await expect(fetchPublicWebPage('https://example.test/file', {}, dependencies(
+      async () => response(200, {
+        'content-type': contentType,
+        ...(encoding ? { 'content-encoding': encoding } : {}),
+      }, [buildMinimalPdf(['Hidden'])]),
+      undefined,
+      { openPdfTask },
+    ))).rejects.toMatchObject({ code });
+    expect(openPdfTask).not.toHaveBeenCalled();
+  });
+
+  it('reports a PDF response without a PDF header as unreadable', async () => {
+    const openPdfTask = vi.fn<PdfTaskOpener>();
+    await expect(fetchPublicWebPage('https://example.test/fake.pdf', {}, dependencies(
+      async () => response(200, { 'content-type': 'application/pdf' }, ['<html>Not a PDF</html>']),
+      undefined,
+      { openPdfTask },
+    ))).rejects.toMatchObject({ code: 'pdf_unreadable' });
+    expect(openPdfTask).not.toHaveBeenCalled();
+  });
+
+  it('stops a slow PDF parse with a timeout and destroys the parser task', async () => {
+    let destroyCalls = 0;
+    let rejectLoad: ((reason: unknown) => void) | undefined;
+    const openPdfTask: PdfTaskOpener = async () => ({
+      promise: new Promise((_resolve, reject) => {
+        rejectLoad = reject;
+      }),
+      destroy: async () => {
+        destroyCalls += 1;
+        rejectLoad?.(new Error('destroyed'));
+      },
+    } as unknown as PdfLoadingTaskLike);
+
+    await expect(fetchPublicWebPage('https://example.test/slow.pdf', {}, dependencies(
+      async () => response(200, { 'content-type': 'application/pdf' }, [buildMinimalPdf(['Slow'])]),
+      undefined,
+      { pdfTimeoutMs: 20, openPdfTask },
+    ))).rejects.toMatchObject({ code: 'timeout' });
+    expect(destroyCalls).toBe(1);
   });
 
   it('preserves successful sources when another allowed source returns 403', async () => {

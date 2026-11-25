@@ -484,7 +484,12 @@ describe('Copilot SDK helpers and transport invariants', () => {
         errorCode: 'source_not_allowed',
         url: 'https://example.com/http_404/timeout',
       }) }, 'Link not from you or search', 'source_not_allowed'],
-      ['web_fetch', { message: 'unsupported_content_type' }, 'Unsupported page type', 'unsupported_content_type'],
+      ['web_fetch', { message: 'unsupported_content_type' }, 'Unsupported file type', 'unsupported_content_type'],
+      ['web_fetch', { message: JSON.stringify({
+        errorCode: 'unsupported_content_encoding',
+        url: 'https://example.com/role',
+      }) }, 'Unsupported compression', 'unsupported_content_encoding'],
+      ['web_fetch', { message: 'pdf_unreadable' }, 'Unreadable PDF', 'pdf_unreadable'],
       ['web_fetch', { message: 'redirect_limit' }, 'Too many redirects', 'redirect_limit'],
       ['web_fetch', { message: 'redirect_invalid' }, 'Invalid redirect', 'redirect_invalid'],
       ['web_fetch', { message: 'invalid_arguments' }, 'Invalid fetch request', 'invalid_arguments'],

@@ -14,7 +14,11 @@ capability. The desktop app owns `web_fetch`, which reads only HTTPS pages
 selected from public search results or explicit public links. It identifies
 itself as `InterviewCoachResearch/0.1.0`, blocks
 non-public DNS/IP destinations, revalidates redirects, and bounds response
-time and size. Successful reads retain title, requested/final URLs, and search
+time and size. It reads HTML, plain text, and PDF responses. PDF text comes
+from the same parser as uploaded packets, with page, character, size, and time
+limits. Other file types fail with `unsupported_content_type`, and compressed
+responses fail with `unsupported_content_encoding`. Successful reads retain
+title, requested/final URLs, and search
 query provenance. HTTP 403 responses are respected without retries or bypasses.
 Uploaded packet excerpts are materialized in a session-scoped directory that
 the model can read.

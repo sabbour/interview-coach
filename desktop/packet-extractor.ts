@@ -30,6 +30,19 @@ export type PacketExtractOptions = {
   openPdfTask?: PdfTaskOpener;
 };
 
+export type PdfTextOptions = PacketExtractOptions & {
+  signal?: AbortSignal;
+  maxPages?: number;
+  maxChars?: number;
+};
+
+export class PdfExtractTimeoutError extends Error {
+  constructor() {
+    super('Packet extraction timed out.');
+    this.name = 'PdfExtractTimeoutError';
+  }
+}
+
 const defaultOpenPdfTask: PdfTaskOpener = async (data, options = {}) => {
   const { getDocument } = await getResolvedPDFJS();
   return getDocument({
@@ -225,7 +238,7 @@ export function extractHtmlText(html: string, maxCharacters: number) {
   };
 }
 
-function hasPdfHeader(bytes: Uint8Array) {
+export function hasPdfHeader(bytes: Uint8Array) {
   const probe = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.byteLength, 1024)));
   return probe.includes('%PDF-');
 }
@@ -235,12 +248,13 @@ async function extractPdfText(
   deadline: number,
   signal: AbortSignal,
   openPdfTask: PdfTaskOpener = defaultOpenPdfTask,
+  limits: { maxPages: number; maxChars: number } = { maxPages: MAX_PACKET_PAGES, maxChars: MAX_PACKET_CHARS },
 ): Promise<PacketExtractReply> {
   if (!hasPdfHeader(bytes)) {
     return { text: '', truncated: false, pageCount: 0 };
   }
   if (signal.aborted || Date.now() > deadline) {
-    throw new Error('Packet extraction timed out.');
+    throw new PdfExtractTimeoutError();
   }
   const data = new Uint8Array(bytes.byteLength);
   data.set(bytes);
@@ -260,22 +274,22 @@ async function extractPdfText(
   };
   if (signal.aborted) {
     await destroyTask();
-    throw new Error('Packet extraction timed out.');
+    throw new PdfExtractTimeoutError();
   }
   signal.addEventListener('abort', onAbort, { once: true });
   try {
     const pdf = await loadingTask.promise;
     const totalPages = Number.isInteger(pdf.numPages) && pdf.numPages > 0 ? pdf.numPages : 0;
-    const maxPages = Math.min(totalPages, MAX_PACKET_PAGES);
+    const maxPages = Math.min(totalPages, limits.maxPages);
     const pages: string[] = [];
     let collectedLength = 0;
     let stoppedEarly = totalPages > maxPages;
 
     for (let pageNumber = 1; pageNumber <= maxPages; pageNumber += 1) {
-      if (signal.aborted || Date.now() > deadline) throw new Error('Packet extraction timed out.');
+      if (signal.aborted || Date.now() > deadline) throw new PdfExtractTimeoutError();
       const page = await pdf.getPage(pageNumber);
       try {
-        if (signal.aborted || Date.now() > deadline) throw new Error('Packet extraction timed out.');
+        if (signal.aborted || Date.now() > deadline) throw new PdfExtractTimeoutError();
         const content = await page.getTextContent();
         const pageText = content.items
           .flatMap((item) => ('str' in item && typeof item.str === 'string'
@@ -290,16 +304,16 @@ async function extractPdfText(
       } finally {
         page.cleanup();
       }
-      if (collectedLength > MAX_PACKET_CHARS) {
+      if (collectedLength > limits.maxChars) {
         stoppedEarly = true;
         break;
       }
     }
 
     const merged = normalizePacketText(pages.join('\n\n'));
-    const truncated = stoppedEarly || merged.length > MAX_PACKET_CHARS;
+    const truncated = stoppedEarly || merged.length > limits.maxChars;
     return {
-      text: merged.slice(0, MAX_PACKET_CHARS),
+      text: merged.slice(0, limits.maxChars),
       truncated,
       pageCount: totalPages,
     };
@@ -311,60 +325,52 @@ async function extractPdfText(
 
 let extractionQueue: Promise<void> = Promise.resolve();
 
-export function extractPacketText(
-  request: PacketExtractRequest,
-  options: PacketExtractOptions = {},
-): Promise<PacketExtractReply> {
-  const ext = packetExtension(request.name);
-  if (!ext || request.bytes.byteLength === 0 || request.bytes.byteLength > MAX_PACKET_FILE_BYTES) {
-    throw new Error('Packet file is invalid or exceeds the 10 MB limit.');
-  }
-  const timeoutMs = options.timeoutMs ?? PACKET_EXTRACT_TIMEOUT_MS;
-  const cleanupGraceMs = options.cleanupGraceMs ?? PACKET_CLEANUP_GRACE_MS;
+function cancellationReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('Packet extraction was cancelled.');
+}
 
+function runExclusiveExtraction<T>(
+  work: (deadline: number, signal: AbortSignal) => Promise<T>,
+  options: { timeoutMs: number; cleanupGraceMs: number; signal?: AbortSignal },
+): Promise<T> {
+  const { timeoutMs, cleanupGraceMs, signal: outerSignal } = options;
   const prevQueue = extractionQueue;
   let releaseQueue!: () => void;
   extractionQueue = new Promise<void>((resolve) => {
     releaseQueue = resolve;
   });
 
-  return prevQueue.then(() => {
+  const runTurn = (): Promise<T> => {
     const controller = new AbortController();
     const deadline = Date.now() + timeoutMs;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-    let timedOut = false;
+    let onOuterAbort: (() => void) | undefined;
+    let interrupted = false;
 
-    const underlying = (async (): Promise<PacketExtractReply> => {
-      if (ext === 'pdf') {
-        return extractPdfText(request.bytes, deadline, controller.signal, options.openPdfTask);
-      }
-      const decoded = new TextDecoder('utf-8', { fatal: false }).decode(request.bytes);
-      const rawText = ext === 'html' || ext === 'htm'
-        ? extractHtmlText(decoded, MAX_PACKET_CHARS + 1).text
-        : decoded;
-      const clean = normalizePacketText(rawText);
-      return {
-        text: clean.slice(0, MAX_PACKET_CHARS),
-        truncated: clean.length > MAX_PACKET_CHARS,
-      };
-    })();
+    const underlying = (async () => work(deadline, controller.signal))();
     const settledUnderlying = underlying.then(() => undefined, () => undefined);
 
     const raceResult = Promise.race([
       underlying,
-      new Promise<PacketExtractReply>((_resolve, reject) => {
-        timeoutTimer = setTimeout(() => {
-          timedOut = true;
+      new Promise<T>((_resolve, reject) => {
+        const interrupt = (reason: Error) => {
+          interrupted = true;
           controller.abort();
-          reject(new Error('Packet extraction timed out.'));
-        }, timeoutMs);
+          reject(reason);
+        };
+        timeoutTimer = setTimeout(() => interrupt(new PdfExtractTimeoutError()), timeoutMs);
+        if (outerSignal) {
+          onOuterAbort = () => interrupt(cancellationReason(outerSignal));
+          outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+        }
       }),
     ]).finally(() => {
       if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (onOuterAbort) outerSignal?.removeEventListener('abort', onOuterAbort);
     });
 
     const finalizeQueue = async () => {
-      if (!timedOut) {
+      if (!interrupted) {
         await settledUnderlying;
         releaseQueue();
         return;
@@ -385,5 +391,75 @@ export function extractPacketText(
     void raceResult.then(finalizeQueue, finalizeQueue);
 
     return raceResult;
+  };
+
+  if (!outerSignal) return prevQueue.then(runTurn);
+  if (outerSignal.aborted) {
+    void prevQueue.then(releaseQueue);
+    return Promise.reject(cancellationReason(outerSignal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onWaitAbort = () => reject(cancellationReason(outerSignal));
+    outerSignal.addEventListener('abort', onWaitAbort, { once: true });
+    void prevQueue.then(() => {
+      outerSignal.removeEventListener('abort', onWaitAbort);
+      if (outerSignal.aborted) {
+        releaseQueue();
+        reject(cancellationReason(outerSignal));
+        return;
+      }
+      runTurn().then(resolve, reject);
+    });
   });
+}
+
+export function extractPacketText(
+  request: PacketExtractRequest,
+  options: PacketExtractOptions = {},
+): Promise<PacketExtractReply> {
+  const ext = packetExtension(request.name);
+  if (!ext || request.bytes.byteLength === 0 || request.bytes.byteLength > MAX_PACKET_FILE_BYTES) {
+    throw new Error('Packet file is invalid or exceeds the 10 MB limit.');
+  }
+  return runExclusiveExtraction(async (deadline, signal): Promise<PacketExtractReply> => {
+    if (ext === 'pdf') {
+      return extractPdfText(request.bytes, deadline, signal, options.openPdfTask);
+    }
+    const decoded = new TextDecoder('utf-8', { fatal: false }).decode(request.bytes);
+    const rawText = ext === 'html' || ext === 'htm'
+      ? extractHtmlText(decoded, MAX_PACKET_CHARS + 1).text
+      : decoded;
+    const clean = normalizePacketText(rawText);
+    return {
+      text: clean.slice(0, MAX_PACKET_CHARS),
+      truncated: clean.length > MAX_PACKET_CHARS,
+    };
+  }, {
+    timeoutMs: options.timeoutMs ?? PACKET_EXTRACT_TIMEOUT_MS,
+    cleanupGraceMs: options.cleanupGraceMs ?? PACKET_CLEANUP_GRACE_MS,
+  });
+}
+
+// Shares the packet PDF parser, queue, and cleanup so web PDFs and uploaded packets never parse at the same time.
+export function extractPdfDocumentText(
+  bytes: Uint8Array,
+  options: PdfTextOptions = {},
+): Promise<PacketExtractReply> {
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_PACKET_FILE_BYTES || !hasPdfHeader(bytes)) {
+    return Promise.reject(new Error('PDF data is invalid or exceeds the 10 MB limit.'));
+  }
+  const bounded = (value: number | undefined, max: number) =>
+    Number.isInteger(value) && value! > 0 ? Math.min(value!, max) : max;
+  const limits = {
+    maxPages: bounded(options.maxPages, MAX_PACKET_PAGES),
+    maxChars: bounded(options.maxChars, MAX_PACKET_CHARS),
+  };
+  return runExclusiveExtraction(
+    (deadline, signal) => extractPdfText(bytes, deadline, signal, options.openPdfTask, limits),
+    {
+      timeoutMs: options.timeoutMs ?? PACKET_EXTRACT_TIMEOUT_MS,
+      cleanupGraceMs: options.cleanupGraceMs ?? PACKET_CLEANUP_GRACE_MS,
+      signal: options.signal,
+    },
+  );
 }

@@ -2,12 +2,17 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { defineTool, type Tool, type ToolResultObject } from '@github/copilot-sdk';
+import { extractPdfDocumentText, PdfExtractTimeoutError, type PdfTaskOpener } from './packet-extractor';
 
 export const WEB_FETCH_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Edg/156.0.4314.58 InterviewCoachResearch/0.1.0';
+export const WEB_FETCH_ACCEPT = 'text/html, application/xhtml+xml, text/plain, text/markdown;q=0.9, application/pdf;q=0.8';
 export const WEB_FETCH_TIMEOUT_MS = 12_000;
 export const WEB_FETCH_MAX_BODY_BYTES = 1_000_000;
+export const WEB_FETCH_MAX_PDF_BYTES = 5_000_000;
+export const WEB_FETCH_PDF_TIMEOUT_MS = 10_000;
 export const WEB_FETCH_MAX_TEXT_LENGTH = 20_000;
 const MAX_REDIRECTS = 4;
+const PDF_CONTENT_TYPES = new Set(['application/pdf', 'application/x-pdf']);
 export const SEARCH_BLOCKED_HOSTS = ['glassdoor.com'] as const;
 
 export function isSearchBlockedHost(rawUrl: string) {
@@ -35,6 +40,8 @@ export type PublicFetchErrorCode =
   | 'fetch_failed'
   | 'body_too_large'
   | 'unsupported_content_type'
+  | 'unsupported_content_encoding'
+  | 'pdf_unreadable'
   | 'redirect_limit'
   | 'redirect_invalid'
   | 'source_not_allowed'
@@ -66,6 +73,9 @@ export type PublicFetchDependencies = {
   request?: (request: PublicFetchRequest) => Promise<PublicFetchResponse>;
   timeoutMs?: number;
   maxBodyBytes?: number;
+  maxPdfBodyBytes?: number;
+  pdfTimeoutMs?: number;
+  openPdfTask?: PdfTaskOpener;
 };
 export type PublicPageResult = {
   requestedUrl: string;
@@ -307,7 +317,7 @@ async function readBoundedBody(
       if (total > maxBodyBytes) throw new PublicFetchError('body_too_large');
       chunks.push(chunk);
     }
-    return Buffer.concat(chunks).toString('utf8');
+    return Buffer.concat(chunks);
   } catch (error) {
     response.destroy?.();
     throw error;
@@ -452,7 +462,7 @@ export async function fetchPublicWebPage(
 ): Promise<PublicPageResult> {
   const controller = new AbortController();
   const timeoutMs = dependencies.timeoutMs ?? WEB_FETCH_TIMEOUT_MS;
-  const timeout = setTimeout(
+  let timeout = setTimeout(
     () => controller.abort(new PublicFetchError('timeout')),
     timeoutMs,
   );
@@ -481,7 +491,7 @@ export async function fetchPublicWebPage(
         family: resolved.family as 4 | 6,
         headers: {
           'User-Agent': WEB_FETCH_USER_AGENT,
-          Accept: 'text/html, application/xhtml+xml, text/plain, text/markdown;q=0.9',
+          Accept: WEB_FETCH_ACCEPT,
           'Accept-Encoding': 'identity',
         },
         signal,
@@ -517,16 +527,57 @@ export async function fetchPublicWebPage(
       }
 
       const contentType = headerValue(response.headers, 'content-type').split(';', 1)[0]!.trim().toLowerCase();
-      if (!(contentType.startsWith('text/') || contentType === 'application/xhtml+xml')) {
+      const isPdf = PDF_CONTENT_TYPES.has(contentType);
+      if (!isPdf && !(contentType.startsWith('text/') || contentType === 'application/xhtml+xml')) {
         response.destroy?.();
         throw new PublicFetchError('unsupported_content_type');
       }
-      const contentEncoding = headerValue(response.headers, 'content-encoding').toLowerCase();
-      if (contentEncoding && contentEncoding !== 'identity') {
+      const encodingHeader = response.headers['content-encoding'];
+      const contentEncodings = (typeof encodingHeader === 'string' ? encodingHeader : encodingHeader?.join(',') ?? '')
+        .toLowerCase()
+        .split(',')
+        .map((value: string) => value.trim())
+        .filter(Boolean);
+      if (contentEncodings.some((value: string) => value !== 'identity')) {
         response.destroy?.();
-        throw new PublicFetchError('unsupported_content_type');
+        throw new PublicFetchError('unsupported_content_encoding');
       }
-      const body = await readBoundedBody(response, maxBodyBytes, signal);
+      if (isPdf) {
+        const pdfBytes = await readBoundedBody(
+          response,
+          dependencies.maxPdfBodyBytes ?? WEB_FETCH_MAX_PDF_BYTES,
+          signal,
+        );
+        const pdfTimeoutMs = dependencies.pdfTimeoutMs ?? WEB_FETCH_PDF_TIMEOUT_MS;
+        clearTimeout(timeout);
+        timeout = setTimeout(
+          () => controller.abort(new PublicFetchError('timeout')),
+          pdfTimeoutMs,
+        );
+        let pdf: Awaited<ReturnType<typeof extractPdfDocumentText>>;
+        try {
+          pdf = await extractPdfDocumentText(pdfBytes, {
+            signal,
+            timeoutMs: pdfTimeoutMs,
+            maxChars: maxLength,
+            openPdfTask: dependencies.openPdfTask,
+          });
+        } catch (error) {
+          if (signal.aborted) throw abortError(signal);
+          if (error instanceof PdfExtractTimeoutError) throw new PublicFetchError('timeout');
+          throw new PublicFetchError('pdf_unreadable');
+        }
+        if (!pdf.text) throw new PublicFetchError('pdf_unreadable');
+        return {
+          requestedUrl: displayUrl(requestedUrl),
+          url: displayUrl(url.href),
+          title: url.hostname,
+          contentType,
+          text: pdf.text,
+          truncated: pdf.truncated,
+        };
+      }
+      const body = (await readBoundedBody(response, maxBodyBytes, signal)).toString('utf8');
       const title = extractHtmlTitle(body) || url.hostname;
       const text = contentType === 'text/html' || contentType === 'application/xhtml+xml'
         ? options.raw ? body : htmlToText(body)
@@ -561,7 +612,9 @@ function errorText(code: PublicFetchErrorCode) {
     case 'unsafe_url': return 'Only public HTTPS URLs without embedded credentials or credential-like query parameters can be fetched.';
     case 'source_not_allowed': return 'Fetch only an exact URL from the user message or from a web_search `urls` list. Links inside a search summary are not fetchable unless they are in `urls`.';
     case 'body_too_large': return 'The page exceeded the response-size limit and was not read.';
-    case 'unsupported_content_type': return 'Only bounded HTML or text pages can be read.';
+    case 'unsupported_content_type': return 'This file type cannot be read. Only bounded HTML, text, or PDF pages can be read. Use another source.';
+    case 'unsupported_content_encoding': return 'The site sent a compressed response. Only uncompressed responses can be read. Use another source.';
+    case 'pdf_unreadable': return 'The PDF has no readable text, or it is damaged or protected. Use another source.';
     case 'redirect_limit': return 'The page exceeded the redirect limit.';
     case 'redirect_invalid': return 'The page returned an invalid redirect.';
     case 'invalid_arguments': return 'Provide a URL, an optional raw boolean, and an optional positive max_length.';
@@ -582,7 +635,7 @@ export function createPublicWebFetchTool(
   context: PublicWebFetchToolContext | (() => PublicWebFetchToolContext | undefined),
 ): Tool<{ url: string; raw?: boolean; max_length?: number }> {
   return defineTool('web_fetch', {
-    description: 'Read one public HTML or text page from a URL supplied by the user or returned by web_search. Returns bounded text and source provenance. Respect 403 responses; do not bypass them.',
+    description: 'Read one public HTML, text, or PDF page from a URL supplied by the user or returned by web_search. Returns bounded text and source provenance. Respect 403 responses; do not bypass them.',
     overridesBuiltInTool: true,
     skipPermission: true,
     defer: 'never',
@@ -591,7 +644,7 @@ export function createPublicWebFetchTool(
       additionalProperties: false,
       properties: {
         url: { type: 'string', description: 'Public HTTPS URL supplied by the user or returned by web_search.' },
-        raw: { type: 'boolean', description: 'Return bounded raw text instead of extracting readable HTML text.' },
+        raw: { type: 'boolean', description: 'Return bounded raw text instead of extracting readable HTML text. PDFs always return extracted text.' },
         max_length: { type: 'integer', minimum: 1, maximum: WEB_FETCH_MAX_TEXT_LENGTH },
       },
       required: ['url'],

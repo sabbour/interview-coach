@@ -22,7 +22,11 @@ export const ACTIVITY_FAILURE_REASONS = [
   "Unsafe URL",
   "Response too large",
   "Link not from you or search",
+  // Older saved activity traces use this label.
   "Unsupported page type",
+  "Unsupported file type",
+  "Unsupported compression",
+  "Unreadable PDF",
   "Too many redirects",
   "Invalid redirect",
   "Invalid fetch request",
