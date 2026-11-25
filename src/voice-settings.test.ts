@@ -47,8 +47,8 @@ describe('role voice settings', () => {
     expect(resolveLocalVoice(voices, 'missing', 'coach')?.voiceURI).toBe('local-two');
   });
 
-  it('speeds up Coach speech without changing the interviewer rate', () => {
-    expect(speechRateForRole('coach')).toBe(1.1);
+  it('uses normal Coach speech speed without changing the interviewer rate', () => {
+    expect(speechRateForRole('coach')).toBe(1);
     expect(speechRateForRole('interviewer')).toBe(1);
   });
 
