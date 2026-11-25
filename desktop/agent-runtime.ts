@@ -796,6 +796,29 @@ export class AgentRuntime {
         reason: completed ? null : `Saved evaluation observation status: ${saved.status}.`,
       });
     }
+    // Rebuild the probe state that submitTurn would have left, so that Retry for the
+    // last saved answer asks the interviewer again instead of adding a second turn.
+    // A saved follow-up becomes its turn's cached reply, so a retry cannot add another.
+    const probeFingerprints = new Map<string, string>();
+    const probeReplies = new Map<string, Promise<ProbeReply>>();
+    for (const turn of restore.answeredTurns) {
+      const key = turnKey(turn, 'proposeProbe');
+      probeFingerprints.set(key, JSON.stringify(turn));
+      const followUp = questions.find(({ id }) => id === `followup-${turn.turnId}`);
+      if (followUp?.anchors.length !== 1) continue;
+      probeReplies.set(key, Promise.resolve({
+        key: {
+          interviewId: turn.interviewId,
+          turnId: turn.turnId,
+          answerVersion: turn.committedAnswer.version,
+          operation: 'proposeProbe',
+        },
+        bundleRevision: bundle.revision,
+        status: 'completed',
+        followUp: { anchorId: followUp.anchors[0].id, text: followUp.text },
+      }));
+    }
+    const lastTurn = restore.answeredTurns.at(-1);
     const plan: QuestionPlan = {
       questions,
       rubricVersion: restore.rubricVersion,
@@ -827,9 +850,9 @@ export class AgentRuntime {
       coachFeedback,
       pendingCoach: new Map(),
       coachDiagnostics,
-      latestProbeKey: null,
-      probeReplies: new Map(),
-      probeFingerprints: new Map(),
+      latestProbeKey: lastTurn ? turnKey(lastTurn, 'proposeProbe') : null,
+      probeReplies,
+      probeFingerprints,
       acceptedTurns: new Map(
         restore.answeredTurns.map((turn) => [turn.turnId, immutable(turn)]),
       ),

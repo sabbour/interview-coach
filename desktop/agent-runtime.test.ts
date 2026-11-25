@@ -3,7 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { AgentAdapterError, type ResponsesAdapter, type ResponsesRequest, type SubmittedTurn } from '@agent-core';
+import { AgentAdapterError, type PracticeQuestion, type ResponsesAdapter, type ResponsesRequest, type SubmittedTurn } from '@agent-core';
 import { AgentAssetStore } from './agent-assets';
 import { AgentRuntime } from './agent-runtime';
 import { createFixtureAgentAdapters, createFixtureResponsesAdapter } from './fixture-responses';
@@ -89,6 +89,99 @@ function turnForQuestion(
     evidenceRevision: prepared.evidenceRevision,
     bundleRevision: prepared.bundleRevision,
     rubricVersion: prepared.rubricVersion,
+  };
+}
+
+const PROBE_TEXTS = [
+  'Alongside the suggestion to call the branch, what does the product tell the organizer about whether their activity is allowed?',
+  'What would you measure to know the message works?',
+  'Which signal would show that the organizer trusted the message?',
+  'Who reviewed the message before it went live?',
+  'How did support teams learn about the new message?',
+];
+
+/** Each probe call N returns PROBE_TEXTS[N - 1] on the allowed anchor that anchorIndex(N) picks. */
+function scriptedProbes(anchorIndex: (call: number) => number) {
+  const fixture = createFixtureResponsesAdapter();
+  const requests: ResponsesRequest[] = [];
+  const probes = () => requests
+    .filter(({ operation }) => operation === 'proposeProbe')
+    .map(({ input }) => JSON.parse(input) as {
+      followUpPolicy: { followUpsUsed: number };
+      answerHistory: { priorTurns: { question: { id: string; text: string }; answer: string }[] };
+    });
+  const responses: ResponsesAdapter = {
+    create: async (input) => {
+      requests.push(input);
+      if (input.operation !== 'proposeProbe') return fixture.create(input);
+      const { allowedAnchorIds } = JSON.parse(input.input) as { allowedAnchorIds: string[] };
+      const call = probes().length;
+      return {
+        outputText: JSON.stringify({
+          followUp: { anchorId: allowedAnchorIds[anchorIndex(call)], text: PROBE_TEXTS[call - 1] },
+        }),
+        providerVersion: 'fixture-responses-v1',
+      };
+    },
+  };
+  return {
+    responses,
+    probes,
+    observes: () => requests.filter(({ operation }) => operation === 'observe').length,
+  };
+}
+
+/**
+ * The restore request that resumeSavedAttempt in src/App.tsx sends: the saved
+ * questions, the leading answered turns, nextQuestionIndex equal to their count,
+ * and no saved Coach observations. structuredClone stands in for IPC.
+ */
+function savedAttemptRestore(
+  prepared: Awaited<ReturnType<AgentRuntime['prepare']>>,
+  questions: readonly PracticeQuestion[],
+  answeredTurns: readonly SubmittedTurn[],
+) {
+  return structuredClone({
+    ...request(prepared.interviewId, 1),
+    maxFollowUpsPerQuestion: 3,
+    restore: {
+      bundleRevision: prepared.bundleRevision,
+      evidenceRevision: prepared.evidenceRevision,
+      rubricVersion: prepared.rubricVersion,
+      questions,
+      answeredTurns,
+      nextQuestionIndex: answeredTurns.length,
+      roleBrief: prepared.roleBrief,
+      sourceCount: prepared.sourceCount,
+      sourceStatus: prepared.sourceStatus,
+      warnings: prepared.warnings,
+    },
+  });
+}
+
+/** The follow-up question that the app saves after a probe reply for `turn`. */
+function savedFollowUp(base: PracticeQuestion, turn: SubmittedTurn, text: string, anchorIndex = 0): PracticeQuestion {
+  return {
+    ...base,
+    id: `followup-${turn.turnId}`,
+    text,
+    claimIds: [],
+    generic: true,
+    followUpIntent: null,
+    anchors: [base.anchors[anchorIndex]],
+  };
+}
+
+function followUpTurnFor(
+  prepared: Awaited<ReturnType<AgentRuntime['prepare']>>,
+  followUp: PracticeQuestion,
+  turnId: string,
+  answerVersion: string,
+): SubmittedTurn {
+  return {
+    ...submittedTurn(prepared, 0, turnId, answerVersion),
+    question: { id: followUp.id, text: followUp.text },
+    rubric: followUp.anchors,
   };
 }
 
@@ -1252,6 +1345,181 @@ describe('agent runtime acceptance', () => {
       expect(Object.isFrozen(restoredEvidence)).toBe(true);
       expect(Object.isFrozen(restoredEvidence[0].observations[0])).toBe(true);
       expect(runtime.coachDiagnosticsForMain(prepared.interviewId)).toHaveLength(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('retries the interviewer for a restored base answer without a second turn or Coach run', async () => {
+    const { responses, probes, observes } = scriptedProbes((call) => (call === 4 ? 1 : 0));
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare({ ...request('restore-retry-base', 1), maxFollowUpsPerQuestion: 3 });
+      const base = prepared.questions[0];
+      const baseTurn = submittedTurn(prepared, 0, 'restore-base', 'restore-base-answer');
+      runtime.closeInterview(prepared.interviewId);
+      // The answer was saved, but its follow-up was not, so the app shows Retry interviewer.
+      await runtime.prepare(savedAttemptRestore(prepared, [base], [baseTurn]));
+      await runtime.coachCoverage(baseTurn);
+      expect(observes()).toBe(1);
+
+      const retried = await runtime.submitTurn(structuredClone(baseTurn));
+      expect(retried).toMatchObject({
+        status: 'completed',
+        followUp: { anchorId: base.anchors[0].id, text: PROBE_TEXTS[0] },
+      });
+      expect(probes()[0].followUpPolicy.followUpsUsed).toBe(0);
+      // A second Retry gets the same reply and does not ask the model again.
+      expect(await runtime.submitTurn(structuredClone(baseTurn))).toEqual(retried);
+      expect(probes()).toHaveLength(1);
+
+      // Main rejects each reply. Each Retry asks again, and a rejected follow-up does not count.
+      for (const call of [2, 3]) {
+        runtime.discardProbe(baseTurn);
+        const again = await runtime.submitTurn(structuredClone(baseTurn));
+        expect(again.followUp).toEqual({ anchorId: base.anchors[0].id, text: PROBE_TEXTS[call - 1] });
+        expect(probes()).toHaveLength(call);
+        expect(probes()[call - 1].followUpPolicy.followUpsUsed).toBe(0);
+      }
+      await runtime.coachCoverage(baseTurn);
+      expect(observes()).toBe(1);
+
+      // Only the last follow-up stays, and its answer is the next turn.
+      const discarded = followUpTurnFor(prepared, savedFollowUp(base, baseTurn, PROBE_TEXTS[1]), 'restore-f1', 'restore-f1-answer');
+      await expect(runtime.submitTurn(discarded)).rejects.toThrow('Submitted answer is invalid or duplicated.');
+      const followUpTurn = followUpTurnFor(prepared, savedFollowUp(base, baseTurn, PROBE_TEXTS[2]), 'restore-f1', 'restore-f1-answer');
+      expect((await runtime.submitTurn(followUpTurn)).followUp)
+        .toEqual({ anchorId: base.anchors[1].id, text: PROBE_TEXTS[3] });
+      expect(probes()[3].followUpPolicy.followUpsUsed).toBe(1);
+      await runtime.coachCoverage(followUpTurn);
+      expect(observes()).toBe(2);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('retries the interviewer for a restored follow-up answer on another base anchor', async () => {
+    const { responses, probes, observes } = scriptedProbes((call) => (call === 1 ? 0 : 1));
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare({ ...request('restore-retry-follow-up', 1), maxFollowUpsPerQuestion: 3 });
+      const base = prepared.questions[0];
+      const baseAnchorIds = base.anchors.map(({ id }) => id);
+      const baseTurn = submittedTurn(prepared, 0, 'restore-base', 'restore-base-answer');
+      expect((await runtime.submitTurn(baseTurn)).followUp)
+        .toEqual({ anchorId: baseAnchorIds[0], text: PROBE_TEXTS[0] });
+      const followUp = savedFollowUp(base, baseTurn, PROBE_TEXTS[0]);
+      const followUpTurn = followUpTurnFor(prepared, followUp, 'restore-follow-up', 'restore-follow-up-answer');
+      await runtime.submitTurn(followUpTurn);
+      // Main rejected this follow-up, and then the app closed.
+      runtime.discardProbe(followUpTurn);
+      await runtime.coachCoverage(followUpTurn);
+      runtime.closeInterview(prepared.interviewId);
+
+      await runtime.prepare(savedAttemptRestore(prepared, [base, followUp], [baseTurn, followUpTurn]));
+      await runtime.coachCoverage(followUpTurn);
+      const observed = observes();
+
+      const retried = await runtime.submitTurn(structuredClone(followUpTurn));
+      expect(retried).toMatchObject({
+        status: 'completed',
+        followUp: { anchorId: baseAnchorIds[1], text: PROBE_TEXTS[2] },
+      });
+      expect(runtime.followUpAnchorIds(followUpTurn)).toEqual(baseAnchorIds);
+      expect(() => assertSubmitTurnReply(retried, followUpTurn, runtime.followUpAnchorIds(followUpTurn)))
+        .not.toThrow();
+      expect(probes()[2].followUpPolicy.followUpsUsed).toBe(1);
+      expect(probes()[2].answerHistory.priorTurns).toEqual([
+        { question: baseTurn.question, answer: baseTurn.committedAnswer.text },
+      ]);
+
+      runtime.discardProbe(followUpTurn);
+      expect((await runtime.submitTurn(structuredClone(followUpTurn))).followUp)
+        .toEqual({ anchorId: baseAnchorIds[1], text: PROBE_TEXTS[3] });
+      expect(probes()[3].followUpPolicy.followUpsUsed).toBe(1);
+      // The base answer already has its saved follow-up. A replay returns it and asks nothing.
+      expect(await runtime.submitTurn(structuredClone(baseTurn))).toMatchObject({
+        status: 'completed',
+        followUp: { anchorId: baseAnchorIds[0], text: PROBE_TEXTS[0] },
+      });
+      expect(probes()).toHaveLength(4);
+      await runtime.coachCoverage(followUpTurn);
+      expect(observes()).toBe(observed);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects stale and changed answers after a restore', async () => {
+    const { responses, probes } = scriptedProbes(() => 0);
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare({ ...request('restore-stale', 1), maxFollowUpsPerQuestion: 3 });
+      const next = await runtime.prefetch(prefetchRequest(prepared, prepared.questions[0].id, 1));
+      const firstTurn = submittedTurn(prepared, 0, 'restore-first', 'restore-first-answer');
+      const secondTurn = turnForQuestion(prepared, next.question!, 'restore-second', 'restore-second-answer');
+      runtime.closeInterview(prepared.interviewId);
+      // Both base answers were saved, and neither has a saved follow-up.
+      await runtime.prepare(savedAttemptRestore(prepared, [prepared.questions[0], next.question!], [firstTurn, secondTurn]));
+
+      runtime.discardProbe(firstTurn);
+      await expect(runtime.submitTurn(firstTurn)).rejects.toThrow('Submitted answer is stale.');
+      await expect(runtime.submitTurn({
+        ...secondTurn,
+        committedAnswer: { ...secondTurn.committedAnswer, text: 'A different answer.' },
+      })).rejects.toThrow('Submitted answer conflicts with a saved attempt.');
+      await expect(runtime.submitTurn({
+        ...secondTurn,
+        turnId: 'restore-second-again',
+        committedAnswer: { version: 'restore-second-again-answer', text: 'A new answer.' },
+      })).rejects.toThrow('Submitted answer is invalid or duplicated.');
+      expect(probes()).toHaveLength(0);
+
+      await expect(runtime.submitTurn(secondTurn)).resolves.toMatchObject({
+        status: 'completed',
+        followUp: { anchorId: next.question!.anchors[0].id, text: PROBE_TEXTS[0] },
+      });
+      expect(probes()).toHaveLength(1);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('continues a restored interview from its saved follow-up', async () => {
+    const { responses, probes, observes } = scriptedProbes(() => 1);
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare({ ...request('restore-progress', 1), maxFollowUpsPerQuestion: 3 });
+      const base = prepared.questions[0];
+      const baseTurn = submittedTurn(prepared, 0, 'restore-base', 'restore-base-answer');
+      const followUp = savedFollowUp(base, baseTurn, 'Which decision did you make first?');
+      runtime.closeInterview(prepared.interviewId);
+      await runtime.prepare(savedAttemptRestore(prepared, [base, followUp], [baseTurn]));
+      await runtime.coachCoverage(baseTurn);
+      expect(observes()).toBe(1);
+
+      // A late retry of the base answer returns the saved follow-up and does not add another.
+      expect(await runtime.submitTurn(structuredClone(baseTurn))).toMatchObject({
+        status: 'completed',
+        followUp: { anchorId: base.anchors[0].id, text: followUp.text },
+      });
+      expect(probes()).toHaveLength(0);
+
+      const followUpTurn = followUpTurnFor(prepared, followUp, 'restore-follow-up', 'restore-follow-up-answer');
+      expect((await runtime.submitTurn(followUpTurn)).followUp)
+        .toEqual({ anchorId: base.anchors[1].id, text: PROBE_TEXTS[0] });
+      expect(probes()).toHaveLength(1);
+      expect(probes()[0].followUpPolicy.followUpsUsed).toBe(1);
+      expect(probes()[0].answerHistory.priorTurns).toEqual([
+        { question: baseTurn.question, answer: baseTurn.committedAnswer.text },
+      ]);
+      await runtime.coachCoverage(followUpTurn);
+      expect(observes()).toBe(2);
+
+      const secondFollowUp = savedFollowUp(base, followUpTurn, PROBE_TEXTS[0], 1);
+      const secondTurn = followUpTurnFor(prepared, secondFollowUp, 'restore-second-follow-up', 'restore-second-answer');
+      await expect(runtime.submitTurn(secondTurn)).resolves.toMatchObject({ status: 'completed' });
+      expect(probes()[1].followUpPolicy.followUpsUsed).toBe(2);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
