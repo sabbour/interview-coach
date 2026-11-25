@@ -5,6 +5,11 @@ import type {
   ActivityStep,
   ActivityTarget,
 } from '../desktop/activity';
+import {
+  activityQueryLabel,
+  isSafeActivityPageLabel,
+  isSafeActivityQueryLabel,
+} from '../desktop/activity-labels';
 import { isActivityFailureReason } from './agent/types';
 import { Icon } from './ui';
 
@@ -150,7 +155,6 @@ export function recordLocalActivity<T>(
 function toolPresentation(step: ActivityStep) {
   const toolName = step.meta?.toolName;
   const meta = step.meta;
-  const hideWebDetails = step.target.kind === 'prepare' || step.target.kind === 'prefetch';
   if (toolName === 'skill' || step.name === 'skill-invocation') {
     return { label: `Invoking skill '${meta?.skillName ?? 'skill'}'`, icon: 'wrench' as const };
   }
@@ -165,25 +169,31 @@ function toolPresentation(step: ActivityStep) {
     return { label, icon: 'wrench' as const };
   }
   switch (toolName) {
-    case 'web_fetch':
-      return { label: hideWebDetails ? 'Read public page' : `Fetching ${meta?.url ?? 'URL'}`, icon: 'globe' as const };
-    case 'web_search':
-      return { label: hideWebDetails ? 'Search stage details' : `Searching "${meta?.query ?? ''}"`, icon: 'globe' as const };
+    case 'web_fetch': {
+      const page = isSafeActivityPageLabel(meta?.pageLabel) ? meta.pageLabel : 'Public page';
+      const label = step.status === 'running'
+        ? `Reading ${page}`
+        : step.status === 'failed' ? `Page unavailable · ${page}` : `Read ${page}`;
+      return { label, icon: 'globe' as const };
+    }
+    case 'web_search': {
+      const queryLabel = isSafeActivityQueryLabel(meta?.queryLabel)
+        ? meta.queryLabel
+        : activityQueryLabel(step.target.kind);
+      const verb = step.status === 'running'
+        ? 'Searching'
+        : step.status === 'failed' ? 'Search' : 'Searched';
+      return { label: `${verb} ${queryLabel}`, icon: 'globe' as const };
+    }
     case 'view': {
       const fileName = meta?.fileName?.split(/[\\/]/).pop() || 'file';
       return { label: `Reading ${fileName}`, icon: 'file' as const };
     }
     case 'rg':
     case 'grep':
-      return {
-        label: hideWebDetails ? 'Searching packets' : `Searching packets for "${meta?.pattern ?? ''}"`,
-        icon: 'search' as const,
-      };
+      return { label: 'Searching packets', icon: 'search' as const };
     case 'glob':
-      return {
-        label: hideWebDetails ? 'Finding packet files' : `Searching packets for "${meta?.pattern ?? ''}"`,
-        icon: 'search' as const,
-      };
+      return { label: 'Finding packet files', icon: 'search' as const };
     case 'decider':
       return { label: 'Assessing rubric coverage with decider', icon: 'wrench' as const };
     default:
@@ -205,8 +215,10 @@ function ActivityItem({ step }: { step: ActivityStep }) {
 
 function ReasoningItem({ step }: { step: ActivityStep }) {
   const [manualOpen, setManualOpen] = useState<boolean>();
-  const heading = step.meta?.heading || 'Thinking';
-  if (!step.meta?.body?.trim()) {
+  const privatePreparation = step.target.kind === 'prepare' || step.target.kind === 'prefetch';
+  const heading = privatePreparation ? 'Reasoning' : step.meta?.heading || 'Thinking';
+  const body = privatePreparation ? undefined : step.meta?.body;
+  if (!body?.trim()) {
     return (
       <li className={`activity-trace__step activity-trace__step--${step.status}`}>
         <span className="activity-trace__row" title={heading}>
@@ -231,7 +243,7 @@ function ReasoningItem({ step }: { step: ActivityStep }) {
           <strong className="activity-trace__step-copy">{heading}</strong>
           <Icon name="chevron" size={14} />
         </button>
-        {open && step.meta?.body && <p className="activity-trace__reasoning">{step.meta.body}</p>}
+        {open && body && <p className="activity-trace__reasoning">{body}</p>}
       </div>
     </li>
   );

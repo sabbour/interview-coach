@@ -36,6 +36,10 @@ import {
 } from '@agent-core';
 import { OPERATION_DEADLINES } from './agent-assets';
 import type { ActivityMeta, ActivityName, ActivityRecorder } from './activity';
+import {
+  activityPageLabel,
+  activityQueryLabel,
+} from './activity-labels';
 import type { DecisionCoverageCache, DecisionTrace } from './decision-coverage';
 import {
   FoundryResponseError,
@@ -76,7 +80,9 @@ import {
 import {
   createPublicWebFetchTool,
   fetchPublicWebPage,
+  isSearchBlockedHost,
   publicWebUrlKey,
+  SEARCH_BLOCKED_HOSTS,
   type PublicFetchErrorCode,
   type PublicPageResult,
   type PublicWebFetchToolContext,
@@ -937,6 +943,7 @@ type WebSearchTracker = {
   sources: Map<string, SourceExcerpt>;
   sourceIdsByUrl: Map<string, string>;
   sourceProvenanceByUrl: Map<string, { searchQuery: string; searchAttempt: number }>;
+  userSuppliedUrls?: ReadonlySet<string>;
   warnings: AgentIssue[];
   privateTexts?: readonly string[];
 };
@@ -964,10 +971,17 @@ function createWebFetchContext(
   const context: PublicWebFetchToolContext = {
     allowedUrls: tracker.discoveredUrls,
     getProvenance: (url) => tracker.sourceProvenanceByUrl.get(url),
-    fetchPage: (url, options, dependencies) => fetchPublicWebPage(url, {
-      ...options,
-      maxLength: Math.min(options?.maxLength ?? MAX_EXCERPT_CHARACTERS, MAX_EXCERPT_CHARACTERS),
-    }, dependencies),
+    fetchPage: (url, options, dependencies) => {
+      const key = publicWebUrlKey(url);
+      const searchDerived = Boolean(key
+        && tracker.sourceProvenanceByUrl.has(key)
+        && !tracker.userSuppliedUrls?.has(key));
+      return fetchPublicWebPage(url, {
+        ...options,
+        maxLength: Math.min(options?.maxLength ?? MAX_EXCERPT_CHARACTERS, MAX_EXCERPT_CHARACTERS),
+        ...(searchDerived ? { blockedRedirectHosts: SEARCH_BLOCKED_HOSTS } : {}),
+      }, dependencies);
+    },
     onSuccess: (result: PublicPageResult) => {
       const sourceId = `fetch-${tracker.sources.size + 1}`;
       const text = result.text.slice(0, MAX_EXCERPT_CHARACTERS);
@@ -1055,7 +1069,7 @@ async function executeFoundryWebSearch(
       for (const source of item.action.sources) {
         if (!isRecord(source) || typeof source.url !== 'string') continue;
         const clean = sanitizeHttpsUrl(source.url);
-        if (!clean) continue;
+        if (!clean || isSearchBlockedHost(clean)) continue;
         if (!urls.includes(clean)) urls.push(clean);
         sources.push({ ...source, url: clean });
         if (urls.length >= 5) break;
@@ -1136,9 +1150,10 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
       tracker.callCount += 1;
       try {
         const result = await executeFoundryWebSearch(tracker, query, invocation.signal);
+        const allowedUrls = result.urls;
         const callSources: JsonRecord[] = [];
         for (const source of result.sources) {
-          if (typeof source.url !== 'string') continue;
+          if (typeof source.url !== 'string' || isSearchBlockedHost(source.url)) continue;
           const text = typeof source.snippet === 'string' ? source.snippet
             : typeof source.content === 'string' ? source.content : '';
           if (!text.trim()) continue;
@@ -1159,7 +1174,7 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
             searchAttempt: tracker.callCount,
           });
         }
-        for (const url of result.urls) {
+        for (const url of allowedUrls) {
           tracker.discoveredUrls.add(url);
           const provenanceUrl = publicWebUrlKey(url);
           if (provenanceUrl && !tracker.sourceProvenanceByUrl.has(provenanceUrl)) {
@@ -1169,16 +1184,16 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
             });
           }
         }
-        tracker.lastUrlCount = result.urls.length;
+        tracker.lastUrlCount = allowedUrls.length;
         return {
           resultType: 'success',
           textResultForLlm: JSON.stringify({
             searchAttempt: tracker.callCount,
             query,
-            urls: result.urls,
+            urls: allowedUrls,
             sources: callSources,
             ...(result.summary ? { summary: result.summary } : {}),
-            note: result.urls.length > 0
+            note: allowedUrls.length > 0
               ? 'Use web_fetch to read relevant URLs from `urls` before citing employerClaims or frameworkClaims. Links inside `summary` are not fetchable unless they are in `urls`. The source title, URL, and search query are provenance.'
               : 'No matching public URLs were found for this attempt. If useful evidence is still absent, reform the query and use a remaining attempt.',
           }),
@@ -1261,7 +1276,6 @@ function toolActivityMeta(
   toolName: string,
   args: unknown,
   packetNames?: ReadonlyMap<string, string>,
-  hideWebDetails = false,
 ): ActivityMeta {
   const meta: ActivityMeta = { toolName: toolName.slice(0, 100) };
   if (!isRecord(args)) return meta;
@@ -1276,15 +1290,15 @@ function toolActivityMeta(
     if (value) Object.assign(meta, { [key]: value.slice(0, maxLength) });
   };
   if (toolName === 'skill') add('skillName', argument('skillName', 'name', 'skill'), 160);
-  if (!hideWebDetails && toolName === 'web_fetch') add('url', argument('url'), 2_048);
-  if (!hideWebDetails && toolName === 'web_search') add('query', argument('query'), 1_000);
+  if (toolName === 'web_fetch') {
+    const url = argument('url');
+    if (url) meta.pageLabel = activityPageLabel(url);
+  }
+  if (toolName === 'web_search') meta.queryLabel = activityQueryLabel('other');
   if (toolName === 'view') {
     const fileName = argument('fileName', 'file_path', 'filePath', 'path');
     const baseName = fileName ? path.basename(fileName) : undefined;
     add('fileName', baseName ? packetNames?.get(baseName) ?? baseName : undefined, 1_000);
-  }
-  if (!hideWebDetails && (toolName === 'rg' || toolName === 'grep' || toolName === 'glob')) {
-    add('pattern', argument('pattern', 'query', 'glob'), 1_000);
   }
   return meta;
 }
@@ -1306,7 +1320,6 @@ export function attachActivityBridge(
   urlStatusCollector?: (url: string, success: boolean) => void,
   packetNames?: ReadonlyMap<string, string>,
   hideReasoningBody = false,
-  hideWebDetails = false,
 ) {
   const openHandles = new Map<string, {
     handle?: ReturnType<ActivityRecorder['start']>;
@@ -1473,7 +1486,11 @@ export function attachActivityBridge(
       const normalizedSkillName = skillName ? normalizeSkillName(skillName) : '';
       const meta = skillName
         ? { toolName: 'skill', skillName }
-        : toolActivityMeta(toolName, event.data.arguments, packetNames, hideWebDetails);
+        : toolActivityMeta(toolName, event.data.arguments, packetNames);
+      const rawUrl = toolName === 'web_fetch' && argumentsRecord
+        && typeof argumentsRecord.url === 'string'
+        ? argumentsRecord.url.trim()
+        : undefined;
       const recordedDecider = toolName === 'decider'
         && activities?.snapshot().some((step) => step.name === 'decider');
       if (normalizedSkillName && seenSkills.has(normalizedSkillName)) return;
@@ -1481,12 +1498,12 @@ export function attachActivityBridge(
       const handle = activities && activityName && !recordedDecider
         ? activities.start('tool', activityName, meta)
         : undefined;
-      if (handle || (toolName === 'web_fetch' && meta.url)) {
+      if (handle || (toolName === 'web_fetch' && rawUrl)) {
         openHandles.set(event.data.toolCallId, {
           ...(handle ? { handle } : {}),
           toolName,
           meta,
-          ...(meta.url ? { url: meta.url } : {}),
+          ...(rawUrl ? { url: rawUrl } : {}),
         });
       }
       return;
@@ -2613,6 +2630,7 @@ export class CopilotSdkRuntime {
         sources: new Map<string, SourceExcerpt>(),
         sourceIdsByUrl: new Map<string, string>(),
         sourceProvenanceByUrl: new Map(),
+        userSuppliedUrls: new Set(candidateSourceUrls.keys()),
         privateTexts: [...privateTexts],
         warnings: [],
       },
@@ -2862,6 +2880,7 @@ export class CopilotSdkRuntime {
       sources: new Map<string, SourceExcerpt>(),
       sourceIdsByUrl: new Map(promptPublicLinks.map((url, index) => [url, `link-${index + 1}`])),
       sourceProvenanceByUrl: new Map(),
+      userSuppliedUrls: new Set(promptPublicLinks),
       privateTexts: request.privateExcerpts.map(({ text }) => text),
       warnings: [],
     };
@@ -2929,6 +2948,7 @@ export class CopilotSdkRuntime {
         ? ['- Read packet files listed in `candidatePackets` with `view`. Cite exact contiguous quotes with their `sourceId` in `suppliedClaims`.']
         : ['- `candidatePackets` is empty, so set `suppliedClaims` to `[]`.']),
       `- Call \`web_search\` at most ${RESEARCH_WEB_SEARCH_CALLS} times. Start with company, exact role, and stage terms for official careers or interview guidance. Inspect results after each call; if useful role or stage evidence is still absent, reform the query and use remaining calls, including after weak, empty, or failed searches. Follow the source order in the research skill.`,
+      '- Do not request or select Glassdoor results. They are blocked for this app fetcher; use official company pages, professional interview guidance, or accessible community sources instead.',
       '- Stop early only when a source clearly documents interview practice relevant to the requested role or stage; otherwise use the bounded attempts.',
       '- Preserve each source title and public URL as provenance. Mark community claims as anecdotal, quote exact contiguous source text, and put unanswered company or stage questions in `gaps`.',
       '- Do not prescribe interview questions, topics, or focus areas in the research output.',
@@ -3326,7 +3346,6 @@ export class CopilotSdkRuntime {
         undefined,
         undefined,
         input.operation === 'prepare' || input.operation === 'proposeProbe',
-        input.operation === 'prepare',
       ).dispose;
 
       const assistantEvent = await session.sendAndWait(

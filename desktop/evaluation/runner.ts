@@ -14,6 +14,7 @@ import {
 } from '@agent-core';
 import { AgentAssetStore, OPERATION_DEADLINES } from '../agent-assets';
 import { createActivityRecorder, type ActivityStep } from '../activity';
+import { activityPageLabel } from '../activity-labels';
 import {
   AgentRuntime,
   type PrepareRequest,
@@ -673,7 +674,7 @@ function addActivity(result: EvaluationScenarioResult, steps: readonly ActivityS
   for (const step of steps) {
     if (existing.has(step.id)) continue;
     const meta = step.meta ? { ...step.meta } : null;
-    if (meta?.url) meta.url = cleanUrl(meta.url) || '[link omitted]';
+    if (meta?.pageLabel) meta.pageLabel = activityPageLabel(meta.pageLabel);
     result.activities.push({ ...step, meta });
   }
   for (const step of steps) {

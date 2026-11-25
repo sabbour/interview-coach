@@ -107,7 +107,7 @@ describe('desktop IPC contracts', () => {
     const recorder = createActivityRecorder({ kind: 'turn', interviewId: 'interview-1', turnId: 'turn-1' });
     const running = recorder.start('tool', 'web-fetch', {
       toolName: 'web_fetch',
-      url: 'https://example.com',
+      pageLabel: 'example.com',
     });
     expect(() => assertActivityStep(recorder.snapshot()[0])).not.toThrow();
     const completed = running.complete({ followUp: true });
@@ -115,9 +115,8 @@ describe('desktop IPC contracts', () => {
       ...completed,
       meta: {
         toolName: 'web_fetch',
-        url: 'https://example.com',
+        pageLabel: 'example.com',
         fileName: 'packet.txt',
-        pattern: 'impact',
         failureReason: 'HTTP 404',
       },
     })).not.toThrow();
@@ -127,7 +126,22 @@ describe('desktop IPC contracts', () => {
       ...completed,
       meta: { failureReason: 'raw network detail' },
     })).toThrow();
-    expect(() => assertActivityStep({ ...completed, meta: { url: 'x'.repeat(2_049) } })).toThrow();
+    expect(() => assertActivityStep({
+      ...completed,
+      meta: { pageLabel: 'example.com/path?token=private' },
+    })).toThrow();
+    expect(() => assertActivityStep({
+      ...completed,
+      meta: { pageLabel: 'jane-smith-private-diagnosis.example.com' },
+    })).toThrow();
+    expect(() => assertActivityStep({
+      ...completed,
+      meta: { queryLabel: 'private packet text' },
+    })).toThrow();
+    expect(() => assertActivityStep({
+      ...completed,
+      meta: { url: 'https://example.com/?token=private' },
+    })).toThrow();
     expect(() => assertActivityStep({ ...completed, unexpected: true })).toThrow();
   });
 
@@ -138,6 +152,25 @@ describe('desktop IPC contracts', () => {
       skillName: 'interviewer/prepare',
     }).complete())).not.toThrow();
     expect(() => assertActivityStep(recorder.start('tool', 'decider').complete())).not.toThrow();
+  });
+
+  it('rejects private preparation reasoning and accepts its safe projection', () => {
+    const recorder = createActivityRecorder({ kind: 'prepare', interviewId: 'interview-1' });
+    const reasoning = recorder.start('reasoning', 'thinking', {
+      heading: 'Future question: system design',
+      body: 'Private answer and rubric details.',
+    }).complete();
+
+    expect(reasoning.meta).toEqual({ heading: 'Reasoning' });
+    expect(() => assertActivityStep(reasoning)).not.toThrow();
+    expect(() => assertActivityStep({
+      ...reasoning,
+      meta: { heading: 'Future question: system design' },
+    })).toThrow();
+    expect(() => assertActivityStep({
+      ...reasoning,
+      meta: { heading: 'Reasoning', body: 'Private answer and rubric details.' },
+    })).toThrow();
   });
 
   it('accepts explicit local activity steps without skill tags', () => {

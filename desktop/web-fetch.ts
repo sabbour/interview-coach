@@ -8,6 +8,17 @@ export const WEB_FETCH_TIMEOUT_MS = 12_000;
 export const WEB_FETCH_MAX_BODY_BYTES = 1_000_000;
 export const WEB_FETCH_MAX_TEXT_LENGTH = 20_000;
 const MAX_REDIRECTS = 4;
+export const SEARCH_BLOCKED_HOSTS = ['glassdoor.com'] as const;
+
+export function isSearchBlockedHost(rawUrl: string) {
+  try {
+    const hostname = new URL(rawUrl).hostname.toLowerCase().replace(/\.$/, '');
+    return SEARCH_BLOCKED_HOSTS.some((domain) =>
+      hostname === domain || hostname.endsWith(`.${domain}`));
+  } catch {
+    return false;
+  }
+}
 
 function isCredentialQueryKey(key: string) {
   return /^(?:token|key|sig|signature|access[_-]?token|api[_-]?key|x-api-key|auth|authorization|password|passwd|secret|client[_-]?secret|session(?:id)?|credential|x-amz-(?:credential|signature|security-token)|x-goog-(?:credential|signature))$/i.test(key);
@@ -431,7 +442,12 @@ function displayUrl(rawUrl: string) {
 
 export async function fetchPublicWebPage(
   rawUrl: string,
-  options: { raw?: boolean; maxLength?: number; signal?: AbortSignal } = {},
+  options: {
+    raw?: boolean;
+    maxLength?: number;
+    signal?: AbortSignal;
+    blockedRedirectHosts?: readonly string[];
+  } = {},
   dependencies: PublicFetchDependencies = {},
 ): Promise<PublicPageResult> {
   const controller = new AbortController();
@@ -481,6 +497,11 @@ export async function fetchPublicWebPage(
         } catch (error) {
           if (error instanceof PublicFetchError) throw error;
           throw new PublicFetchError('redirect_invalid');
+        }
+        const redirectedHostname = url.hostname.toLowerCase().replace(/\.$/, '');
+        if (options.blockedRedirectHosts?.some((domain) =>
+          redirectedHostname === domain || redirectedHostname.endsWith(`.${domain}`))) {
+          throw new PublicFetchError('source_not_allowed');
         }
         redirects += 1;
         continue;

@@ -1,6 +1,10 @@
 import type { SetupRequest, SetupResult } from './setup-chat';
 import type { ActivityMeta, ActivityStep } from './activity';
 import {
+  isSafeActivityPageLabel,
+  isSafeActivityQueryLabel,
+} from './activity-labels';
+import {
   isActivityFailureReason,
   MAX_FOLLOW_UPS_PER_QUESTION,
 } from '../src/agent/types';
@@ -450,7 +454,7 @@ function isActivityMeta(value: unknown): value is ActivityMeta | null {
   if (!isRecord(value)
     || !Object.keys(value).every((key) => [
       'sourceCount', 'coveredCount', 'totalCount', 'followUp', 'errorCode', 'failureReason', 'heading', 'body',
-      'toolName', 'skillName', 'url', 'query', 'fileName', 'pattern',
+      'toolName', 'skillName', 'pageLabel', 'queryLabel', 'fileName',
     ].includes(key))) return false;
   return (value.sourceCount === undefined || (Number.isSafeInteger(value.sourceCount) && Number(value.sourceCount) >= 0 && Number(value.sourceCount) <= 10_000))
     && (value.coveredCount === undefined || (Number.isSafeInteger(value.coveredCount) && Number(value.coveredCount) >= 0 && Number(value.coveredCount) <= 10_000))
@@ -465,10 +469,9 @@ function isActivityMeta(value: unknown): value is ActivityMeta | null {
     && (value.body === undefined || string(value.body, 0, 12_000))
     && (value.toolName === undefined || string(value.toolName, 1, 100))
     && (value.skillName === undefined || string(value.skillName, 1, 160))
-    && (value.url === undefined || string(value.url, 1, 2_048))
-    && (value.query === undefined || string(value.query, 1, 1_000))
-    && (value.fileName === undefined || string(value.fileName, 1, 1_000))
-    && (value.pattern === undefined || string(value.pattern, 1, 1_000));
+    && (value.pageLabel === undefined || isSafeActivityPageLabel(value.pageLabel))
+    && (value.queryLabel === undefined || isSafeActivityQueryLabel(value.queryLabel))
+    && (value.fileName === undefined || string(value.fileName, 1, 1_000));
 }
 
 function isActivityStep(value: unknown): value is ActivityStep {
@@ -506,7 +509,14 @@ function isActivityStep(value: unknown): value is ActivityStep {
     || value.name === 'local-answer-score'
     || value.name === 'local-review';
   const reasoning = value.name === 'thinking';
+  const target = value.target as ActivityStep['target'];
+  const meta = value.meta as ActivityMeta | null;
+  const preparationReasoningIsSafe = !(target.kind === 'prepare' || target.kind === 'prefetch')
+    || !reasoning
+    || meta === null
+    || (meta.heading === 'Reasoning' && meta.body === undefined);
   return value.category === (reasoning ? 'reasoning' : tool ? 'tool' : local ? 'local' : 'skill')
+    && preparationReasoningIsSafe
     && (value.status === 'running'
       ? value.durationMs === null && (value.meta === null || value.meta.errorCode === undefined)
       : value.durationMs !== null && (value.status === 'failed'

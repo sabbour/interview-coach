@@ -71,6 +71,16 @@ describe('app-owned public web fetch', () => {
     });
   });
 
+  it('blocks configured hosts during redirects', async () => {
+    await expect(fetchPublicWebPage(
+      'https://example.test/redirect',
+      { blockedRedirectHosts: ['glassdoor.com'] },
+      dependencies(async (request) => request.url.hostname === 'example.test'
+        ? response(302, { location: 'https://www.glassdoor.com/Interview/page' })
+        : response(200, { 'content-type': 'text/html' }, ['unused'])),
+    )).rejects.toMatchObject({ code: 'source_not_allowed' });
+  });
+
   it.each([
     [403, 'http_403'],
     [404, 'http_404'],

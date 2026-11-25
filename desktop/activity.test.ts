@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createActivityRecorder, runDeciderActivity } from './activity';
+import { activityPageLabel } from './activity-labels';
 
 const target = { kind: 'turn' as const, interviewId: 'interview-1', turnId: 'turn-1' };
 
@@ -89,5 +90,46 @@ describe('activity recorder', () => {
       name: 'sample-question',
       status: 'completed',
     });
+  });
+
+  it('keeps preparation activity metadata safe before emitting it', () => {
+    const recorder = createActivityRecorder({ kind: 'prepare', interviewId: 'private-interview' });
+    const search = recorder.start('tool', 'web-search', {
+      toolName: 'web_search',
+      queryLabel: 'Acme Platform Engineer system design',
+    }).complete();
+    const fetch = recorder.start('tool', 'web-fetch', {
+      toolName: 'web_fetch',
+      pageLabel: 'https://reader:password@jane-smith-private-diagnosis.example.com/jobs/123?token=secret#future',
+    }).complete();
+    const reasoning = recorder.start('reasoning', 'thinking', {
+      heading: 'Future question: system design',
+      body: 'Private answer and rubric details.',
+    }).complete();
+
+    expect(search.meta).toEqual({
+      toolName: 'web_search',
+      queryLabel: 'company interview guidance',
+    });
+    expect(fetch.meta).toEqual({
+      toolName: 'web_fetch',
+      pageLabel: 'example.com · Jobs page',
+    });
+    expect(reasoning.meta).toEqual({ heading: 'Reasoning' });
+    expect(JSON.stringify(recorder.snapshot())).not.toMatch(
+      /Acme Platform Engineer|reader|password|jane-smith-private-diagnosis|token=secret|#future|Private answer|rubric details|Future question/,
+    );
+  });
+
+  it('keeps only safe parent hostnames in public page labels', () => {
+    expect(activityPageLabel('https://jane-smith-private-diagnosis.example.com/path'))
+      .toBe('example.com');
+    expect(activityPageLabel('https://private-role.example.co.uk/careers'))
+      .toBe('example.co.uk · Careers page');
+    expect(activityPageLabel('https://private-role.example.co.in/interview'))
+      .toBe('example.co.in · Interview page');
+    expect(activityPageLabel('https://private-role.example.com.au/jobs'))
+      .toBe('example.com.au · Jobs page');
+    expect(activityPageLabel('https://127.0.0.1/private')).toBe('Public page');
   });
 });

@@ -1,4 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import {
+  activityPageLabel,
+  activityQueryLabel,
+  isSafeActivityPageLabel,
+} from './activity-labels';
 
 export type ActivityTarget =
   | { kind: 'setup'; requestId: string; turnIndex: number }
@@ -47,10 +52,9 @@ export type ActivityMeta = {
   body?: string;
   toolName?: string;
   skillName?: string;
-  url?: string;
-  query?: string;
+  pageLabel?: string;
+  queryLabel?: string;
   fileName?: string;
-  pattern?: string;
 };
 export type ActivityStep = {
   id: string;
@@ -85,6 +89,39 @@ const localNames = new Set<ActivityName>([
   'local-answer-score',
   'local-review',
 ]);
+
+function safeActivityMeta(
+  target: ActivityTarget,
+  name: ActivityName,
+  meta: ActivityMeta | null,
+): ActivityMeta | null {
+  if (!meta) return null;
+  const safe = { ...meta } as ActivityMeta & {
+    url?: unknown;
+    query?: unknown;
+    pattern?: unknown;
+  };
+  delete safe.url;
+  delete safe.query;
+  delete safe.pattern;
+  if (name === 'web-search') {
+    safe.queryLabel = activityQueryLabel(target.kind);
+  } else {
+    delete safe.queryLabel;
+  }
+  if (name === 'web-fetch') {
+    safe.pageLabel = isSafeActivityPageLabel(safe.pageLabel)
+      ? safe.pageLabel
+      : activityPageLabel(safe.pageLabel);
+  } else {
+    delete safe.pageLabel;
+  }
+  if ((target.kind === 'prepare' || target.kind === 'prefetch') && name === 'thinking') {
+    safe.heading = 'Reasoning';
+    delete safe.body;
+  }
+  return safe;
+}
 
 export type ActivityRecorder = {
   scopeId: string;
@@ -126,14 +163,14 @@ export function createActivityRecorder(
       status: 'running',
       startedAt: Date.now(),
       durationMs: null,
-      meta: meta ? { ...meta } : null,
+      meta: safeActivityMeta(target, name, meta),
     };
     const index = steps.push(step) - 1;
     emit?.(step);
     let active = true;
     const update = (nextMeta: ActivityMeta | null) => {
       if (!active) throw new Error('Activity step is already complete.');
-      const updated = { ...step, meta: nextMeta ? { ...nextMeta } : null };
+      const updated = { ...step, meta: safeActivityMeta(target, name, nextMeta) };
       steps[index] = updated;
       emit?.(updated);
       return updated;
@@ -145,7 +182,7 @@ export function createActivityRecorder(
         ...step,
         status,
         durationMs: Math.max(0, Date.now() - step.startedAt),
-        meta: finalMeta ? { ...finalMeta } : null,
+        meta: safeActivityMeta(target, name, finalMeta),
       };
       steps[index] = completed;
       emit?.(completed);

@@ -115,6 +115,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
               type: 'web_search_call',
               action: {
                 sources: [{
+                  title: 'Blocked interview site',
+                  url: 'https://%67lassdoor%2ecom%2e/Interview/blocked',
+                  snippet: 'This result must not become fetchable evidence.',
+                }, {
                   title: 'Candidate interview guide',
                   url: 'https://example.test/interview-guide',
                   snippet: 'Candidates take a role-focused interview.',
@@ -199,6 +203,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(JSON.parse((results[1] as { textResultForLlm: string }).textResultForLlm)).toMatchObject({
         searchAttempt: 2,
         query: 'Target Company Target Role family Interview stage careers candidate interview guide',
+        urls: ['https://example.test/interview-guide'],
         sources: [{
           title: 'Candidate interview guide',
           url: 'https://example.test/interview-guide',
@@ -207,6 +212,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
           searchAttempt: 2,
         }],
       });
+      expect(JSON.stringify(results[1])).not.toContain('glassdoor.com');
       expect(results[5]).toMatchObject({ resultType: 'failure', error: 'search_limit_reached' });
       expect(requests).toHaveLength(5);
       expect(requests[0]).toContain('Target Company Target Role Interview stage careers interview process');
@@ -536,7 +542,6 @@ describe('Copilot SDK helpers and transport invariants', () => {
       undefined,
       undefined,
       false,
-      true,
     );
 
     listeners[0]({
@@ -910,7 +915,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
         queries.map((searchQuery) =>
           `Search public web sources for this query: ${searchQuery}. Return relevant source titles, HTTPS URLs, and concise supporting excerpts. Prefer credible sources that directly answer the query, and do not infer missing facts.`),
       );
-      expect(activities.snapshot().some(({ meta }) => meta?.query === query)).toBe(true);
+      expect(activities.snapshot().some(({ meta }) =>
+        meta?.queryLabel === 'public role information')).toBe(true);
       expect(result.reply).toMatchObject({
         kind: 'question',
         role: '',
@@ -1061,7 +1067,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
     }
   });
 
-  it('records each skill once, retains tool arguments, and excludes submit validators', () => {
+  it('records each skill once, keeps web activity labels safe, and excludes submit validators', () => {
     const listeners: ((event: SessionEvent) => void)[] = [];
     const session = {
       on: (listener: (event: SessionEvent) => void) => {
@@ -1110,7 +1116,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
     expect(recorder.snapshot()).toMatchObject([
       { category: 'tool', name: 'skill-invocation', meta: { toolName: 'skill', skillName: 'dehedge' } },
       { category: 'tool', name: 'skill-invocation', meta: { toolName: 'skill', skillName: 'coach/observe' } },
-      { category: 'tool', name: 'web-fetch', meta: { toolName: 'web_fetch', url: 'https://example.com' } },
+      { category: 'tool', name: 'web-fetch', meta: { toolName: 'web_fetch', pageLabel: 'example.com' } },
     ]);
     bridge.dispose();
   });
@@ -1133,7 +1139,6 @@ describe('Copilot SDK helpers and transport invariants', () => {
       undefined,
       undefined,
       true,
-      true,
     );
 
     sessionContext.onReasoning?.(
@@ -1154,7 +1159,9 @@ describe('Copilot SDK helpers and transport invariants', () => {
       data: {
         toolName: 'web_fetch',
         toolCallId: 'fetch-1',
-        arguments: { url: 'https://acme.example.com/interview' },
+        arguments: {
+          url: 'https://reader:pass@acme.example.com/interview?access_token=secret#future',
+        },
       },
     } as unknown as SessionEvent);
 
@@ -1162,7 +1169,18 @@ describe('Copilot SDK helpers and transport invariants', () => {
     expect(steps[0].meta).toEqual({ heading: 'Reasoning' });
     expect(JSON.stringify(steps)).not.toContain('confidential system design problem');
     expect(JSON.stringify(steps)).not.toContain('Acme Platform Engineer');
-    expect(JSON.stringify(steps)).not.toContain('acme.example.com');
+    expect(steps[1].meta).toEqual({
+      toolName: 'web_search',
+      queryLabel: 'company interview guidance',
+    });
+    expect(steps[2].meta).toEqual({
+      toolName: 'web_fetch',
+      pageLabel: 'example.com · Interview page',
+    });
+    expect(JSON.stringify(steps)).not.toContain('reader');
+    expect(JSON.stringify(steps)).not.toContain('access_token');
+    expect(JSON.stringify(steps)).not.toContain('#future');
+    expect(JSON.stringify(steps)).not.toContain('https://');
     expect(steps.map(({ name }) => name)).toEqual(['thinking', 'web-search', 'web-fetch']);
     bridge.dispose();
   });

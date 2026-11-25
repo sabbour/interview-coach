@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { searchFoundryPublicWeb } from '../copilot-sdk';
-import { fetchPublicWebPage, PublicFetchError } from '../web-fetch';
+import { fetchPublicWebPage, PublicFetchError, SEARCH_BLOCKED_HOSTS } from '../web-fetch';
 import {
   completedOutputText,
   normalizeFoundryEndpoint,
@@ -135,7 +135,10 @@ async function fetchResearchPage(
   const fetchPage = options.fetchPage ?? fetchPublicWebPage;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      return await fetchPage(url, { maxLength: 12_000 });
+      return await fetchPage(url, {
+        maxLength: 12_000,
+        blockedRedirectHosts: SEARCH_BLOCKED_HOSTS,
+      });
     } catch (error) {
       const code = error instanceof PublicFetchError
         ? error.code
@@ -177,6 +180,7 @@ async function planQuestionJudgeResearch(
             ? 'Earlier queries returned empty or failed. Broaden the role family, remove nonstandard seniority terms, and avoid repeated narrow filters.'
             : 'Start broad enough to find official role-family interview guidance, then narrow by stage or seniority.',
           'Prefer official careers or candidate-preparation pages, then named professional guidance, then clearly attributable community reports.',
+          'Do not select Glassdoor search terms or results. The site denies this app fetcher; use accessible sources instead.',
           'Do not use site filters, provide facts, choose an interview topic, repeat prior queries, or invent URLs.',
           'Return only JSON: {"queries":["query one","query two"]}.',
         ].join(' '),

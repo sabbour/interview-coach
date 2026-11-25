@@ -139,7 +139,7 @@ describe('activity trace', () => {
             seq: 1,
             category: 'tool',
             name: 'web-fetch',
-            meta: { toolName: 'web_fetch', url: 'https://example.com/role' },
+            meta: { toolName: 'web_fetch', pageLabel: 'example.com · Careers page' },
           }),
         ]}
         label="Coach activity"
@@ -151,7 +151,8 @@ describe('activity trace', () => {
     expect(markup).toContain('aria-expanded="false"');
     expect(markup).toContain('<details class="activity-trace__tools">');
     expect(markup).toContain('Used 1 tool');
-    expect(markup).toContain('Fetching https://example.com/role');
+    expect(markup).toContain('Read example.com · Careers page');
+    expect(markup).not.toContain('https://');
     expect(markup).not.toContain('Needs attention');
     expect(markup).not.toContain('In progress');
     expect(markup).not.toContain('Failed</span>');
@@ -202,38 +203,64 @@ describe('activity trace', () => {
           target: { kind: 'prepare', interviewId: 'interview-1' },
           category: 'reasoning',
           name: 'thinking',
-          meta: { heading: 'Reasoning' },
+          meta: {
+            heading: 'Future question: systems design',
+            body: 'Private answer and rubric details.',
+          },
         }),
         activity('completed', {
           id: 'prepare-search',
           target: { kind: 'prepare', interviewId: 'interview-1' },
           category: 'tool',
           name: 'web-search',
-          meta: { toolName: 'web_search', query: 'Acme Platform Engineer system design' },
+          meta: { toolName: 'web_search', queryLabel: 'company interview guidance' },
         }),
         activity('completed', {
           id: 'prepare-fetch',
           target: { kind: 'prefetch', interviewId: 'interview-1', sequence: 2 },
           category: 'tool',
           name: 'web-fetch',
-          meta: { toolName: 'web_fetch', url: 'https://acme.example.com/interview' },
+          meta: { toolName: 'web_fetch', pageLabel: 'example.com · Interview page' },
         }),
         activity('completed', {
           id: 'prepare-grep',
           target: { kind: 'prepare', interviewId: 'interview-1' },
           category: 'tool',
           name: 'search-files',
-          meta: { toolName: 'rg', pattern: 'Jane Smith private resume text' },
+          meta: {
+            toolName: 'rg',
+            pattern: 'Jane Smith private resume text',
+          } as unknown as ActivityStep['meta'],
+        }),
+        activity('completed', {
+          id: 'unsafe-query',
+          target: { kind: 'prepare', interviewId: 'interview-1' },
+          category: 'tool',
+          name: 'web-search',
+          meta: { toolName: 'web_search', queryLabel: 'Acme Platform Engineer system design' },
+        }),
+        activity('failed', {
+          id: 'unsafe-page-label',
+          target: { kind: 'prepare', interviewId: 'interview-1' },
+          category: 'tool',
+          name: 'web-fetch',
+          meta: { toolName: 'web_fetch', pageLabel: 'jane-smith-private-diagnosis.example.com' },
         }),
       ]} />,
     );
 
-    expect(markup).toContain('Search stage details');
-    expect(markup).toContain('Read public page');
+    expect(markup).toContain('Searched company interview guidance');
+    expect(markup).toContain('Read example.com · Interview page');
     expect(markup).toContain('Searching packets');
+    expect(markup).toContain('Searched company interview guidance');
+    expect(markup).toContain('Page unavailable · Public page');
     expect(markup).not.toContain('Acme Platform Engineer');
-    expect(markup).not.toContain('acme.example.com');
+    expect(markup).not.toContain('https://');
     expect(markup).not.toContain('Jane Smith private resume text');
+    expect(markup).not.toContain('Future question');
+    expect(markup).not.toContain('Private answer');
+    expect(markup).not.toContain('rubric details');
+    expect(markup).not.toContain('jane-smith-private-diagnosis');
     expect(markup).toContain('Reasoning');
     expect(markup).not.toContain('activity-trace__reasoning-toggle');
   });
@@ -251,19 +278,25 @@ describe('activity trace', () => {
           seq: 1,
           category: 'tool',
           name: 'web-search',
-          meta: { toolName: 'web_search', query: 'product manager interview' },
+          meta: { toolName: 'web_search', queryLabel: 'private packet text' },
         }),
         activity('failed', {
           id: 'scope-1:2',
           seq: 2,
           category: 'tool',
           name: 'web-fetch',
-          meta: { toolName: 'web_fetch', url: 'https://example.com', errorCode: 'source_unavailable' },
+          meta: {
+            toolName: 'web_fetch',
+            pageLabel: 'example.com',
+            errorCode: 'source_unavailable',
+          },
         }),
       ]} />,
     );
     expect(markup).toContain('aria-expanded="true"');
-    expect(markup).toContain('Searching &quot;product manager interview&quot;');
+    expect(markup).toContain('Searching public web sources');
+    expect(markup).toContain('Page unavailable · example.com');
+    expect(markup).not.toContain('private packet text');
     expect(markup).toContain('1 failed');
     expect(markup).not.toContain('Used 3 tools');
     expect(markup).toContain('activity-trace__spinner');
@@ -277,7 +310,7 @@ describe('activity trace', () => {
           name: 'web-fetch',
           meta: {
             toolName: 'web_fetch',
-            url: 'https://example.com/role',
+            pageLabel: 'example.com · Careers page',
             failureReason: 'HTTP 404',
           },
         }),
@@ -286,7 +319,11 @@ describe('activity trace', () => {
           seq: 1,
           category: 'tool',
           name: 'web-search',
-          meta: { toolName: 'web_search', failureReason: 'Search failed' },
+          meta: {
+            toolName: 'web_search',
+            queryLabel: 'public web sources',
+            failureReason: 'Search failed',
+          },
         }),
         activity('failed', {
           id: 'scope-1:2',
@@ -302,7 +339,7 @@ describe('activity trace', () => {
           name: 'web-fetch',
           meta: {
             toolName: 'web_fetch',
-            url: 'https://example.com/other',
+            pageLabel: 'example.com',
             failureReason: 'Link not from you or search',
           },
         }),
@@ -336,7 +373,10 @@ describe('activity trace', () => {
         seq: 2,
         category: 'tool',
         name: 'search-files',
-        meta: { toolName: 'grep', pattern: 'launch metrics' },
+        meta: {
+          toolName: 'grep',
+          pattern: 'launch metrics',
+        } as unknown as ActivityStep['meta'],
       }),
       activity('completed', {
         id: 'scope-1:3',
@@ -350,7 +390,8 @@ describe('activity trace', () => {
     expect(markup).toContain('Invoking skill &#x27;coach/observe&#x27;');
     expect(markup).toContain('Reading 1-resume.txt');
     expect(markup).not.toContain('AppData');
-    expect(markup).toContain('Searching packets for &quot;launch metrics&quot;');
+    expect(markup).toContain('Searching packets');
+    expect(markup).not.toContain('launch metrics');
     expect(markup).toContain('Assessing rubric coverage with decider');
   });
 });
