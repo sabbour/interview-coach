@@ -12,6 +12,8 @@ import type {
   PrepareReply,
   PrepareRequest,
   ProbeReply,
+  SpeechCaptureEvent,
+  SpeechCaptureFinished,
   SpeechSynthesizeReply,
   SpeechSynthesizeRequest,
   SubmittedTurn,
@@ -116,6 +118,12 @@ async function typeDraft(container: Element, text: string) {
   });
 }
 
+async function resumePausedLoop(container: Element, index = 0) {
+  const toggle = container.querySelector<HTMLButtonElement>('.loops-toggle')!;
+  if (toggle.getAttribute('aria-expanded') === 'false') await act(async () => toggle.click());
+  await act(async () => container.querySelectorAll<HTMLButtonElement>('.loop-row')[index].click());
+}
+
 let root: Root | null = null;
 const originalAudio = window.Audio;
 const originalCreateObjectURL = URL.createObjectURL;
@@ -153,9 +161,10 @@ afterEach(async () => {
 
 async function startCall({
   feedback = null as string | null, holdTurn = false, rejectTurns = 0, failFirstProbe = false,
-  feedbackOnce = false,
+  feedbackOnce = false, noFollowUp = false,
   savedAttempt = null as attempts.SavedAttempt | null,
   prefetch = undefined as InterviewCoachAPI['interview']['prefetch'] | undefined,
+  openCapture = undefined as InterviewCoachAPI['speech']['openCapture'] | undefined,
 } = {}) {
   const synthesized: string[] = [];
   const heldSpeech = new Map<string, Deferred<void>>();
@@ -232,7 +241,7 @@ async function startCall({
           },
           bundleRevision: turn.bundleRevision,
           status: failed ? 'failed' : 'completed',
-          followUp: failed ? null : { anchorId: 'unanswered', text: FOLLOW_UP },
+          followUp: failed || noFollowUp ? null : { anchorId: 'unanswered', text: FOLLOW_UP },
           activities: [],
         };
       },
@@ -242,7 +251,8 @@ async function startCall({
       close: async () => ({ closed: true }),
     },
     speech: {
-      captureStatus: async () => ({ backend: 'foundry-local', ready: false, locale: 'en-US' }),
+      captureStatus: async () => ({ backend: 'foundry-local', ready: Boolean(openCapture), locale: 'en-US' }),
+      openCapture,
       status: async () => ({ backend: 'azure', ready: true, voice: 'fixture', locale: 'en-US' }),
       synthesize: async (request: SpeechSynthesizeRequest): Promise<SpeechSynthesizeReply> => {
         const size = synthesized.push(request.text);
@@ -381,13 +391,76 @@ it('preserves the Coach conversation and unsent draft while pausing and resuming
   await typeDraft(call.container, draft);
 
   await act(async () => buttonNamed(call.container, 'Pause').click());
-  const loops = call.container.querySelector<HTMLButtonElement>('.loops-toggle')!;
-  if (loops.getAttribute('aria-expanded') === 'false') await act(async () => loops.click());
-  await act(async () => call.container.querySelector<HTMLButtonElement>('.loop-row')!.click());
+  await resumePausedLoop(call.container);
 
   expect(call.questionTitle()).toBe(QUESTION);
   expect(thread()).toEqual(messages);
   expect(call.container.querySelector<HTMLTextAreaElement>('#answer-draft')?.value).toBe(draft);
+});
+
+it('restores each paused loop’s Coach thread, draft, and recipient after switching loops', async () => {
+  const call = await startCall();
+  const recipient = () => call.container.querySelector<HTMLButtonElement>('.recipient-toggle')!;
+  const draft = () => call.container.querySelector<HTMLTextAreaElement>('#answer-draft')!.value;
+  const reply = async (text: string) => {
+    const approach = await call.askApproach();
+    await act(async () => approach.reply.resolve(text));
+    return approach.request;
+  };
+  await act(async () => recipient().click());
+  await typeDraft(call.container, 'Draft for loop A');
+  const first = await call.askApproach();
+  await act(async () => buttonNamed(call.container, 'Pause').click());
+  await act(async () => first.reply.resolve(APPROACH));
+  await act(async () => call.container.querySelector<HTMLButtonElement>('.sample-button')!.click());
+
+  expect(call.coachTurns()).toEqual([]);
+  expect(recipient().textContent).toContain('Interviewer');
+  const second = await reply(FOLLOW_UP_APPROACH);
+  expect(second.interviewId).not.toBe(first.request.interviewId);
+  expect(second.question.id).toBe(first.request.question.id);
+  await act(async () => recipient().click());
+  await typeDraft(call.container, 'Draft for loop B');
+  await act(async () => recipient().click());
+  await act(async () => buttonNamed(call.container, 'Pause').click());
+  await resumePausedLoop(call.container, 1);
+
+  expect(call.coachTurns().join()).toContain(APPROACH);
+  expect(call.coachTurns().join()).not.toContain(FOLLOW_UP_APPROACH);
+  expect(recipient().textContent).toContain('Coach');
+  expect(draft()).toBe('Draft for loop A');
+
+  await act(async () => buttonNamed(call.container, 'Pause').click());
+  await resumePausedLoop(call.container, 1);
+  expect(call.coachTurns().join()).toContain(FOLLOW_UP_APPROACH);
+  expect(recipient().textContent).toContain('Interviewer');
+  await act(async () => recipient().click());
+  expect(draft()).toBe('Draft for loop B');
+});
+
+it('saves a pending Coach reply for the paused loop after switching to another loop', async () => {
+  const call = await startCall();
+  const first = await call.askApproach();
+  await act(async () => buttonNamed(call.container, 'Pause').click());
+  await act(async () => call.container.querySelector<HTMLButtonElement>('.sample-button')!.click());
+  const second = await call.askApproach();
+  expect(second.request.interviewId).not.toBe(first.request.interviewId);
+  expect(second.request.question.id).toBe(first.request.question.id);
+
+  await act(async () => first.reply.resolve(APPROACH));
+  expect(call.coachTurns().join()).not.toContain(APPROACH);
+  expect(call.coachActivity()).toContain('Thinking…');
+  await act(async () => second.reply.resolve(FOLLOW_UP_APPROACH));
+  expect(call.coachTurns().join()).toContain(FOLLOW_UP_APPROACH);
+
+  await act(async () => buttonNamed(call.container, 'Pause').click());
+  await resumePausedLoop(call.container, 1);
+  expect(call.coachTurns().join()).toContain(APPROACH);
+  expect(call.coachTurns().join()).not.toContain(FOLLOW_UP_APPROACH);
+  expect(call.container.querySelector('.coach-request-status')).toBeNull();
+  await settle();
+  expect(call.synthesized).not.toContain(APPROACH);
+  expect(call.played).not.toContain(APPROACH);
 });
 
 it('resumes an accepted answer with Retry even when a base question is already buffered', async () => {
@@ -461,6 +534,54 @@ it('retries the buffer without advancing until the candidate explicitly skips', 
     ...REVISIONS, interviewId: session.id, questionId: PRACTICE_QUESTION.id,
   });
   expect(call.submittedTurns).toHaveLength(0);
+  await act(async () => buttonNamed(call.container, 'Pause').click());
+  await resumePausedLoop(call.container);
+  expect(call.questionTitle()).toBe(question.text);
+});
+
+it('blocks Skip and Submit while Pause waits to save a dictated draft', async () => {
+  const question = { ...PRACTICE_QUESTION, id: 'buffered', text: 'How would you test the new rule?' };
+  const session = attempts.createSession('', 'Product manager', 'Behavioral', [],
+    attempts.DEFAULT_SETTINGS, [PRACTICE_QUESTION, question].map(practiceQuestionToApp));
+  const savedAttempt = attempts.toSavedAttempt({
+    ...session, ...REVISIONS, roleBrief: ROLE_BRIEF, sourceCount: 0,
+    sourceStatus: 'general_only', agentWarnings: [], dynamicQuestions: true,
+  }, '');
+  const finished = deferred<SpeechCaptureFinished>();
+  const finish = vi.fn(() => finished.promise);
+  const input = { frames: 1, bytes: 640, nonSilentFrames: 1 };
+  const openCapture: InterviewCoachAPI['speech']['openCapture'] = async () => ({
+    onEvent: () => () => {},
+    pushFrame: () => {},
+    finish,
+    cancel: async () => ({ status: 'cancelled', text: '', segments: [], input }),
+  });
+  vi.stubGlobal('__interviewCoachAudioCaptureFixture', async () => async () => {});
+  const call = await startCall({
+    savedAttempt, openCapture, prefetch: async (request) => ({ ...request, status: 'stale', question: null }),
+  });
+  const draft = () => call.container.querySelector<HTMLTextAreaElement>('#answer-draft')!;
+  await typeDraft(call.container, 'I changed the rule.');
+  await act(async () => buttonNamed(call.container, 'Use microphone').click());
+  await waitFor(() => Boolean(buttonNamed(call.container, 'Stop microphone')), 'active mic');
+
+  await act(async () => buttonNamed(call.container, 'Pause').click());
+  expect(finish).toHaveBeenCalledTimes(1);
+  const skip = buttonNamed(call.container, 'Skip question');
+  await act(async () => skip.click());
+  expect(call.skipQuestion).not.toHaveBeenCalled();
+  expect(skip.disabled).toBe(true);
+  const submit = call.container.querySelector<HTMLButtonElement>('.answer-composer .primary-button')!;
+  await act(async () => submit.click());
+  expect(submit.disabled).toBe(true);
+  expect(call.submittedTurns).toHaveLength(0);
+
+  await act(async () => finished.resolve({
+    status: 'completed', text: 'Residents saved time.', segments: [], input,
+  }));
+  await resumePausedLoop(call.container);
+  expect(call.questionTitle()).toBe(QUESTION);
+  expect(draft().value).toBe('I changed the rule. Residents saved time.');
 });
 
 it.each([['Pause', 'setup'], ['End practice', 'review']])(
@@ -493,6 +614,116 @@ it.each([['Pause', 'setup'], ['End practice', 'review']])(
     expect(call.cancelPrefetch).toHaveBeenCalledTimes(1);
     expect(call.skipQuestion).not.toHaveBeenCalled();
     expect(call.container.querySelector(`.app--${screen}`)).not.toBeNull();
+  },
+);
+
+async function startDelayedRetry(openCapture?: InterviewCoachAPI['speech']['openCapture']) {
+  const session = attempts.createSession('', 'Product manager', 'Behavioral', [],
+    attempts.DEFAULT_SETTINGS, [practiceQuestionToApp(PRACTICE_QUESTION, 0)]);
+  const answer = 'I changed the decision rule for residents.';
+  const savedAttempt = attempts.toSavedAttempt({
+    ...session, ...REVISIONS, roleBrief: ROLE_BRIEF, sourceCount: 0,
+    sourceStatus: 'general_only', agentWarnings: [], dynamicQuestions: true,
+    answers: {
+      [PRACTICE_QUESTION.id]: { answer, turnId: 'saved-turn', answerRevision: 'saved-version', covered: [] },
+    },
+  }, answer);
+  const nextQuestion = { ...PRACTICE_QUESTION, id: 'next', text: 'What would you measure?' };
+  const gate = deferred<void>();
+  const prefetch = vi.fn<InterviewCoachAPI['interview']['prefetch']>(async (request) => {
+    await gate.promise;
+    return { ...request, status: 'completed', question: nextQuestion };
+  });
+  const call = await startCall({ savedAttempt, prefetch, holdTurn: true, noFollowUp: true, openCapture });
+  return { ...call, prefetch, nextQuestion, releaseQuestion: () => gate.resolve() };
+}
+
+it.each([['Pause', 'setup'], ['End practice', 'review']])(
+  'allows %s after a successful interviewer retry while the next base is still generating',
+  async (navigation, screen) => {
+    const call = await startDelayedRetry();
+    await act(async () => buttonNamed(call.container, 'Retry interviewer').click());
+    expect(buttonNamed(call.container, 'Pause').disabled).toBe(true);
+    expect(buttonNamed(call.container, 'End practice').disabled).toBe(true);
+    await act(async () => call.releaseTurn());
+    await waitFor(() => Boolean(call.container.querySelector('.question-generation--pending')), 'next question generation');
+    expect(call.prefetch).toHaveBeenCalledTimes(1);
+    expect(call.submittedTurns).toEqual(call.prepare.mock.calls[0][0].restore?.answeredTurns);
+    expect(buttonNamed(call.container, 'Pause').disabled).toBe(false);
+    expect(buttonNamed(call.container, 'End practice').disabled).toBe(false);
+
+    await act(async () => buttonNamed(call.container, navigation).click());
+    await waitFor(() => Boolean(call.container.querySelector(`.app--${screen}`)), navigation);
+    await act(async () => call.releaseQuestion());
+    expect(call.cancelPrefetch).toHaveBeenCalledTimes(1);
+    expect(call.container.querySelector(`.app--${screen}`)).not.toBeNull();
+  },
+);
+
+it.each(['attempted', 'active'])(
+  'keeps %s Coach dictation out of the next question after a successful interviewer retry',
+  async (dictation) => {
+    const startAudio = vi.fn(async () => async () => {});
+    vi.stubGlobal('__interviewCoachAudioCaptureFixture', startAudio);
+    let emit!: (event: SpeechCaptureEvent) => void;
+    const finished = deferred<SpeechCaptureFinished>();
+    const input = { frames: 1, bytes: 640, nonSilentFrames: 1 };
+    const finish = vi.fn(() => finished.promise);
+    const cancel = vi.fn(async (): Promise<SpeechCaptureFinished> => ({
+      status: 'cancelled', text: '', segments: [], input,
+    }));
+    const openCapture = vi.fn<InterviewCoachAPI['speech']['openCapture']>(async () => ({
+      onEvent: (listener) => { emit = listener; return () => {}; },
+      pushFrame: () => {},
+      finish,
+      cancel,
+    }));
+    const call = await startDelayedRetry(openCapture);
+    const mic = () => call.container.querySelector<HTMLButtonElement>('.mic-link')!;
+    const selectCoach = async () => {
+      const recipient = call.container.querySelector<HTMLButtonElement>('.recipient-toggle')!;
+      await act(async () => recipient.click());
+      expect(recipient.textContent).toContain('To: Coach');
+    };
+
+    if (dictation === 'active') {
+      await selectCoach();
+      await act(async () => mic().click());
+      await waitFor(() => Boolean(mic().textContent?.includes('Stop microphone')), 'active mic');
+      await act(async () => emit({ type: 'partial', text: 'Words from the old question' }));
+      expect(call.container.querySelector('.capture-interim')?.textContent).toContain('Words from the old question');
+    }
+
+    await act(async () => buttonNamed(call.container, 'Retry interviewer').click());
+    if (dictation === 'active') {
+      await waitFor(() => finish.mock.calls.length === 1, 'old capture finishing');
+    }
+    await act(async () => call.releaseTurn());
+    await waitFor(() => Boolean(call.container.querySelector('.question-generation--pending')), 'next question generation');
+    expect(buttonNamed(call.container, 'Pause').disabled).toBe(false);
+    expect(buttonNamed(call.container, 'End practice').disabled).toBe(false);
+
+    if (dictation === 'attempted') {
+      await selectCoach();
+      await act(async () => mic().click());
+      expect(startAudio).not.toHaveBeenCalled();
+      expect(mic().disabled).toBe(true);
+    }
+
+    await act(async () => call.releaseQuestion());
+    await waitFor(() => call.questionTitle() === call.nextQuestion.text, 'the next question');
+    if (dictation === 'active') {
+      expect(cancel).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        const segment = { sequence: 0, text: 'Late words from the old question' };
+        emit({ type: 'final', ...segment });
+        finished.resolve({ status: 'completed', text: segment.text, segments: [segment], input });
+      });
+    }
+    await selectCoach();
+    expect(call.container.querySelector<HTMLTextAreaElement>('#answer-draft')?.value).toBe('');
+    expect(call.container.querySelector('.capture-interim')).toBeNull();
+    expect(mic().disabled).toBe(false);
   },
 );
 

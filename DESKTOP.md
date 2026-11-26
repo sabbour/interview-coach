@@ -15,7 +15,7 @@ Regular desktop interviews start with one base question. The desktop runtime pre
 
 `npm run desktop:package` builds unpacked directories for ARM64 and AMD64. Use `npm run desktop:package:arm64` or `npm run desktop:package:x64` for one architecture. Unpacked validation apps are written to `release\win-arm64-unpacked` and `release\win-unpacked`.
 
-`npm run desktop:dist` builds the installable, unsigned AppX packages for both architectures. Use `npm run desktop:dist:arm64` or `npm run desktop:dist:x64` for one package. Artifacts are `release\Interview-Coach-0.2.0-arm64.appx` and `release\Interview-Coach-0.2.0-x64.appx`.
+`npm run desktop:dist` builds the installable, unsigned AppX packages for both architectures. Use `npm run desktop:dist:arm64` or `npm run desktop:dist:x64` for one package. Artifacts are `release\Interview-Coach-0.2.1-arm64.appx` and `release\Interview-Coach-0.2.1-x64.appx`.
 
 The same build and content validation is available from PowerShell:
 
@@ -47,7 +47,7 @@ npm run changeset:status
 npm run changeset:version
 ```
 
-Review `package.json`, `package-lock.json`, and `CHANGELOG.md` after versioning. This release is version `0.2.0`.
+Review `package.json`, `package-lock.json`, and `CHANGELOG.md` after versioning. This release is version `0.2.1`.
 
 Windows packaging requires Windows 10 or later, Node.js 24, a compatible Electron toolchain, and the Windows 10/11 SDK with `MakeAppx.exe` and `SignTool.exe`. Cross-architecture packaging downloads and stages the required Copilot and Foundry native packages without requiring a secret.
 
@@ -75,9 +75,9 @@ The script reads the profile directly. It checks the exact certificate subject a
 
 Signing uses the x64 `SignTool.exe` and `Azure.CodeSigning.Dlib.dll`. On ARM64, these signing tools require x64 emulation on Windows 11. The default search for the DLL uses the current user's NuGet cache. If the DLL is in a different directory, pass its path with `-DlibPath`. The script signs with SHA-256 and the RFC3161 timestamp service `http://timestamp.acs.microsoft.com`, then runs `SignTool.exe verify /pa`.
 
-Before signing, the script validates every selected unsigned package for identity `InterviewCoach.App`, the exact publisher, version `0.2.0.0`, the requested architecture, required package contents, and absence of a signature. It then copies each package to `release\signed` and signs only that copy. The signed copies retain the stable filenames `Interview-Coach-0.2.0-arm64.appx` and `Interview-Coach-0.2.0-x64.appx`; the unsigned originals remain unchanged.
+Before signing, the script validates every selected unsigned package for identity `InterviewCoach.App`, the exact publisher, version `0.2.1.0`, the requested architecture, required package contents, and absence of a signature. It then copies each package to `release\signed` and signs only that copy. The signed copies retain the stable filenames `Interview-Coach-0.2.1-arm64.appx` and `Interview-Coach-0.2.1-x64.appx`; the unsigned originals remain unchanged.
 
-To upload signed packages after signing to an existing release, confirm the same manual signing step and add `-Upload`. The script verifies that `v0.2.0` exists in `sabbour/interview-coach` and does not create a release:
+To upload signed packages after signing to an existing release, confirm the same manual signing step and add `-Upload`. The script verifies that `v0.2.1` exists in `sabbour/interview-coach` and does not create a release:
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Sign-WindowsInstallers.ps1 `
