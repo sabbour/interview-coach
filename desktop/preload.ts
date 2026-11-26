@@ -31,6 +31,7 @@ import {
   assertProviderSettings,
   assertReviewReply,
   assertReviewRequest,
+  assertSkipQuestionRequest,
   assertSpeechStatusReply,
   assertSpeechStatusRequest,
   assertSpeechCaptureClientMessage,
@@ -154,6 +155,12 @@ const api: InterviewCoachAPI = {
       const reply: unknown = await ipcRenderer.invoke('interview.cancelPrefetch', request);
       assertCancelPrefetchReply(reply, request);
       return reply;
+    },
+    skipQuestion: async (request) => {
+      assertSkipQuestionRequest(request);
+      if (await ipcRenderer.invoke('interview.skipQuestion', request) !== true) {
+        throw new TypeError('Invalid skip question response.');
+      }
     },
     submitTurn: async (request) => {
       assertSubmitTurnRequest(request);

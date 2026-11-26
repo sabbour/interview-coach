@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { Question } from './data';
 import {
-  contiguousAnsweredCount,
   hasReadyBaseAfter,
   nextReadyQuestion,
+  restoreProgressIndex,
   shouldPrefetchBase,
 } from './question-buffer';
 
@@ -39,6 +39,12 @@ describe('question buffer navigation', () => {
 
   it('keeps the displayed answered question separate from the runtime next index', () => {
     const questions = [base('base-1'), base('base-2')];
-    expect(contiguousAnsweredCount(questions, { 'base-1': { answer: 'saved' } })).toBe(1);
+    expect(restoreProgressIndex(questions, { 'base-1': { answer: 'saved' } }, 0)).toBe(1);
+  });
+
+  it('restores progression past skipped questions with or without a later saved answer', () => {
+    const questions = [base('skipped'), base('base-2'), base('buffered')];
+    expect(restoreProgressIndex(questions, {}, 1)).toBe(1);
+    expect(restoreProgressIndex(questions, { 'base-2': { answer: 'saved' } }, 1)).toBe(2);
   });
 });

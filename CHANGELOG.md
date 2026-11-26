@@ -1,5 +1,13 @@
 # interview-coach-local-prototype
 
+## Unreleased
+
+### Fixed
+
+- Keep the saved answer and Coach feedback when a follow-up fails. Retry asks for the next question without saving the answer again.
+- Keep question progress in sync after a skip or resume. Allow pausing or ending practice while the next question loads.
+- Preserve the Coach conversation and unsent draft when resuming the same question.
+
 ## 0.2.0
 
 ### Added

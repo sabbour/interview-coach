@@ -101,3 +101,19 @@ it('rejects Coach feedback for another answer', async () => {
   vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce({ ...reply, key: { ...reply.key, answerVersion: 'answer-0' } });
   await expect(state.api.interview.coachFeedback(request)).rejects.toThrow('Invalid Coach feedback response.');
 });
+
+it('waits for a validated skip acknowledgement before the renderer advances', async () => {
+  const request = {
+    interviewId: 'interview-1',
+    questionId: 'q1',
+    bundleRevision: 'a'.repeat(64),
+    evidenceRevision: 'evidence-1',
+    rubricVersion: 'rubric-1',
+  };
+  vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce(true).mockResolvedValueOnce(undefined);
+  await expect(state.api.interview.skipQuestion(request)).resolves.toBeUndefined();
+  expect(ipcRenderer.invoke).toHaveBeenLastCalledWith('interview.skipQuestion', request);
+  await expect(state.api.interview.skipQuestion(request)).rejects.toThrow('Invalid skip question response.');
+  await expect(state.api.interview.skipQuestion({ ...request, questionId: '' }))
+    .rejects.toThrow('Invalid skip question request.');
+});
