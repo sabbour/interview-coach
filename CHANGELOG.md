@@ -1,6 +1,6 @@
 # interview-coach-local-prototype
 
-## Unreleased
+## 0.2.1 (2026-11-25)
 
 ### Fixed
 
