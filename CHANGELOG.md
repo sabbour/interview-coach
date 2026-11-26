@@ -4,9 +4,9 @@
 
 ### Fixed
 
-- Keep the saved answer and Coach feedback when a follow-up fails. Retry asks for the next question without saving the answer again.
-- Keep question progress in sync after a skip or resume. Allow pausing or ending practice while the next question loads.
-- Preserve the Coach conversation and unsent draft when resuming the same question.
+- If a follow-up fails, the app keeps the saved answer and Coach feedback. Retry asks for the next question without saving the answer again. The app blocks dictation while the next question loads and discards late words from the previous question.
+- The app keeps question progress in sync after a skip or resume. You can pause or end practice while the next question loads. While Pause saves the latest question and draft, the app blocks new skips and answer submissions.
+- Each paused loop keeps its Coach conversation, unsent draft, and selected recipient. The app saves Coach replies that arrive for paused loops without playing them.
 
 ## 0.2.0
 
