@@ -1,7 +1,7 @@
 {
   "name": "interview-coach-local-prototype",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "productName": "Interview Coach",
   "description": "A personal desktop interview practice app.",
   "type": "module",
