@@ -24,14 +24,13 @@ export function nextReadyQuestion(
   return index >= 0 ? questions[index + 1] : undefined;
 }
 
-export function contiguousAnsweredCount(
+export function restoreProgressIndex(
   questions: readonly Question[],
   answers: Readonly<Record<string, unknown>>,
+  currentIndex: number,
 ) {
-  let count = 0;
-  for (const question of questions) {
-    if (!answers[question.id]) break;
-    count += 1;
+  for (let index = questions.length - 1; index >= currentIndex; index -= 1) {
+    if (answers[questions[index].id]) return index + 1;
   }
-  return count;
+  return currentIndex;
 }

@@ -147,7 +147,8 @@ export function applyCoachFeedbackReply(
   const answer = session.answers[reply.key.questionId];
   if (!answer
     || answer.turnId !== reply.key.turnId
-    || answer.answerRevision !== reply.key.answerVersion) return session;
+    || answer.answerRevision !== reply.key.answerVersion
+    || answer.coachFeedbackStatus === 'ready') return session;
   const next = reply.status === 'ready'
     ? {
         ...answer,

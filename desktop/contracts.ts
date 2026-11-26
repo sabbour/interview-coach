@@ -250,6 +250,8 @@ export type CancelPrefetchReply = {
   cancelled: true;
 };
 
+export type SkipQuestionRequest = ReviewRequest & { questionId: string };
+
 export type AgentStatusReply = AgentProfileStatus & { backend: 'fixture' | 'foundry' };
 export type SpeechStatusReply = {
   backend: 'fixture' | 'azure' | 'unavailable';
@@ -384,6 +386,7 @@ export type InterviewCoachAPI = {
     prepare: (request: PrepareRequest) => Promise<PrepareReply>;
     prefetch: (request: PrefetchRequest) => Promise<PrefetchReply>;
     cancelPrefetch: (request: CancelPrefetchRequest) => Promise<CancelPrefetchReply>;
+    skipQuestion: (request: SkipQuestionRequest) => Promise<void>;
     submitTurn: (request: SubmittedTurn) => Promise<ProbeReply>;
     coverage: (request: SubmittedTurn) => Promise<CoverageReply>;
     coachFeedback: (request: SubmittedTurn) => Promise<CoachFeedbackReply>;
@@ -1051,7 +1054,7 @@ function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['re
     || value.answeredTurns.length > 200
     || !value.answeredTurns.every(isSubmittedTurn)
     || !Number.isInteger(value.nextQuestionIndex)
-    || Number(value.nextQuestionIndex) < 0
+    || Number(value.nextQuestionIndex) < value.answeredTurns.length
     || Number(value.nextQuestionIndex) > Number(value.questions.length)
     || !isRoleBrief(value.roleBrief)
     || !Number.isInteger(value.sourceCount)
@@ -1617,6 +1620,14 @@ export function assertCancelPrefetchRequest(value: unknown): asserts value is Ca
 
 export function assertCancelPrefetchReply(value: unknown, request: CancelPrefetchRequest): asserts value is CancelPrefetchReply {
   if (!isCancelPrefetchReply(value, request)) throw new TypeError('Invalid prefetch cancellation response.');
+}
+
+export function assertSkipQuestionRequest(value: unknown): asserts value is SkipQuestionRequest {
+  if (isRecord(value)) {
+    const { questionId, ...identity } = value;
+    if (string(questionId, 1, 128) && isReviewRequest(identity)) return;
+  }
+  throw new TypeError('Invalid skip question request.');
 }
 
 export function assertSubmitTurnRequest(value: unknown): asserts value is SubmittedTurn {

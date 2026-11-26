@@ -48,6 +48,7 @@ import {
   assertPrefetchRequest,
   assertReviewReply,
   assertReviewRequest,
+  assertSkipQuestionRequest,
   assertSpeechStatusReply,
   assertSpeechStatusRequest,
   assertSpeechCaptureOpenRequest,
@@ -726,6 +727,13 @@ function registerIpcHandlers() {
       }
       throw new Error(prepareFailureMessage(error));
     }
+  });
+
+  ipcMain.handle('interview.skipQuestion', (event, request: unknown) => {
+    requireTrustedFrame(event);
+    assertSkipQuestionRequest(request);
+    agentRuntime.skipQuestion(request);
+    return true;
   });
 
   ipcMain.handle('interview.submitTurn', async (event, request: unknown) => {

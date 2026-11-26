@@ -32,6 +32,7 @@ import type {
   CoachAskRequest,
   CoachFeedbackReply,
   ProviderSettings,
+  SkipQuestionRequest,
 } from './contracts';
 
 export type PrepareRequest = {
@@ -723,26 +724,29 @@ export class AgentRuntime {
     if (!questions.length
       || questions.length > 200
       || !validateQuestionSequence(questions)
-      || restore.nextQuestionIndex < 0
+      || restore.nextQuestionIndex < restore.answeredTurns.length
       || restore.nextQuestionIndex > questions.length
-      || restore.answeredTurns.length !== restore.nextQuestionIndex) {
+      || !Number.isInteger(restore.nextQuestionIndex)) {
       throw new Error('The restored interview is inconsistent.');
     }
     const turnIds = new Set<string>();
     const answerVersions = new Set<string>();
-    for (let index = 0; index < restore.answeredTurns.length; index += 1) {
-      const turn = restore.answeredTurns[index];
-      const question = questions[index];
-      if (turn.interviewId !== request.interviewId
+    const questionIndices = new Map(questions.map(({ id }, index) => [id, index]));
+    let lastAnsweredIndex = -1;
+    for (const turn of restore.answeredTurns) {
+      const index = questionIndices.get(turn.question.id);
+      if (index === undefined || index <= lastAnsweredIndex || index >= restore.nextQuestionIndex
+        || turn.interviewId !== request.interviewId
         || turn.bundleRevision !== bundle.revision
         || turn.evidenceRevision !== restore.evidenceRevision
         || turn.rubricVersion !== restore.rubricVersion
-        || !isSameTurnQuestion(question, turn.question, turn.rubric)
+        || !isSameTurnQuestion(questions[index], turn.question, turn.rubric)
         || turnIds.has(turn.turnId)
         || answerVersions.has(turn.committedAnswer.version)
         || !turn.committedAnswer.text.trim()) {
         throw new Error('The restored interview answers do not match the question sequence.');
       }
+      lastAnsweredIndex = index;
       turnIds.add(turn.turnId);
       answerVersions.add(turn.committedAnswer.version);
     }
@@ -818,7 +822,8 @@ export class AgentRuntime {
         followUp: { anchorId: followUp.anchors[0].id, text: followUp.text },
       }));
     }
-    const lastTurn = restore.answeredTurns.at(-1);
+    const lastTurn = lastAnsweredIndex === restore.nextQuestionIndex - 1
+      ? restore.answeredTurns.at(-1) : undefined;
     const plan: QuestionPlan = {
       questions,
       rubricVersion: restore.rubricVersion,
@@ -892,6 +897,25 @@ export class AgentRuntime {
     };
   }
 
+  skipQuestion(input: SkipQuestionRequest): void {
+    const session = this.active.get(input.interviewId);
+    if (!session || session.closed
+      || input.bundleRevision !== session.bundle.revision
+      || input.evidenceRevision !== session.evidenceRevision
+      || input.rubricVersion !== session.rubricVersion) {
+      throw new Error('Skip question request is stale.');
+    }
+    const question = session.questions[session.nextQuestionIndex];
+    if (question?.id !== input.questionId) {
+      if (session.latestProbeKey === null
+        && session.questions[session.nextQuestionIndex - 1]?.id === input.questionId) return;
+      throw new Error('Only the current unanswered question can be skipped.');
+    }
+    session.nextQuestionIndex += 1;
+    session.latestProbeKey = null;
+    if (session.bufferedBase?.id === question.id) session.bufferedBase = null;
+  }
+
   async submitTurn(input: SubmittedTurn, activities?: ActivityRecorder): Promise<ProbeReply> {
     const session = this.active.get(input.interviewId);
     if (!session || session.closed
@@ -910,15 +934,13 @@ export class AgentRuntime {
       const cached = session.probeReplies.get(cacheKey);
       // The cache keeps the reply without activities so that a retry gets the current trace.
       if (cached) return cached.then(withActivities);
-      // discardProbe removed a rejected reply. Ask again for the turn that is already saved.
+      // Ask again for the accepted turn when a probe failed or its reply was rejected.
       const question = session.questions[session.nextQuestionIndex - 1];
       const turn = session.acceptedTurns.get(input.turnId);
       if (!turn || !question || session.latestProbeKey !== cacheKey || question.id !== input.question.id) {
         throw new Error('Submitted answer is stale.');
       }
-      const result = this.proposeProbe(session, turn, question, activities);
-      session.probeReplies.set(cacheKey, result);
-      return result.then(withActivities);
+      return this.startProbe(session, turn, question, activities).then(withActivities);
     }
     const question = session.questions[session.nextQuestionIndex];
     if (!question || !isSameTurnQuestion(question, input.question, input.rubric)
@@ -930,9 +952,28 @@ export class AgentRuntime {
     }
     session.probeFingerprints.set(cacheKey, fingerprint);
     const turn = this.acceptTurn(session, input, question, activities);
-    const result = this.proposeProbe(session, turn, question, activities);
-    session.probeReplies.set(cacheKey, result);
-    return result.then(withActivities);
+    return this.startProbe(session, turn, question, activities).then(withActivities);
+  }
+
+  private startProbe(
+    session: ActiveInterview,
+    turn: SubmittedTurn,
+    question: PracticeQuestion,
+    activities?: ActivityRecorder,
+  ) {
+    const key = turnKey(turn, 'proposeProbe');
+    const forget = () => {
+      if (session.probeReplies.get(key) === result) session.probeReplies.delete(key);
+    };
+    const result = this.proposeProbe(session, turn, question, activities).then((reply) => {
+      if (reply.status === 'failed' || reply.status === 'deadline') forget();
+      return reply;
+    }, (error: unknown) => {
+      forget();
+      throw error;
+    });
+    session.probeReplies.set(key, result);
+    return result;
   }
 
   /** The anchors a follow-up may target: those of the turn's base question. */

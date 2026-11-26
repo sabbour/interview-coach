@@ -274,6 +274,7 @@ describe('Electron interview mapping', () => {
     expect(applyCoachFeedbackReply(answered, { ...reply, rubricVersion: 'old' })).toBe(answered);
     expect(applyCoachFeedbackReply(answered, { ...reply, status: 'unavailable', feedback: null })
       .answers['prepared-1'].coachFeedbackStatus).toBe('unavailable');
+    expect(applyCoachFeedbackReply(ready, { ...reply, status: 'unavailable', feedback: null })).toBe(ready);
 
     expect(markCoachFeedbackUnavailable(answered, 'prepared-1', 'turn-1', 'answer-1')
       .answers['prepared-1'].coachFeedbackStatus).toBe('unavailable');

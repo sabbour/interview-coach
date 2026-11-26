@@ -1553,6 +1553,77 @@ describe('agent runtime acceptance', () => {
     }
   });
 
+  it('accepts and restores an answer after a skipped question without observing the skip', async () => {
+    const { responses, probes, observes } = scriptedProbes(() => 0);
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('skip-before-answer', 1));
+      const skipped = prepared.questions[0];
+      const next = await runtime.prefetch(prefetchRequest(prepared, skipped.id, 1));
+      const turn = turnForQuestion(prepared, next.question!, 'after-skip', 'after-skip-answer');
+      const skip = {
+        interviewId: prepared.interviewId,
+        bundleRevision: prepared.bundleRevision,
+        evidenceRevision: prepared.evidenceRevision,
+        rubricVersion: prepared.rubricVersion,
+        questionId: skipped.id,
+      };
+      expect(() => runtime.skipQuestion({ ...skip, questionId: turn.question.id })).toThrow('current unanswered');
+      expect(() => runtime.skipQuestion({ ...skip, evidenceRevision: 'other-evidence' })).toThrow('stale');
+      runtime.skipQuestion(skip);
+      runtime.skipQuestion(skip);
+      const first = await runtime.submitTurn(turn);
+      expect(first.status).toBe('completed');
+      await expect(runtime.coachFeedback(turn)).resolves.toMatchObject({ status: 'ready' });
+      expect(observes()).toBe(1);
+      expect(probes()).toHaveLength(1);
+
+      runtime.closeInterview(prepared.interviewId);
+      const restored = savedAttemptRestore(prepared, [skipped, next.question!], [turn]);
+      restored.restore.nextQuestionIndex = 2;
+      await runtime.prepare(restored);
+      await expect(runtime.submitTurn(turn)).resolves.toMatchObject({ status: 'completed' });
+      await expect(runtime.coachFeedback(turn)).resolves.toMatchObject({ status: 'ready' });
+      expect(observes()).toBe(2);
+      expect(runtime.evaluationObservations(prepared.interviewId).map(({ turnId }) => turnId))
+        .toEqual([turn.turnId]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('runs a fresh probe after a transient failure while keeping one accepted turn and Coach observation', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    let probes = 0;
+    let observations = 0;
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        if (input.operation === 'proposeProbe' && ++probes === 1) {
+          throw new AgentAdapterError('provider_unavailable', 'Transient probe failure.');
+        }
+        if (input.operation === 'observe') observations += 1;
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('failed-probe-retry', 1));
+      const turn = submittedTurn(prepared, 0, 'probe-retry', 'probe-retry-answer');
+      await expect(runtime.submitTurn(turn)).resolves.toMatchObject({ status: 'failed', followUp: null });
+      await expect(runtime.coachFeedback(turn)).resolves.toMatchObject({ status: 'ready' });
+
+      const [retry, duplicate] = await Promise.all([runtime.submitTurn(turn), runtime.submitTurn(turn)]);
+      expect(retry).toMatchObject({ status: 'completed' });
+      expect(duplicate).toEqual(retry);
+      expect(probes).toBe(2);
+      expect(observations).toBe(1);
+      expect(runtime.evaluationObservations(prepared.interviewId).map(({ turnId }) => turnId))
+        .toEqual([turn.turnId]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('gives a submit retry the cached probe with its own activity trace', async () => {
     const { root, runtime } = await setupRuntime();
     try {
