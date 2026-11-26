@@ -11,14 +11,112 @@ The packaged slow-probe check writes `release/send-to-next-smoke.json`.
 
 Regular desktop interviews start with one base question. The desktop runtime prepares one additional base in the background, keeps one answer-specific probe first, and refills after the next base appears. Saved questions keep their exact text and Answer Guide after restart.
 
-Create the unpacked Windows app with `npm run desktop:package`. This ARM64 build creates `release\win-arm64-unpacked\Interview Coach.exe`.
+`npm run desktop:build` type-checks and compiles the renderer and Electron entry points. The command does not package native runtimes.
 
-Run the packaged check in PowerShell:
+`npm run desktop:package` builds unpacked directories for ARM64 and AMD64. Use `npm run desktop:package:arm64` or `npm run desktop:package:x64` for one architecture. Unpacked validation apps are written to `release\win-arm64-unpacked` and `release\win-unpacked`.
+
+`npm run desktop:dist` builds the installable, unsigned AppX packages for both architectures. Use `npm run desktop:dist:arm64` or `npm run desktop:dist:x64` for one package. Artifacts are `release\Interview-Coach-0.2.0-arm64.appx` and `release\Interview-Coach-0.2.0-x64.appx`.
+
+The same build and content validation is available from PowerShell:
 
 ```powershell
-& '.\release\win-arm64-unpacked\Interview Coach.exe' --smoke
-& '.\release\win-arm64-unpacked\Interview Coach.exe' --smoke --slow-probe
+pwsh -NoProfile -File .\scripts\Build-WindowsInstallers.ps1 -Architecture all
 ```
+
+Each installer contains the app icon, agent assets, Windows credential-store helper, and the matching Copilot and Foundry local native runtimes. Files for the other architecture are removed before the package is created.
+
+Both AppX manifests declare `Microsoft.VCLibs.140.00.UWPDesktop` version `14.0.33728.0` or later for the Foundry native runtime. Package validation checks the framework declaration and its Microsoft publisher. The build does not bundle or download the framework.
+
+Run source or unpacked checks without a cloud connection:
+
+```powershell
+npm run desktop:smoke
+& '.\release\win-arm64-unpacked\Interview Coach.exe' --smoke
+& '.\release\win-unpacked\Interview Coach.exe' --smoke
+```
+
+Unsigned AppX packages are build-validation artifacts. They are not intended for end-user installation.
+
+## Release preparation
+
+The root npm package is private and versioned with Changesets. The repository default branch is `main`; npm tagging is disabled.
+
+```powershell
+npm run changeset
+npm run changeset:status
+npm run changeset:version
+```
+
+Review `package.json`, `package-lock.json`, and `CHANGELOG.md` after versioning. This release is version `0.2.0`.
+
+Windows packaging requires Windows 10 or later, Node.js 24, a compatible Electron toolchain, and the Windows 10/11 SDK with `MakeAppx.exe` and `SignTool.exe`. Cross-architecture packaging downloads and stages the required Copilot and Foundry native packages without requiring a secret.
+
+The Windows Packages GitHub Actions workflow builds and validates unsigned ARM64 and AMD64 AppX artifacts on manual dispatch or a `v*` tag. It never signs or uploads a GitHub release.
+
+## Signing and publishing
+
+Signing is a separate, manual step after reviewing the unsigned packages. It uses the Azure CLI session for the operator's current identity and does not accept credentials in source or command-line arguments.
+
+```powershell
+pwsh -NoProfile -File .\scripts\Sign-WindowsInstallers.ps1 `
+  -Architecture all `
+  -ConfirmSigning
+```
+
+The default Azure Trusted Signing endpoint is `https://eus.codesigning.azure.net/`. The default account is `asabbour-codesigning`, profile `followcursor-cert`, in resource group `rg-codesigning`.
+
+The script uses the active Azure CLI subscription to form the certificate profile resource ID. To use a different subscription or profile, pass the full ID with `-AzureCertificateProfileResourceId`:
+
+```text
+/subscriptions/<subscription-id>/resourceGroups/<resource-group>/providers/Microsoft.CodeSigning/codeSigningAccounts/<account>/certificateProfiles/<profile>
+```
+
+The script reads the profile directly. It checks the exact certificate subject and the effective sign permission on that profile. Assign the **Artifact Signing Certificate Profile Signer** role on the profile. Read access to the parent signing account is not necessary.
+
+Signing uses the x64 `SignTool.exe` and `Azure.CodeSigning.Dlib.dll`. On ARM64, these signing tools require x64 emulation on Windows 11. The default search for the DLL uses the current user's NuGet cache. If the DLL is in a different directory, pass its path with `-DlibPath`. The script signs with SHA-256 and the RFC3161 timestamp service `http://timestamp.acs.microsoft.com`, then runs `SignTool.exe verify /pa`.
+
+Before signing, the script validates every selected unsigned package for identity `InterviewCoach.App`, the exact publisher, version `0.2.0.0`, the requested architecture, required package contents, and absence of a signature. It then copies each package to `release\signed` and signs only that copy. The signed copies retain the stable filenames `Interview-Coach-0.2.0-arm64.appx` and `Interview-Coach-0.2.0-x64.appx`; the unsigned originals remain unchanged.
+
+To upload signed packages after signing to an existing release, confirm the same manual signing step and add `-Upload`. The script verifies that `v0.2.0` exists in `sabbour/interview-coach` and does not create a release:
+
+```powershell
+pwsh -NoProfile -File .\scripts\Sign-WindowsInstallers.ps1 `
+  -Architecture all `
+  -ConfirmSigning `
+  -Upload
+```
+
+The Azure signer role is necessary only for signing. GitHub CLI authentication is necessary only for upload. The unsigned build needs neither.
+
+After the signed packages are published and signature-verified, install only the signed package that matches the native Windows architecture:
+
+```powershell
+pwsh -NoProfile -File .\scripts\Install-SignedWindowsInstaller.ps1
+```
+
+The installer reads signed packages from `release\signed`. It checks the package identity, publisher, version, architecture, and signature. `-ArtifactPath` also requires a signed package.
+
+The installer selects the native SignTool first. The fallback on Windows 11 ARM64 is x64, then x86. On Windows 10 ARM64 and on x64 Windows, the fallback is x86.
+
+If the matching Microsoft Visual C++ desktop framework is not installed, supply its AppX with `-DependencyPath`. Use the Microsoft download for [ARM64](https://aka.ms/Microsoft.VCLibs.arm64.14.00.Desktop.appx) or [x64](https://aka.ms/Microsoft.VCLibs.x64.14.00.Desktop.appx). The install script checks the framework name, publisher, architecture, and minimum version. Windows installs the framework with the app.
+
+```powershell
+pwsh -NoProfile -File .\scripts\Install-SignedWindowsInstaller.ps1 `
+  -DependencyPath "C:\Downloads\Microsoft.VCLibs.arm64.14.00.Desktop.appx"
+```
+
+If Windows requests user or administrator approval, stop. Complete the approval manually.
+
+After installation, open the installed package and confirm that the Interview Coach main window appears without starting a live interview or making a provider call:
+
+```powershell
+$package = Get-AppxPackage -Name "InterviewCoach.App"
+$manifest = Get-AppxPackageManifest -Package $package.PackageFullName
+$applicationId = $manifest.Package.Applications.Application.Id
+Start-Process "shell:AppsFolder\$($package.PackageFamilyName)!$applicationId"
+```
+
+The launch check is complete only after the main window opens and remains idle on the normal startup screen.
 
 ## Cloud connections
 
@@ -88,7 +186,7 @@ The shadow gate compares eight synthetic cases against the configured GPT deploy
 
 Set `INTERVIEW_COACH_SPEECH_ENDPOINT` and `INTERVIEW_COACH_SPEECH_API_KEY` to run `npm run desktop:speech-smoke`. Set `INTERVIEW_COACH_SPEECH_VOICE` for Interviewer and `INTERVIEW_COACH_SPEECH_COACH_VOICE` for Coach. You can also set `INTERVIEW_COACH_SPEECH_REGION` and `INTERVIEW_COACH_SPEECH_LOCALE`.
 
-Run `npm run desktop:secret-store-smoke-source` to test the source helper. Run `npm run desktop:secret-store-smoke` to build the ARM64 package and test the packaged helper.
+Run `npm run desktop:secret-store-smoke-source` to test the source helper. Run `npm run desktop:secret-store-smoke` to build the ARM64 unpacked package and test the packaged helper.
 
 Latest live run: 8/8 GPT and Decision label agreement, 8/8 pair agreement, and zero false-covered missing cases for either model. GPT average/p95 latency was 3356.3/5810.1 ms; Decision-1 was 1609.1/1716.9 ms. The run returned 16 responses.
 The shadow p95 measures one standalone scoring request. It does not measure the UI Send target.
@@ -106,7 +204,7 @@ Packaged model cache: `%APPDATA%\Interview Coach\foundry-local\models`. Developm
 
 If the model is not ready, the desktop app shows the reason and you can type your answers. It does not use browser recognition, because Electron does not provide on-device browser recognition.
 
-`npm run desktop:build` checks that `foundry_local.dll`, `onnxruntime.dll`, and `onnxruntime-genai.dll` are in `node_modules\foundry-local-sdk\prebuilds\win32-arm64`. If a file is missing, the build runs the SDK installer to get it. If the files are still missing, the build stops. Without these files, Windows can load other ONNX Runtime copies from PATH, and the model cannot load.
+The architecture-specific packaging commands check that `foundry_local.dll`, the Foundry local host and Node addons, `onnxruntime.dll`, and `onnxruntime-genai.dll` are present under `node_modules\foundry-local-sdk\prebuilds\win32-arm64` or `win32-x64`. If a file is missing, the packaging script runs the SDK installer for that target. The package stops if the target runtime is still incomplete. Without these files, Windows can load other ONNX Runtime copies from PATH, and the model cannot load.
 
 ## Speech output
 

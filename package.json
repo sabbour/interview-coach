@@ -1,26 +1,35 @@
 {
   "name": "interview-coach-local-prototype",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "productName": "Interview Coach",
   "description": "A personal desktop interview practice app.",
   "type": "module",
   "main": "build/desktop/main.mjs",
+  "author": "Ahmed Sabbour",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sabbour/interview-coach.git"
+  },
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc -b && vite build",
     "build:web": "vite build",
     "typecheck": "tsc -b --pretty false",
     "test": "vitest run --exclude \"src/agent/__tests__/**\" && node --test \"src/agent/__tests__/core.test.ts\"",
-    "desktop:build": "node scripts/ensure-foundry-local-runtime.mjs && npm run typecheck && npm run build:web && node scripts/copy-agent-assets.mjs && esbuild desktop/main.ts --bundle --platform=node --format=esm --external:electron --external:@azure/identity --external:@github/copilot-sdk --external:foundry-local-sdk --external:microsoft-cognitiveservices-speech-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/desktop/main.mjs && esbuild desktop/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=build/desktop/preload.cjs",
+    "desktop:build": "npm run typecheck && npm run build:web && node scripts/copy-agent-assets.mjs && esbuild desktop/main.ts --bundle --platform=node --format=esm --external:electron --external:@azure/identity --external:@github/copilot-sdk --external:foundry-local-sdk --external:microsoft-cognitiveservices-speech-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/desktop/main.mjs && esbuild desktop/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=build/desktop/preload.cjs",
     "desktop:dev": "npm run desktop:build && electron build/desktop/main.mjs",
     "desktop:smoke": "npm run desktop:build && electron build/desktop/main.mjs --smoke",
     "desktop:smoke-pipes": "node scripts/test-smoke-pipes.mjs",
     "desktop:secret-store-smoke-source": "npm run desktop:build && electron build/desktop/main.mjs --secret-store-smoke",
-    "desktop:secret-store-smoke": "npm run desktop:package && node scripts/run-packaged-secret-store-smoke.mjs",
+    "desktop:secret-store-smoke": "npm run desktop:package:arm64 && node scripts/run-packaged-secret-store-smoke.mjs",
     "desktop:speech-smoke": "npm run desktop:build && electron build/desktop/main.mjs --speech-smoke",
-    "desktop:package": "npm run desktop:build && node scripts/ensure-foundry-local-runtime.mjs --target win32-arm64 && electron-builder --win --arm64 --dir",
-    "desktop:dist": "npm run desktop:build && node scripts/ensure-foundry-local-runtime.mjs --target win32-arm64 && electron-builder --win --arm64 --dir",
+    "desktop:package": "npm run desktop:package:arm64 && npm run desktop:package:x64",
+    "desktop:package:arm64": "npm run desktop:build && node scripts/build-windows-installer.mjs --arch arm64 --dir",
+    "desktop:package:x64": "npm run desktop:build && node scripts/build-windows-installer.mjs --arch x64 --dir",
+    "desktop:dist": "npm run desktop:dist:arm64 && npm run desktop:dist:x64",
+    "desktop:dist:arm64": "npm run desktop:build && node scripts/build-windows-installer.mjs --arch arm64",
+    "desktop:dist:x64": "npm run desktop:build && node scripts/build-windows-installer.mjs --arch x64",
     "desktop:foundry-smoke": "npm run desktop:build && electron build/desktop/main.mjs --foundry-smoke",
     "desktop:foundry-diagnostic:build": "esbuild desktop/foundry-diagnostic-main.ts --bundle --platform=node --format=esm --external:electron --external:@azure/identity --external:@github/copilot-sdk --external:foundry-local-sdk --external:microsoft-cognitiveservices-speech-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/diagnostics/foundry-diagnostic.mjs",
     "desktop:foundry-diagnostic": "electron build/diagnostics/foundry-diagnostic.mjs",
@@ -32,7 +41,10 @@
     "evaluation:dashboard": "npm run evaluation:build && node build/evaluation/main.mjs dashboard",
     "evaluation:run": "npm run evaluation:build && node build/evaluation/main.mjs run",
     "evaluation:compare": "npm run evaluation:build && node build/evaluation/main.mjs compare",
-    "evaluation:test": "vitest run desktop/evaluation.test.ts desktop/evaluation/dashboard.test.ts desktop/evaluation/automatic-protocol.test.ts"
+    "evaluation:test": "vitest run desktop/evaluation.test.ts desktop/evaluation/dashboard.test.ts desktop/evaluation/automatic-protocol.test.ts",
+    "changeset": "changeset",
+    "changeset:status": "changeset status",
+    "changeset:version": "changeset version"
   },
   "dependencies": {
     "@azure/identity": "^4.10.2",
@@ -47,14 +59,17 @@
     "unpdf": "^2.2.1"
   },
   "devDependencies": {
+    "@changesets/cli": "^2.29.7",
     "@types/node": "^26.6.6",
     "@types/react": "^19.1.10",
     "@types/react-dom": "^19.1.7",
     "@vitejs/plugin-react": "^5.0.4",
+    "adm-zip": "^0.6.1",
     "electron": "^42.11.18",
     "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
     "happy-dom": "^21.0.4",
+    "tar": "^7.5.23",
     "typescript": "~5.9.3",
     "vite": "^7.1.7",
     "vitest": "^3.2.4"
@@ -65,6 +80,8 @@
     "directories": {
       "output": "release"
     },
+    "artifactName": "Interview-Coach-${version}-${arch}.${ext}",
+    "afterPack": "scripts/electron-builder-hooks.mjs",
     "files": [
       "dist/**/*",
       "build/desktop/**/*",
@@ -85,7 +102,24 @@
       }
     ],
     "win": {
-      "icon": "assets/app.ico"
+      "icon": "assets/app.ico",
+      "signAndEditExecutable": false,
+      "target": [
+        "appx"
+      ]
+    },
+    "appx": {
+      "customManifestPath": "assets/appx-manifest.xml",
+      "applicationId": "InterviewCoach.App",
+      "identityName": "InterviewCoach.App",
+      "publisher": "CN=Ahmed Sabbour, O=Ahmed Sabbour, L=Redmond, S=Washington, C=US",
+      "publisherDisplayName": "Ahmed Sabbour",
+      "displayName": "Interview Coach",
+      "capabilities": [
+        "runFullTrust",
+        "internetClient",
+        "microphone"
+      ]
     },
     "asarUnpack": [
       "node_modules/foundry-local-sdk/prebuilds/**/*",
@@ -94,6 +128,9 @@
     ]
   },
   "optionalDependencies": {
-    "@github/copilot-sdk-win32-arm64": "1.0.14"
+    "@github/copilot-sdk-win32-arm64": "1.0.14",
+    "@github/copilot-sdk-win32-x64": "1.0.14",
+    "@koromix/koffi-win32-arm64": "3.3.8",
+    "@koromix/koffi-win32-x64": "3.3.8"
   }
 }

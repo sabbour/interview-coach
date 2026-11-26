@@ -1,0 +1,44 @@
+name: Windows packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture:
+          - arm64
+          - x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build unsigned AppX
+        run: npm run desktop:dist:${{ matrix.architecture }}
+
+      - name: Validate package contents and architecture
+        run: node scripts/validate-windows-installer.mjs --arch ${{ matrix.architecture }}
+
+      - name: Upload unsigned package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Interview-Coach-${{ matrix.architecture }}-unsigned
+          path: release/Interview-Coach-*-${{ matrix.architecture }}.appx
+          if-no-files-found: error
+          retention-days: 7

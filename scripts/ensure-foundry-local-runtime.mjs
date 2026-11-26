@@ -12,6 +12,7 @@ const installer = require(path.join(sdkRoot, 'script', 'install-native.cjs'));
 
 const TARGET_PLATFORMS = {
   'win32-arm64': { platformKey: 'win32-arm64', rid: 'win-arm64', ext: '.dll', libPrefix: '' },
+  'win32-x64': { platformKey: 'win32-x64', rid: 'win-x64', ext: '.dll', libPrefix: '' },
 };
 const targetIndex = process.argv.indexOf('--target');
 const target = targetIndex >= 0 ? process.argv[targetIndex + 1] : null;
@@ -29,6 +30,11 @@ if (!platform) {
 const binDir = path.join(sdkRoot, 'prebuilds', platform.platformKey);
 const expected = [
   `${platform.libPrefix}foundry_local${platform.ext}`,
+  `${platform.libPrefix}foundry_local_node.node`,
+  `${platform.libPrefix}foundry_local_preload.node`,
+  'foundry-local-host.exe',
+  'foundry-local-runtime.json',
+  'Microsoft.Windows.AI.MachineLearning.dll',
   ...installer.buildArtifacts(installer.loadDeps(sdkRoot), platform).map((artifact) => artifact.expected),
 ];
 const missingFiles = () => expected.filter((name) => !fs.existsSync(path.join(binDir, name)));
