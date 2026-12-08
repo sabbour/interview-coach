@@ -11,7 +11,7 @@ import {
   MAX_SPEECH_TEXT_LENGTH,
   SPEECH_CAPTURE_DRAIN_MS,
 } from './contracts';
-import type { FoundryLocalSpeech, LocalRecognitionStream } from './foundry-local';
+import type { LocalRecognitionStream } from './foundry-local';
 
 export type SpeechRecognitionConfig = {
   backend: SpeechCaptureStatusReply['backend'];
@@ -43,8 +43,10 @@ export function speechCaptureStatus(config: SpeechRecognitionConfig): SpeechCapt
   return { backend: config.backend, ready: config.backend !== 'local', locale: config.locale };
 }
 
-export function foundryLocalStreamFactory(service: FoundryLocalSpeech): RecognitionStreamFactory {
-  return async () => service.createRecognitionStream() as LocalRecognitionStream;
+export function foundryLocalStreamFactory(service: {
+  createRecognitionStream: () => LocalRecognitionStream | Promise<LocalRecognitionStream>;
+}): RecognitionStreamFactory {
+  return async () => service.createRecognitionStream();
 }
 
 export function fixtureStreamFactory(): RecognitionStreamFactory {

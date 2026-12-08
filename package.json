@@ -17,7 +17,7 @@
     "build:web": "vite build",
     "typecheck": "tsc -b --pretty false",
     "test": "vitest run --exclude \"src/agent/__tests__/**\" && node --test \"src/agent/__tests__/core.test.ts\"",
-    "desktop:build": "npm run typecheck && npm run build:web && node scripts/copy-agent-assets.mjs && esbuild desktop/main.ts --bundle --platform=node --format=esm --external:electron --external:@azure/identity --external:@github/copilot-sdk --external:foundry-local-sdk --external:microsoft-cognitiveservices-speech-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/desktop/main.mjs && esbuild desktop/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=build/desktop/preload.cjs",
+    "desktop:build": "npm run typecheck && npm run build:web && node scripts/copy-agent-assets.mjs && esbuild desktop/main.ts --bundle --platform=node --format=esm --external:electron --external:@azure/identity --external:@github/copilot-sdk --external:foundry-local-sdk --external:microsoft-cognitiveservices-speech-sdk --alias:@agent-core=./src/agent/index.ts --outfile=build/desktop/main.mjs && esbuild desktop/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=build/desktop/preload.cjs && esbuild desktop/foundry-local-worker.ts --bundle --platform=node --format=esm --external:electron --external:foundry-local-sdk --outfile=build/desktop/foundry-local-worker.mjs",
     "desktop:dev": "npm run desktop:build && electron build/desktop/main.mjs",
     "desktop:smoke": "npm run desktop:build && electron build/desktop/main.mjs --smoke",
     "desktop:smoke-pipes": "node scripts/test-smoke-pipes.mjs",

@@ -7,10 +7,12 @@ import { DESKTOP_APP_NAME, isDesktopSmokeRun, resolveSmokeUserDataPath } from '.
 import {
   app,
   BrowserWindow,
+  dialog,
   ipcMain,
   protocol,
   shell,
   session,
+  utilityProcess,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
   type MessagePortMain,
@@ -109,6 +111,14 @@ import {
 } from './provider-connections';
 import { WindowsCredentialSecretStore, type SecretStore } from './secret-store';
 import { AgentAdapterError, type AgentAdapters } from '@agent-core';
+import {
+  FoundryLocalSpeechClient,
+  type FoundryLocalWorkerProcess,
+} from './foundry-local-client';
+import {
+  InitialNavigationRecovery,
+  type NavigationFailure,
+} from './window-recovery';
 
 const APP_URL = 'app://interview/';
 const APP_HOST = 'interview';
@@ -205,7 +215,8 @@ let agentRuntime: AgentRuntime;
 let copilotSdkRuntime: CopilotSdkRuntime | undefined;
 let copilotQuitDone = false;
 let speechCaptureManager: SpeechCaptureManager;
-let foundryLocalSpeech: FoundryLocalSpeech;
+let foundryLocalSpeech: FoundryLocalSpeech | FoundryLocalSpeechClient;
+let agentRuntimeReady: Promise<void> = Promise.resolve();
 let secretStore: SecretStore;
 let connectionKeys: ConnectionKeyManager;
 let defaultProviderSettings: ProviderSettings;
@@ -519,6 +530,7 @@ function registerIpcHandlers() {
   ipcMain.handle('agent.status', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertAgentStatusRequest(request);
+    await agentRuntimeReady;
     const reply = await agentRuntime.status();
     assertAgentStatusReply(reply);
     return reply;
@@ -527,6 +539,7 @@ function registerIpcHandlers() {
   ipcMain.handle('agent.restoreDefaults', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertAgentStatusRequest(request);
+    await agentRuntimeReady;
     try {
       const reply = await agentRuntime.restoreDefaults();
       assertAgentStatusReply(reply);
@@ -547,6 +560,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview:clear-setup', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertClearSetupRequest(request);
+    await agentRuntimeReady;
     agentRuntime.clearSetupResearch(request.conversationId);
     await copilotSdkRuntime?.clearSetupConversation(request.conversationId);
     const reply = { cleared: true as const };
@@ -557,6 +571,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.setup', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSetupRequest(request);
+    await agentRuntimeReady;
     let activities: ReturnType<typeof createActivityRecorder> | undefined;
     try {
       const apiKey = smokeMode ? 'fixture-key'
@@ -687,6 +702,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.prepare', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertPrepareRequest(request);
+    await agentRuntimeReady;
     const activities = createActivities({ kind: 'prepare', interviewId: request.interviewId });
     let captured: ActiveConnectionSecrets;
     try {
@@ -730,9 +746,10 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('interview.skipQuestion', (event, request: unknown) => {
+  ipcMain.handle('interview.skipQuestion', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSkipQuestionRequest(request);
+    await agentRuntimeReady;
     agentRuntime.skipQuestion(request);
     return true;
   });
@@ -740,6 +757,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.submitTurn', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSubmitTurnRequest(request);
+    await agentRuntimeReady;
     let reply: ProbeReply;
     try {
       const activities = activitiesForTurn(request.interviewId, request.turnId);
@@ -759,6 +777,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.coverage', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSubmitTurnRequest(request);
+    await agentRuntimeReady;
     const activities = activitiesForTurn(request.interviewId, request.turnId);
     const validated = agentRuntime.validateCoverageTurn(request);
     const fallback = agentRuntime.coachCoverage(request);
@@ -823,6 +842,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.coachFeedback', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSubmitTurnRequest(request);
+    await agentRuntimeReady;
     try {
       const reply = await agentRuntime.coachFeedback(request);
       assertCoachFeedbackReply(reply, request);
@@ -835,6 +855,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.askCoach', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertCoachAskRequest(request);
+    await agentRuntimeReady;
     const activities = createActivities({
       kind: 'askCoach',
       interviewId: request.interviewId,
@@ -852,6 +873,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.prefetch', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertPrefetchRequest(request);
+    await agentRuntimeReady;
     const activities = createActivities({
       kind: 'prefetch',
       interviewId: request.interviewId,
@@ -867,9 +889,10 @@ function registerIpcHandlers() {
     return reply;
   });
 
-  ipcMain.handle('interview.cancelPrefetch', (event, request: unknown) => {
+  ipcMain.handle('interview.cancelPrefetch', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertCancelPrefetchRequest(request);
+    await agentRuntimeReady;
     const reply = agentRuntime.cancelPrefetch(request);
     assertCancelPrefetchReply(reply, request);
     return reply;
@@ -878,6 +901,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.review', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertReviewRequest(request);
+    await agentRuntimeReady;
     const activities = createActivities({ kind: 'review', interviewId: request.interviewId });
     try {
       const reply = await agentRuntime.review(request, activities);
@@ -888,9 +912,10 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('interview.close', (event, request: unknown) => {
+  ipcMain.handle('interview.close', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertCloseRequest(request);
+    await agentRuntimeReady;
     agentRuntime.closeInterview(request.interviewId);
     activeConnectionSecrets.delete(request.interviewId);
     decisionCoverageCache.clearScope(request.interviewId);
@@ -959,26 +984,26 @@ function registerIpcHandlers() {
     return reply;
   });
 
-  ipcMain.handle('foundryLocal.download', (event, request: unknown) => {
+  ipcMain.handle('foundryLocal.download', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertAgentStatusRequest(request);
-    const reply = foundryLocalSpeech.startDownload();
+    const reply = await foundryLocalSpeech.startDownload();
     assertFoundryLocalModelStatusReply(reply);
     return reply;
   });
 
-  ipcMain.handle('foundryLocal.cancelDownload', (event, request: unknown) => {
+  ipcMain.handle('foundryLocal.cancelDownload', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertAgentStatusRequest(request);
-    const reply = foundryLocalSpeech.cancelDownload();
+    const reply = await foundryLocalSpeech.cancelDownload();
     assertFoundryLocalModelStatusReply(reply);
     return reply;
   });
 
-  ipcMain.handle('foundryLocal.retry', (event, request: unknown) => {
+  ipcMain.handle('foundryLocal.retry', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertAgentStatusRequest(request);
-    const reply = foundryLocalSpeech.retry();
+    const reply = await foundryLocalSpeech.retry();
     assertFoundryLocalModelStatusReply(reply);
     return reply;
   });
@@ -1789,6 +1814,8 @@ async function runSmoke(window: BrowserWindow) {
   if (failSmokeMode) throw new Error('Smoke failure requested.');
   assert.equal(window.isVisible(), true, 'The desktop window must be visible after startup.');
   if (window.webContents.getURL() !== APP_URL) throw new Error('Renderer did not load the app origin.');
+  const firstPaint = await window.webContents.capturePage();
+  assert.equal(firstPaint.isEmpty(), false, 'Chromium must paint the first page before the smoke check.');
   const result = await window.webContents.executeJavaScript(`(async () => {
     const bridge = window.interviewCoach;
     if (!bridge) throw new Error('Desktop bridge is missing.');
@@ -2576,8 +2603,6 @@ async function runSmoke(window: BrowserWindow) {
 }
 
 async function initializeAgentRuntime() {
-  app.setAppLogsPath(path.join(app.getPath('userData'), 'logs'));
-  setupFailureLog = createSetupFailureLog(app.getPath('logs'));
   const moduleDirectory = path.dirname(fileURLToPath(import.meta.url));
   const assetRoots = resolveAgentAssetRoots({
     packaged: app.isPackaged,
@@ -2588,8 +2613,6 @@ async function initializeAgentRuntime() {
   assetStore = new AgentAssetStore(assetRoots.defaultRoot, assetRoots.localRoot);
   await assetStore.initialize();
 
-  initializeConnectionKeys();
-  defaultProviderSettings = readProviderSettings(process.env);
   const endpoint = defaultProviderSettings.responsesEndpoint;
   const deployment = defaultProviderSettings.responsesDeployment;
   if (foundrySmokeMode && (!endpoint || !deployment || !process.env.INTERVIEW_COACH_FOUNDRY_API_KEY)) {
@@ -2647,14 +2670,39 @@ async function initializeAgentRuntime() {
     }
     return { adapters: fixtureAdapters, backend: 'fixture' };
   }, backend);
-  foundryLocalSpeech = new FoundryLocalSpeech({
-    appDataPath: app.getPath('userData'),
-    packaged: app.isPackaged,
-    resourcesPath: process.resourcesPath,
-    forceFixture: smokeMode,
-    samplePcmPath: transcriptionSamplePath(),
-  });
-  if (!smokeMode) void foundryLocalSpeech.initialize();
+}
+
+function initializeLocalServices() {
+  app.setAppLogsPath(path.join(app.getPath('userData'), 'logs'));
+  setupFailureLog = createSetupFailureLog(app.getPath('logs'));
+  initializeConnectionKeys();
+  defaultProviderSettings = readProviderSettings(process.env);
+  if (smokeMode) {
+    foundryLocalSpeech = new FoundryLocalSpeech({
+      appDataPath: app.getPath('userData'),
+      packaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+      forceFixture: true,
+      samplePcmPath: transcriptionSamplePath(),
+    });
+  } else {
+    const workerPath = path.join(
+      path.dirname(fileURLToPath(import.meta.url)),
+      'foundry-local-worker.mjs',
+    );
+    const worker = utilityProcess.fork(
+      workerPath,
+      [`--options=${JSON.stringify({
+        appDataPath: app.getPath('userData'),
+        packaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+        samplePcmPath: transcriptionSamplePath(),
+      })}`],
+      { serviceName: 'Foundry Local Speech' },
+    );
+    foundryLocalSpeech = new FoundryLocalSpeechClient(worker as FoundryLocalWorkerProcess);
+    void foundryLocalSpeech.initialize().catch(() => {});
+  }
   speechCaptureManager = new SpeechCaptureManager(() => ({
     backend: smokeMode
       ? 'fixture'
@@ -2667,6 +2715,32 @@ async function initializeAgentRuntime() {
       ? fixtureStreamFactory()
       : foundryLocalStreamFactory(foundryLocalSpeech),
   });
+}
+
+async function showInitialNavigationFailure(window: BrowserWindow, failure: NavigationFailure) {
+  if (window.isDestroyed()) return;
+  window.show();
+  const result = await dialog.showMessageBox(window, {
+    type: 'error',
+    title: 'Interview Coach could not load',
+    message: 'Interview Coach could not finish loading.',
+    detail: failure.message,
+    buttons: ['Retry', 'Quit'],
+    defaultId: 0,
+    cancelId: 1,
+    noLink: true,
+  });
+  if (result.response === 1) {
+    app.quit();
+    return;
+  }
+  try {
+    await window.loadURL(APP_URL);
+  } catch (error) {
+    await showInitialNavigationFailure(window, {
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 async function runFoundrySmoke() {
@@ -2729,6 +2803,7 @@ async function createWindow() {
     minWidth: verificationScreenshotsMode ? 320 : 760,
     minHeight: 640,
     icon: iconPath,
+    show: false,
     backgroundColor: '#101817',
     ...(process.platform === 'win32' ? { frame: false } : {}),
     webPreferences: {
@@ -2741,6 +2816,19 @@ async function createWindow() {
   });
 
   const contents = mainWindow.webContents;
+  const readyToShow = new Promise<void>((resolve) => {
+    mainWindow?.once('ready-to-show', () => {
+      mainWindow?.show();
+      resolve();
+    });
+  });
+  const navigationRecovery = new InitialNavigationRecovery({
+    load: () => mainWindow!.loadURL(APP_URL),
+    terminalFailure: (failure) => {
+      if (smokeMode || foundryCaptureSmokeMode) finishSmoke(new Error(failure.message));
+      else void showInitialNavigationFailure(mainWindow!, failure);
+    },
+  });
   const sendWindowState = () => {
     if (contents.isDestroyed()) return;
     const reply = windowStateReply();
@@ -2759,21 +2847,32 @@ async function createWindow() {
     if (externalUrl) void shell.openExternal(externalUrl).catch(() => {});
   });
   contents.on('will-redirect', (event) => event.preventDefault());
+  contents.on('did-start-navigation', () => navigationRecovery.navigationStarted());
+  contents.on('did-navigate', () => navigationRecovery.pageCommitted());
+  contents.on('did-finish-load', () => navigationRecovery.pageLoaded());
   contents.on('render-process-gone', (_event, details) => {
-    if (smokeMode || foundryCaptureSmokeMode) finishSmoke(new Error(`Renderer exited: ${details.reason}`));
+    navigationRecovery.rendererFailed(details.reason);
   });
   contents.on('did-fail-load', (_event, errorCode, errorDescription, _validatedUrl, isMainFrame) => {
     if (!isMainFrame) return;
-    const error = new Error(`Renderer failed to load (${errorCode}): ${errorDescription}`);
-    if (smokeMode || foundryCaptureSmokeMode) finishSmoke(error);
-    else console.error(error.message);
+    navigationRecovery.loadFailed(errorCode, errorDescription);
   });
+  const recoverNetworkService = (
+    _event: Electron.Event,
+    details: Electron.Details,
+  ) => {
+    navigationRecovery.networkServiceFailed(details.serviceName);
+  };
+  app.on('child-process-gone', recoverNetworkService);
+  mainWindow.once('closed', () => app.off('child-process-gone', recoverNetworkService));
 
   if (smokeMode) {
     smokeTimeout = setTimeout(() => finishSmoke(new Error('Timed out waiting for the Electron smoke check.')), 45_000);
   }
   try {
-    await mainWindow.loadURL(APP_URL);
+    const loaded = await navigationRecovery.start();
+    if (!loaded) return;
+    await readyToShow;
     if (verificationScreenshotsMode) await runVerificationScreenshots(mainWindow);
     else if (setupChatSmokeMode) await runSetupChatSmoke(mainWindow);
     else if (smokeMode && setupCueScreenshotMode) await runSetupCueScreenshot(mainWindow);
@@ -2868,9 +2967,15 @@ app.whenReady().then(async () => {
       && details.mediaTypes?.includes('audio') === true;
     callback(audioOnly && isTrustedContents(contents));
   });
-  await initializeAgentRuntime();
+  initializeLocalServices();
   protocol.handle('app', serveRenderer);
+  agentRuntimeReady = initializeAgentRuntime();
   registerIpcHandlers();
+  if (smokeMode || foundrySmokeMode) await agentRuntimeReady;
+  else void agentRuntimeReady.catch((error) => {
+    console.error('Could not initialize Interview Coach:', error);
+    app.quit();
+  });
   if (foundrySmokeMode) {
     try {
       await runFoundrySmoke();
