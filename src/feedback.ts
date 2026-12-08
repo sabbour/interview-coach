@@ -19,13 +19,12 @@ export function finishAnswer(state: FeedbackState): {
   state: FeedbackState;
   playNow: boolean;
 } {
-  const playNow = state.pending && !state.played;
   return {
     state: {
       answerActive: false,
       pending: false,
-      played: state.played || playNow,
+      played: state.played,
     },
-    playNow,
+    playNow: false,
   };
 }

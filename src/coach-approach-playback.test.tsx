@@ -311,6 +311,17 @@ async function startCall({
       await waitFor(() => coachRequests.length === before + 1, 'the approach request');
       return coachRequests[before];
     },
+    async askMessage(message: string) {
+      const recipient = container.querySelector<HTMLButtonElement>('.recipient-toggle')!;
+      await act(async () => recipient.click());
+      await typeDraft(container, message);
+      const before = coachRequests.length;
+      const submit = container.querySelector<HTMLButtonElement>('.answer-composer .primary-button')!;
+      await waitFor(() => submit.textContent?.trim() === 'Ask coach' && !submit.disabled, 'Ask coach');
+      await act(async () => submit.click());
+      await waitFor(() => coachRequests.length === before + 1, 'the Coach message request');
+      return coachRequests[before];
+    },
     async showCoachActivity(request: CoachAskRequest) {
       await act(async () => activityListener?.({
         id: `activity-${request.requestId}`,
@@ -786,45 +797,51 @@ it('cancels approach audio that is still being prepared when the follow-up start
   expect(call.coachRequests).toHaveLength(1);
 });
 
-it('still plays viewed feedback, a new reply once, and manual replays', async () => {
+it('blocks feedback and reply autoplay while explicit Hear controls play them', async () => {
   const call = await startCall({ feedback: FEEDBACK });
 
   await call.submitAnswer('I changed the decision rule for residents.');
   await call.reachFollowUp();
-  await waitFor(() => call.played.includes(FEEDBACK), 'feedback autoplay');
-  expect(call.played.indexOf(FEEDBACK)).toBeGreaterThan(call.played.indexOf(FOLLOW_UP));
+  await waitFor(
+    () => Boolean(call.container.querySelector<HTMLButtonElement>('.coach-feedback-play')),
+    'feedback controls',
+  );
+  await settle();
+  expect(call.synthesized).not.toContain(FEEDBACK);
+  expect(call.played).not.toContain(FEEDBACK);
   expect(call.container.querySelector('.coach-evaluation-heading h3')?.textContent)
     .toBe('Coach feedback');
   expect(call.container.querySelector('.coach-evaluation-heading > div > span')?.textContent)
     .toBe('From your previous answer');
   expect(call.container.querySelector('.feedback-cue-copy strong')?.textContent)
-    .toBe('Feedback on your last answer');
-  expect(call.container.querySelector('.feedback-cue-copy > span')?.textContent)
-    .toBe('From your previous answer');
-  await settle();
-  expect(call.container.querySelector('.feedback-cue-copy strong')?.textContent)
     .toBe('Want a suggested approach?');
   expect(call.container.querySelector('.feedback-cue-copy > span')?.textContent)
     .toBe('For this question');
 
-  const approach = await call.askApproach();
-  expect(approach.request.question.text).toBe(FOLLOW_UP);
-  await act(async () => approach.reply.resolve(FOLLOW_UP_APPROACH));
-  await waitFor(() => call.played.includes(FOLLOW_UP_APPROACH), 'follow-up approach autoplay');
+  const message = await call.askMessage('What result should I lead with?');
+  expect(message.request.question.text).toBe(FOLLOW_UP);
+  await act(async () => message.reply.resolve(FOLLOW_UP_APPROACH));
+  await waitFor(
+    () => call.coachTurns().some((turn) => turn.includes(FOLLOW_UP_APPROACH)),
+    'Coach reply text',
+  );
   await settle();
-  expect(call.played.filter((text) => text === FOLLOW_UP_APPROACH)).toHaveLength(1);
-  expect(call.played.filter((text) => text === FEEDBACK)).toHaveLength(1);
+  expect(call.synthesized).not.toContain(FOLLOW_UP_APPROACH);
+  expect(call.played).not.toContain(FOLLOW_UP_APPROACH);
 
   const hearReply = [...call.container.querySelectorAll<HTMLButtonElement>('.coach-reply button')]
     .find((button) => button.textContent?.includes('Hear reply'))!;
   await act(async () => hearReply.click());
   await waitFor(
-    () => call.played.filter((text) => text === FOLLOW_UP_APPROACH).length === 2,
-    'manual Hear reply',
+    () => call.played.filter((text) => text === FOLLOW_UP_APPROACH).length === 1,
+    'explicit Hear reply',
   );
   await settle();
   const hearFeedback = call.container.querySelector<HTMLButtonElement>('.coach-feedback-play')!;
   expect(hearFeedback.textContent).toContain('Hear feedback');
   await act(async () => hearFeedback.click());
-  await waitFor(() => call.played.filter((text) => text === FEEDBACK).length === 2, 'manual Hear feedback');
+  await waitFor(
+    () => call.played.filter((text) => text === FEEDBACK).length === 1,
+    'explicit Hear feedback',
+  );
 });

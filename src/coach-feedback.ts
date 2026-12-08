@@ -128,38 +128,4 @@ export function interviewerStatusText(state: {
   return 'Interviewer ready';
 }
 
-export type CoachAutoplayItem =
-  | { key: string; text: string; source: 'reply'; questionKey: string }
-  | { key: string; text: string; source: 'feedback' };
-
-// A Coach reply belongs to the question where it was asked.
-// Feedback on the last answer stays with its interview, so it can show on the next question.
-export function coachAutoplayBelongsTo(item: CoachAutoplayItem, interviewId: string, questionKey: string) {
-  return item.source === 'feedback'
-    ? item.key.startsWith(`feedback:${interviewId}:`)
-    : item.questionKey === questionKey;
-}
-
-export type CoachAutoplayState = {
-  alreadyPlayed: boolean;
-  forCurrentQuestion: boolean;
-  onCallScreen: boolean;
-  visible: boolean;
-  settingsOpen: boolean;
-  questionAutoplayStarted: boolean;
-  userSpeaking: boolean;
-  answerSubmitting: boolean;
-  audioBusy: boolean;
-};
-
-// A queued Coach response plays once, after the question, and never over other audio.
-export function coachAutoplayDecision(state: CoachAutoplayState): 'play' | 'wait' | 'drop' {
-  if (state.alreadyPlayed || !state.forCurrentQuestion || !state.onCallScreen || state.userSpeaking) return 'drop';
-  if (!state.visible || state.settingsOpen || !state.questionAutoplayStarted
-    || state.answerSubmitting || state.audioBusy) {
-    return 'wait';
-  }
-  return 'play';
-}
-
 export const COACH_APPROACH_MESSAGE = 'How should I approach my answer to this question?';

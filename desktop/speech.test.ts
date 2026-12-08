@@ -61,7 +61,7 @@ describe('desktop speech adapter', () => {
 
   it('uses normal speech rate for Coach without changing interviewer SSML', () => {
     expect(buildSpeechSsml('Your choice & impact.', 'coach-voice', 'en-US', 'coach')).toBe(
-      '<speak version="1.0" xml:lang="en-US"><voice name="coach-voice"><prosody rate="100%">Your choice &amp; impact.</prosody></voice></speak>',
+      '<speak version="1.0" xml:lang="en-US"><voice name="coach-voice">Your choice &amp; impact.</voice></speak>',
     );
     expect(buildSpeechSsml('Question text.', 'interviewer-voice', 'en-US', 'interviewer')).toBe(
       '<speak version="1.0" xml:lang="en-US"><voice name="interviewer-voice">Question text.</voice></speak>',

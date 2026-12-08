@@ -2,8 +2,6 @@ import { describe, expect, it } from 'vitest';
 import type { AnswerResult } from './attempts';
 import {
   canStartCoachPlayback,
-  coachAutoplayBelongsTo,
-  coachAutoplayDecision,
   coachEvaluationForAnswer,
   coachEvaluationMessage,
   coachFeedbackBadgeLabel,
@@ -11,7 +9,6 @@ import {
   feedbackSpeechText,
   interviewerStatusText,
   isActiveCoachAnswer,
-  type CoachAutoplayState,
   type CoachFeedbackView,
 } from './coach-feedback';
 
@@ -109,55 +106,7 @@ describe('Coach feedback view', () => {
   });
 });
 
-describe('Coach autoplay', () => {
-  const ready: CoachAutoplayState = {
-    alreadyPlayed: false,
-    forCurrentQuestion: true,
-    onCallScreen: true,
-    visible: true,
-    settingsOpen: false,
-    questionAutoplayStarted: true,
-    userSpeaking: false,
-    answerSubmitting: false,
-    audioBusy: false,
-  };
-
-  it('plays a new response once when the call is quiet', () => {
-    expect(coachAutoplayDecision(ready)).toBe('play');
-    expect(coachAutoplayDecision({ ...ready, alreadyPlayed: true })).toBe('drop');
-  });
-
-  it('drops a response when the candidate speaks or leaves the call', () => {
-    expect(coachAutoplayDecision({ ...ready, userSpeaking: true })).toBe('drop');
-    expect(coachAutoplayDecision({ ...ready, onCallScreen: false })).toBe('drop');
-  });
-
-  it('drops a Coach reply from an earlier question, even while the new question waits', () => {
-    expect(coachAutoplayDecision({
-      ...ready,
-      forCurrentQuestion: false,
-      questionAutoplayStarted: false,
-      audioBusy: true,
-    })).toBe('drop');
-  });
-
-  it('binds a reply to its question and feedback to its interview', () => {
-    const reply = { key: 'reply:r1', text: 'Start with the goal.', source: 'reply', questionKey: 'i1:q1' } as const;
-    const feedback = { key: 'feedback:i1:turn-1:answer-1', text: 'Add the result.', source: 'feedback' } as const;
-    expect(coachAutoplayBelongsTo(reply, 'i1', 'i1:q1')).toBe(true);
-    expect(coachAutoplayBelongsTo(reply, 'i1', 'i1:q1-follow-up')).toBe(false);
-    expect(coachAutoplayBelongsTo(feedback, 'i1', 'i1:q1-follow-up')).toBe(true);
-    expect(coachAutoplayBelongsTo(feedback, 'i2', 'i2:q1')).toBe(false);
-  });
-
-  it('waits for other audio, the question, Settings, submission, and a visible page', () => {
-    expect(coachAutoplayDecision({ ...ready, audioBusy: true })).toBe('wait');
-    expect(coachAutoplayDecision({ ...ready, questionAutoplayStarted: false })).toBe('wait');
-    expect(coachAutoplayDecision({ ...ready, settingsOpen: true })).toBe('wait');
-    expect(coachAutoplayDecision({ ...ready, answerSubmitting: true })).toBe('wait');
-    expect(coachAutoplayDecision({ ...ready, visible: false })).toBe('wait');
-  });
-
+describe('Coach playback', () => {
   it('does not start delayed audio after navigation or backgrounding', () => {
     expect(canStartCoachPlayback('visible', 4, 4)).toBe(true);
     expect(canStartCoachPlayback('hidden', 4, 4)).toBe(false);

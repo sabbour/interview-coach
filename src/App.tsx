@@ -140,19 +140,15 @@ import {
 import {
   COACH_APPROACH_MESSAGE,
   canStartCoachPlayback,
-  coachAutoplayBelongsTo,
-  coachAutoplayDecision,
   coachEvaluationForAnswer,
   coachEvaluationMessage,
   coachFeedbackBadgeLabel,
   coachFeedbackLines,
-  coachFeedbackSpeech,
   coachFeedbackView,
   feedbackSpeechText,
   interviewerStatusText,
   isActiveCoachAnswer,
   usesRuntimeFeedback,
-  type CoachAutoplayItem,
 } from './coach-feedback';
 import { nextReadyQuestion, restoreProgressIndex, shouldPrefetchBase } from './question-buffer';
 import {
@@ -166,7 +162,11 @@ import {
 type Screen = 'setup' | 'call' | 'review';
 type ComposerDestination = 'interviewer' | 'coach';
 type CoachTurn = { role: 'user' | 'coach'; text: string; key?: string };
-type CoachRequestIdentity = { id: string; kind: 'message' | 'approach' };
+type CoachRequestIdentity = {
+  id: string;
+  kind: 'message' | 'approach';
+  playbackGeneration: number;
+};
 type PausedCoachConversation = {
   questionKey: string;
   thread: CoachTurn[];
@@ -481,18 +481,12 @@ function App() {
   const [feedbackPlaybackPending, setFeedbackPlaybackPending] = useState(false);
   const [questionPlaybackPending, setQuestionPlaybackPending] = useState(false);
   const questionPlaybackPendingRef = useRef(false);
-  const [coachAutoplay, setCoachAutoplay] = useState<CoachAutoplayItem | null>(null);
-  const coachAutoplayedRef = useRef(new Set<string>());
-  const coachPlaybackQuestionKeyRef = useRef('');
-  const [, setCoachAutoplayCheck] = useState(0);
+  const coachPlaybackActionGenerationRef = useRef(0);
   const coachEvaluationKeyRef = useRef('');
   const coachResultRequestsRef = useRef(new Set<string>());
   const [coachAudioNote, setCoachAudioNote] = useState('');
   const [coachPlayingKey, setCoachPlayingKey] = useState('');
   const [coachRequestKind, setCoachRequestKind] = useState<'message' | 'approach'>('message');
-  const [pageVisible, setPageVisible] = useState(
-    () => typeof document === 'undefined' || document.visibilityState === 'visible',
-  );
   const [spokenTurn, setSpokenTurn] = useState(false);
   const [speakerState, setSpeakerState] = useState(false);
   const [audioNote, setAudioNote] = useState('');
@@ -1433,7 +1427,7 @@ function App() {
 
   const stopAudio = () => {
     localSpeechGenerationRef.current += 1;
-    coachPlaybackQuestionKeyRef.current = '';
+    coachPlaybackActionGenerationRef.current += 1;
     questionAudioRef.current?.pause();
     feedbackAudioRef.current?.pause();
     stopCloudAudio();
@@ -1463,7 +1457,8 @@ function App() {
     if (!voice) return false;
     const generation = localSpeechGenerationRef.current;
     const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = speechRateForRole(role ?? 'interviewer');
+    const rate = speechRateForRole(role ?? 'interviewer');
+    if (rate !== 1) utterance.rate = rate;
     const localVoice = synth.getVoices().find(({ voiceURI: uri }) => uri === voice.voiceURI);
     if (!localVoice) return false;
     utterance.voice = localVoice;
@@ -1512,6 +1507,7 @@ function App() {
       if (audio?.getAttribute('src')) {
         try {
           audio.currentTime = 0;
+          audio.playbackRate = speechRateForRole(role);
           await audio.play();
           if (role === 'interviewer') setSpeakerState(true);
           else setFeedbackPlaying(true);
@@ -1878,8 +1874,6 @@ function App() {
       || `${current.id}:${current.questions[current.currentIndex]?.id}` !== questionKey)) return;
     const speechText = stripMarkdownForSpeech(text);
     if (!speechText) return;
-    coachAutoplayedRef.current.add(key);
-    setCoachAutoplay((current) => current?.key === key ? null : current);
     setCoachAudioNote('');
     const playback = playRoleAudio(
       'coach',
@@ -1889,8 +1883,6 @@ function App() {
       session.providerSettings ?? providerSettings,
       session.id,
     );
-    // playRoleAudio stops older audio first, so bind this reply to its question after that.
-    if (questionKey) coachPlaybackQuestionKeyRef.current = questionKey;
     const generation = localSpeechGenerationRef.current;
     setCoachPlayingKey(key);
     setFeedbackPlaybackPending(true);
@@ -1967,6 +1959,7 @@ function App() {
     setComposerDestination(mode);
     const micNote = recipientSwitchMicNote(wasCapturing);
     if (micNote) setMicNote(micNote);
+    stopAudio();
     setComposerAnnouncement(`Messages go to ${mode === 'coach' ? 'Coach' : 'Interviewer'}.`);
     return true;
   };
@@ -2012,7 +2005,11 @@ function App() {
     if (kind === 'message'
       && ((listening && !desktopCaptureRef.current) || !coachDraftRef.current.trim())) return;
     if (kind === 'approach' && (listening || assessmentPendingRef.current)) return;
-    const request = { id: crypto.randomUUID(), kind };
+    const request: CoachRequestIdentity = {
+      id: crypto.randomUUID(),
+      kind,
+      playbackGeneration: coachPlaybackActionGenerationRef.current,
+    };
     coachRequestRef.current = request;
     setCoachRequestPending(true);
     setCoachRequestKind(kind);
@@ -2041,6 +2038,7 @@ function App() {
         setCoachDraft('');
       }
       stopAudio();
+      request.playbackGeneration = coachPlaybackActionGenerationRef.current;
       const result = await window.interviewCoach.interview.askCoach({
         interviewId: session.id,
         requestId: request.id,
@@ -2072,8 +2070,14 @@ function App() {
         setCoachRequestError(error);
         if (turn) {
           updateCoachThread([...coachThreadRef.current, turn]);
-          if (screenRef.current === 'call' && !pausePendingRef.current && isCurrentQuestion()) {
-            setCoachAutoplay({ key, text: turn.text, source: 'reply', questionKey });
+          if (kind === 'approach'
+            && screenRef.current === 'call'
+            && !pausePendingRef.current
+            && !assessmentPendingRef.current
+            && !speechCapturePending
+            && isCurrentQuestion()
+            && request.playbackGeneration === coachPlaybackActionGenerationRef.current) {
+            void playCoachAudio(key, turn.text, coachAudioFailed, questionKey);
           }
         }
       }
@@ -2222,7 +2226,10 @@ function App() {
   const changeCoachQuestion = (questionKey: string, restored?: PausedCoachConversation) => {
     const previousKey = coachConversationKeyRef.current;
     if (previousKey === questionKey) return;
-    if (previousKey) stopRecognition(true, 'Microphone stopped.');
+    if (previousKey) {
+      stopRecognition(true, 'Microphone stopped.');
+      stopAudio();
+    }
     if (previousKey && pausedSessionsRef.current.some(({ coach }) => coach.questionKey === previousKey)) {
       // A Coach reply can finish after Pause but before another loop opens.
       const latest = snapshotCoachConversation();
@@ -2253,9 +2260,6 @@ function App() {
     const callQuestionKey = screen === 'call' ? questionKey : '';
     if (callQuestionKeyRef.current !== callQuestionKey) {
       callQuestionKeyRef.current = callQuestionKey;
-      if (coachPlaybackQuestionKeyRef.current && coachPlaybackQuestionKeyRef.current !== callQuestionKey) {
-        stopAudio();
-      }
       setActiveTurn(null);
       setActivePrefetch((current) => {
         if (!session || !currentQuestion || !current || current.interviewId !== session.id) return null;
@@ -2316,8 +2320,6 @@ function App() {
           coachEvaluationKeyRef.current = '';
         }
       }
-      setCoachAutoplay((current) => current
-        && coachAutoplayBelongsTo(current, session.id, questionKey) ? current : null);
     }
   }, [screen, session?.id, currentQuestion?.id]);
 
@@ -2360,54 +2362,11 @@ function App() {
   useEffect(() => {
     const updateVisibility = () => {
       const visible = document.visibilityState === 'visible';
-      setPageVisible(visible);
       if (!visible) stopAudio();
     };
     document.addEventListener('visibilitychange', updateVisibility);
     return () => document.removeEventListener('visibilitychange', updateVisibility);
-  }, [feedbackPlaying, feedbackPlaybackPending]);
-
-  useLayoutEffect(() => {
-    if (!coachAutoplay) return;
-    const questionKey = session && currentQuestion ? `${session.id}:${currentQuestion.id}` : '';
-    const synth = typeof window === 'undefined' ? undefined : window.speechSynthesis;
-    const synthBusy = Boolean(synth?.speaking || synth?.pending);
-    const decision = coachAutoplayDecision({
-      alreadyPlayed: coachAutoplayedRef.current.has(coachAutoplay.key),
-      forCurrentQuestion: Boolean(session)
-        && coachAutoplayBelongsTo(coachAutoplay, session?.id ?? '', questionKey),
-      onCallScreen: screen === 'call' && Boolean(questionKey),
-      visible: pageVisible,
-      settingsOpen,
-      questionAutoplayStarted: autoplayedQuestionRef.current === questionKey,
-      userSpeaking: listening || speechCapturePending,
-      answerSubmitting: assessmentPending || assessmentPendingRef.current,
-      audioBusy: speakerState
-        || questionPlaybackPending
-        || questionPlaybackPendingRef.current
-        || feedbackPlaying
-        || feedbackPlaybackPending
-        || questionGenerationPending
-        || synthBusy,
-    });
-    if (decision === 'wait') {
-      if (!synthBusy || speakerState || feedbackPlaying) return;
-      // Speech synthesis can finish without a React update, so check again soon.
-      const timer = window.setTimeout(() => setCoachAutoplayCheck((count) => count + 1), 400);
-      return () => window.clearTimeout(timer);
-    }
-    if (decision === 'drop') {
-      coachAutoplayedRef.current.add(coachAutoplay.key);
-      setCoachAutoplay(null);
-      return;
-    }
-    void playCoachAudio(
-      coachAutoplay.key,
-      coachAutoplay.text,
-      coachAudioFailed,
-      coachAutoplay.source === 'reply' ? coachAutoplay.questionKey : undefined,
-    );
-  });
+  }, []);
 
   useEffect(() => {
     if (screen !== 'call' || !session || !currentQuestion
@@ -3124,8 +3083,6 @@ function App() {
         setEvaluationStatus(reply.status === 'ready' ? 'completed' : 'unavailable');
         if (reply.status !== 'ready' || coachEvaluationKeyRef.current !== feedbackKey
           || !isActiveCoachAnswer(sessionRef.current, target.id, question.id, turnId, answerVersion)) return;
-        const speech = coachFeedbackSpeech(coachFeedbackLines(reply.feedback));
-        if (speech) setCoachAutoplay({ key: feedbackKey, text: speech, source: 'feedback' });
       }).catch(markFeedbackUnavailable).finally(() => pending.delete(feedbackKey));
     }
   };
@@ -3138,9 +3095,6 @@ function App() {
     answer: string,
   ) => {
     const feedbackKey = `feedback:${target.id}:${turnId}:${answerVersion}`;
-    if (coachEvaluationKeyRef.current !== feedbackKey) {
-      setCoachAutoplay((current) => current?.source === 'feedback' ? null : current);
-    }
     coachEvaluationKeyRef.current = feedbackKey;
     const active = sessionRef.current;
     const saved = active?.id === target.id ? active.answers[question.id] : undefined;
