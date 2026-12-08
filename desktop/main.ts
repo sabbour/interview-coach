@@ -196,6 +196,7 @@ if (hasSingleInstanceLock && !desktopSmokeRun) {
   app.on('second-instance', () => {
     if (!mainWindow) return;
     if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
     mainWindow.focus();
   });
 }
@@ -1786,6 +1787,7 @@ async function runSetupChatSmoke(window: BrowserWindow) {
 
 async function runSmoke(window: BrowserWindow) {
   if (failSmokeMode) throw new Error('Smoke failure requested.');
+  assert.equal(window.isVisible(), true, 'The desktop window must be visible after startup.');
   if (window.webContents.getURL() !== APP_URL) throw new Error('Renderer did not load the app origin.');
   const result = await window.webContents.executeJavaScript(`(async () => {
     const bridge = window.interviewCoach;
@@ -2727,7 +2729,6 @@ async function createWindow() {
     minWidth: verificationScreenshotsMode ? 320 : 760,
     minHeight: 640,
     icon: iconPath,
-    show: false,
     backgroundColor: '#101817',
     ...(process.platform === 'win32' ? { frame: false } : {}),
     webPreferences: {
@@ -2740,11 +2741,6 @@ async function createWindow() {
   });
 
   const contents = mainWindow.webContents;
-  if (!smokeMode && !foundryCaptureSmokeMode) {
-    mainWindow.once('ready-to-show', () => {
-      mainWindow?.show();
-    });
-  }
   const sendWindowState = () => {
     if (contents.isDestroyed()) return;
     const reply = windowStateReply();
