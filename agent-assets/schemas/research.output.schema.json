@@ -1,8 +1,9 @@
 {
   "type": "object",
   "properties": {
-    "roleScope": { "type": "string", "minLength": 1, "maxLength": 2000 },
-    "seniority": { "type": "string", "minLength": 1, "maxLength": 500 },
+    "roleScope": { "type": "string", "minLength": 1, "maxLength": 500 },
+    "seniority": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "stage": { "type": "string", "minLength": 1, "maxLength": 200 },
     "competencies": {
       "type": "array",
       "items": {
@@ -19,7 +20,7 @@
     },
     "employerClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 60 },
     "frameworkClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 12 },
-    "suppliedClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 60 },
+    "suppliedClaims": { "type": "array", "items": { "$ref": "#/definitions/suppliedClaim" }, "maxItems": 60 },
     "generalSuggestions": {
       "type": "array",
       "items": {
@@ -38,13 +39,28 @@
     "sourceStatus": { "enum": ["grounded", "general_only", "missing_sources"] }
   },
   "definitions": {
+    "suppliedClaim": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "sourceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "quote": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "packetKind": { "enum": ["stage_prep", "target_role", "candidate_experience", "company_context"] },
+        "packetField": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["id", "text", "sourceId", "quote"],
+      "additionalProperties": false
+    },
     "claim": {
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128 },
         "text": { "type": "string", "minLength": 1, "maxLength": 1200 },
         "sourceId": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "quote": { "type": "string", "minLength": 1, "maxLength": 2000 }
+        "quote": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "stageGuidance": { "type": "boolean" },
+        "answerGuidance": { "type": "boolean" }
       },
       "required": ["id", "text", "sourceId", "quote"],
       "additionalProperties": false

@@ -44,6 +44,7 @@ export type InterviewSession = {
   questions: Question[];
   currentIndex: number;
   answers: Record<string, AnswerResult>;
+  suggestedApproaches?: Record<string, { key: string; text: string }>;
   draft: string;
   settings: InterviewSettings;
   createdAt: number;

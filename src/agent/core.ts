@@ -2,6 +2,7 @@ import { resolveJsonSchema, validateJsonValue } from "./schema.ts";
 import {
   DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION,
   MAX_FOLLOW_UPS_PER_QUESTION,
+  packetFieldMatches,
 } from "./types.ts";
 import type {
   AgentAdapters,
@@ -16,6 +17,7 @@ import type {
   Assessment,
   CoachingReview,
   CoachReviewInput,
+  CoachingContext,
   InterviewAgent,
   Observation,
   ObservationProvenance,
@@ -37,7 +39,7 @@ import type {
   SubmittedTurn,
 } from "./types.ts";
 import {
-  SPOKEN_OUTPUT_CONTRACT,
+  spokenVoice,
   spokenCorrectionIssue,
   spokenOutputIssue,
 } from "./spoken-output.ts";
@@ -112,7 +114,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     ) => proposeProbe(turn, allowedAnchorIds, policy, answerHistory),
   };
   const coach = {
-    observe: (turn: SubmittedTurn, answerHistory?: AnswerHistoryContext) => observe(turn, answerHistory),
+    observe,
     review: (input: CoachReviewInput) => review(input),
   };
 
@@ -338,6 +340,9 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     };
     const modelInput = {
       role: input.role,
+      ...(input.company?.trim() && bundle.schemas["prepare.input"].properties?.company
+        ? { company: input.company.trim() }
+        : {}),
       interviewType: input.interviewType ?? null,
       level: input.level ?? null,
       questionCount: input.questionCount,
@@ -517,6 +522,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
   async function observe(
     submittedTurn: SubmittedTurn,
     suppliedAnswerHistory?: AnswerHistoryContext,
+    coachingContext?: CoachingContext,
   ): Promise<AgentOutcome<ObserveResult>> {
     const snapshot = snapshotTurn(submittedTurn, bundle.revision);
     if (!snapshot.ok) return snapshot;
@@ -532,6 +538,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
         ...(Object.hasOwn(inputProperties, "answerHistory")
           ? { answerHistory: answerHistory.value }
           : {}),
+        ...(coachingContext && Object.hasOwn(inputProperties, "coachingContext") ? { coachingContext } : {}),
       },
       turnCorrelation("observe", turn),
     );
@@ -643,12 +650,16 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       evidenceRevision: input.evidenceRevision,
       rubricVersion: input.rubricVersion,
     };
+    const inputSchema = bundle.schemas[bundle.manifest.operations.review.inputSchema];
+    const inputProperties = asRecord(inputSchema.properties) ?? {};
     const model = await callModel("review", {
       interviewId: input.interviewId,
       evidenceRevision: input.evidenceRevision,
       bundleRevision: input.bundleRevision,
       rubricVersion: input.rubricVersion,
       observations: input.observations,
+      ...(input.coachingContext && Object.hasOwn(inputProperties, "coachingContext")
+        ? { coachingContext: input.coachingContext } : {}),
     }, correlation);
     if (!model.ok) return model;
 
@@ -686,11 +697,12 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       requestId: `${input.requestId ?? "prepare"}:questions`,
       evidenceRevision: researchResult.value.evidence.revision,
       role: input.publicContext.role,
-      interviewType: input.interviewType ?? null,
-      level: input.level ?? null,
+      company: input.publicContext.company,
+      interviewType: input.interviewType ?? researchResult.value.brief.stage ?? null,
+      level: input.level ?? researchResult.value.brief.seniority,
       questionCount: input.questionCount ?? 5,
       brief: researchResult.value.brief,
-        previousQuestions: [],
+      previousQuestions: [],
     });
     if (!prepared.ok) return prepared;
     return success(
@@ -719,7 +731,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
         ?? DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION,
     });
     if (!probe.ok) return probe;
-    const coached = await observe(turn.value);
+    const coached = await observe(turn.value, undefined, input.coachingContext);
     if (!coached.ok) return coached;
     return success(
       {
@@ -738,6 +750,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
   async function legacyReview(input: {
     evidenceRevision: string;
     observations: readonly Observation[];
+    coachingContext?: CoachingContext;
   }): Promise<AgentOutcome<CoachingReview>> {
     const first = input?.observations?.[0];
     if (!first?.provenance) {
@@ -750,6 +763,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       evidenceRevision: input.evidenceRevision,
       rubricVersion: first.provenance.rubricVersion,
       observations: input.observations,
+      coachingContext: input.coachingContext,
     });
   }
 
@@ -820,7 +834,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
           instructions: [
             role.instructions,
             skill.instructions,
-            SPOKEN_OUTPUT_CONTRACT,
+            spokenVoice(operation),
             styleCorrection,
           ].filter(Boolean).join("\n\n"),
           input: serializedInput,
@@ -855,9 +869,11 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
         }
         const outputIssue = validateJsonValue(value, outputSchema);
         if (outputIssue) return failure("invalid_output", outputIssue);
-        const styleIssue = spokenOutputIssue(operation, value, schemaVersion);
+        const brief = operation === "prepare" ? asRecord(asRecord(input)?.brief) : null;
+        const styleIssue = spokenOutputIssue(operation, value, schemaVersion,
+          brief?.suppliedClaims as RoleBrief["suppliedClaims"] | undefined);
         if (styleIssue && attempt === 0) {
-          styleCorrection = spokenCorrectionIssue(styleIssue);
+          styleCorrection = spokenCorrectionIssue(operation, styleIssue);
           continue;
         }
         if (styleIssue) return failure("invalid_output", styleIssue);
@@ -1066,6 +1082,9 @@ function validateResearchBrief(
     return invalidOutput("Research claim IDs must be unique.");
   }
   const competencies = output.competencies as RoleBrief["competencies"];
+  const experienceIds = new Set(suppliedClaims
+    .filter(({ packetKind }) => packetKind === "candidate_experience")
+    .map(({ id }) => id));
   if (
     competencies.some(
       (competency) =>
@@ -1073,6 +1092,9 @@ function validateResearchBrief(
     )
   ) {
     return invalidOutput("A competency cites an unknown claim.");
+  }
+  if (competencies.some(({ claimIds }) => claimIds.some((id) => experienceIds.has(id)))) {
+    return invalidOutput("A competency cites a candidate project. Use evidence about the stage or role.");
   }
   const status =
     claims.length > 0
@@ -1088,6 +1110,7 @@ function validateResearchBrief(
     value: {
       roleScope: output.roleScope as string,
       seniority: output.seniority as string,
+      ...(typeof output.stage === "string" ? { stage: output.stage } : {}),
       competencies,
       employerClaims,
       ...(output.frameworkClaims !== undefined ? { frameworkClaims } : {}),
@@ -1168,7 +1191,9 @@ function validateClaims(
       typeof claim.id !== "string" ||
       claimIds.has(claim.id) ||
       typeof claim.sourceId !== "string" ||
-      typeof claim.quote !== "string"
+      typeof claim.quote !== "string" ||
+      ((claim.packetKind !== undefined || claim.packetField !== undefined)
+        && (requiredKind !== "candidate_material" || !packetFieldMatches(claim.packetKind, claim.packetField)))
     ) {
       return undefined;
     }
@@ -1182,8 +1207,14 @@ function validateClaims(
     }
     claimIds.add(claim.id);
     result.push({
-      ...(claim as unknown as RoleBrief["employerClaims"][number]),
+      id: claim.id,
+      text: String(claim.text),
+      sourceId: claim.sourceId,
       quote: canonicalQuote,
+      ...(claim.packetKind !== undefined ? {
+        packetKind: claim.packetKind as RoleBrief["suppliedClaims"][number]["packetKind"],
+        packetField: claim.packetField as RoleBrief["suppliedClaims"][number]["packetField"],
+      } : {}),
     });
   }
   return result;

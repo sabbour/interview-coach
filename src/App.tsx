@@ -750,8 +750,7 @@ function App() {
     && setupQuery !== null
     && dismissedSetupCommandQuery !== setupQuery;
   const latestCoachKey = [...coachThread].reverse().find(({ role }) => role === 'coach')?.key ?? '';
-  const latestApproach = coachThread.filter((turn, index) => turn.role === 'coach'
-    && coachThread[index - 1]?.role === 'user' && coachThread[index - 1].text === COACH_APPROACH_MESSAGE).at(-1);
+  const latestApproach = currentQuestion ? session?.suggestedApproaches?.[currentQuestion.id] : undefined;
   const setupActivitySteps = pendingSetupActivitySteps(
     activitySteps,
     setupActivityTarget,
@@ -2117,8 +2116,8 @@ function App() {
       if (!message || !currentQuestion.rubricAnchors) return;
       const history = coachThreadRef.current.slice(-6).map(({ role, text }) => ({ role, text }));
       setCoachActivityRequestId(request.id);
-      updateCoachThread([...coachThreadRef.current, { role: 'user', text: message }]);
       if (kind === 'message') {
+        updateCoachThread([...coachThreadRef.current, { role: 'user', text: message }]);
         coachDraftRef.current = '';
         setCoachDraft('');
       }
@@ -2146,15 +2145,21 @@ function App() {
       const bound = ownsRequest();
       const paused = pausedSessionsRef.current.find(({ session: item, coach }) =>
         item.id === session.id && coach.questionKey === questionKey && coach.request?.id === request.id);
-      const key = `reply:${request.id}`;
+      const key = `${kind === 'approach' ? 'approach' : 'reply'}:${request.id}`;
       const turn = reply ? { role: 'coach' as const, text: reply.text, key } : null;
+      const saveApproach = (item: InterviewSession) => kind === 'approach' && turn ? {
+        ...item,
+        suggestedApproaches: { ...item.suggestedApproaches, [currentQuestion.id]: { key, text: turn.text } },
+      } : item;
       if (reply && (bound || paused)) mergeActivities(reply.activities);
       if (bound) {
         coachRequestRef.current = null;
         setCoachRequestPending(false);
         setCoachRequestError(error);
         if (turn) {
-          updateCoachThread([...coachThreadRef.current, turn]);
+          if (kind === 'message') updateCoachThread([...coachThreadRef.current, turn]);
+          if (kind === 'approach') updateSessionState((item) =>
+            item?.id === session.id ? saveApproach(item) : item);
           if (kind === 'approach'
             && speak
             && screenRef.current === 'call'
@@ -2170,7 +2175,12 @@ function App() {
       if (paused) {
         updatePausedSessions((items) => items.map((item) => item === paused ? {
           ...item,
-          coach: { ...item.coach, request: null, thread: turn ? [...item.coach.thread, turn] : item.coach.thread },
+          session: saveApproach(item.session),
+          coach: {
+            ...item.coach,
+            request: null,
+            thread: kind === 'message' && turn ? [...item.coach.thread, turn] : item.coach.thread,
+          },
         } : item));
       }
     }
@@ -2187,6 +2197,18 @@ function App() {
     }
     setApproachReadOpen(true);
     if (!latestApproach) void askCoachWith('approach', { speak: false });
+  };
+
+  const hearApproach = () => {
+    setApproachReadOpen(true);
+    if (!latestApproach) {
+      void askCoachWith('approach');
+    } else if (playingCoachKey === latestApproach.key) {
+      stopAudio();
+    } else {
+      setCoachRequestError('');
+      void playCoachAudio(latestApproach.key, latestApproach.text, coachAudioFailed);
+    }
   };
 
   const hearCoachReply = async (turn: CoachTurn) => {
@@ -4803,11 +4825,13 @@ function App() {
                 <div className="coach-approach">
                   <button
                     type="button"
-                    onClick={() => void askCoachWith('approach')}
+                    onClick={hearApproach}
                     disabled={approachRequestBlocked}
+                    aria-pressed={Boolean(latestApproach && playingCoachKey === latestApproach.key)}
                   >
-                    <Icon name="play" size={16} />
-                    {coachRequestPending && coachRequestKind === 'approach' ? 'Preparing approach…' : 'Hear approach'}
+                    <Icon name={latestApproach && playingCoachKey === latestApproach.key ? 'stop' : 'play'} size={16} />
+                    {coachRequestPending && coachRequestKind === 'approach' ? 'Preparing approach…'
+                      : latestApproach && playingCoachKey === latestApproach.key ? 'Stop approach' : 'Hear approach'}
                   </button>
                   <button
                     type="button"
@@ -4848,10 +4872,10 @@ function App() {
                 >
                   {latestApproach ? (
                     <MarkdownText text={latestApproach.text} />
-                  ) : coachRequestPending && coachRequestKind === 'approach-read' ? (
+                  ) : coachRequestPending && coachRequestKind !== 'message' ? (
                     <p role="status">Preparing approach…</p>
                   ) : (
-                    <p>{coachRequestError || 'Coach has not suggested an approach yet.'}</p>
+                    <p>{(coachRequestKind !== 'message' && coachRequestError) || 'Coach has not suggested an approach yet.'}</p>
                   )}
                 </div>
               )}
@@ -4963,21 +4987,21 @@ function App() {
               <section className="coach-thread" aria-label="Coach conversation for this question">
                 <div className="coach-thread-heading">
                   <h2>Coach conversation</h2>
-                  <span>{coachRequestPending ? 'Replying' : 'Private to this question'}</span>
+                  <span>{coachRequestPending && coachRequestKind === 'message' ? 'Replying' : 'Private to this question'}</span>
                 </div>
                 <p className="coach-pane-copy">
                   Ask Coach about this question or the guide. Your answer draft stays unchanged.
                 </p>
-                {coachRequestPending && (
+                {coachRequestPending && coachRequestKind === 'message' && (
                   <div className="coach-request-status" role="status">
                     <span className="activity-trace__spinner" aria-hidden="true" />
                     <span>Thinking…</span>
                   </div>
                 )}
-                {coachRequestError && (
+                {coachRequestError && coachRequestKind === 'message' && (
                   <p className="assessment-error" role="alert">{coachRequestError}</p>
                 )}
-                {coachThread.length === 0 && !coachRequestPending && (
+                {coachThread.length === 0 && !(coachRequestPending && coachRequestKind === 'message') && (
                   <p className="coach-thread-empty">Your conversation with Coach will appear here.</p>
                 )}
                 {coachThread.map((turn, index) => (

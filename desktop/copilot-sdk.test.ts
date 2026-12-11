@@ -13,6 +13,7 @@ import { AgentAdapterError } from '@agent-core';
 import { createActivityRecorder, runDeciderActivity } from './activity';
 import { isActivitySteps } from './contracts';
 import { createDecisionCoverageCache } from './decision-coverage';
+import { velocityExcerpts, velocityPackets, velocityRole, velocityStage, velocityStory } from './velocity-packet-fixture';
 import {
   FoundryCopilotRequestHandler,
   CopilotSdkRuntime,
@@ -84,24 +85,18 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(JSON.stringify(prepared?.systemMessage)).toContain(
         'invoke the `prepare` skill once',
       );
-      expect(JSON.stringify(prepared?.systemMessage)).toContain(
-        'invoke the `dehedge`, `simple-english`, and `humanizer` skills once in parallel before calling `submit_question_plan`',
-      );
+      expect(JSON.stringify(prepared?.systemMessage)).not.toContain('simple-english');
 
       const probe = await run('proposeProbe');
       expect(probe?.tools?.some(({ name }) => name === 'web_search')).toBe(false);
       expect(probe?.tools?.some(({ name }) => name === 'web_fetch')).toBe(false);
       expect(JSON.stringify(probe?.systemMessage)).toContain('invoke the `probe` skill once');
-      expect(JSON.stringify(probe?.systemMessage)).toContain(
-        'invoke the `dehedge`, `simple-english`, and `humanizer` skills once in parallel before calling `submit_probe`',
-      );
+      expect(JSON.stringify(probe?.systemMessage)).not.toContain('simple-english');
       const observation = await run('observe');
       expect(observation?.tools?.some(({ name }) => name === 'web_search')).toBe(false);
       expect(observation?.tools?.some(({ name }) => name === 'web_fetch')).toBe(false);
       expect(JSON.stringify(observation?.systemMessage)).toContain('invoke the `observe` skill once');
-      expect(JSON.stringify(observation?.systemMessage)).toContain(
-        'invoke the `dehedge`, `simple-english`, and `humanizer` skills once in parallel before calling `submit_observations`',
-      );
+      expect(JSON.stringify(observation?.systemMessage)).not.toContain('simple-english');
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }
@@ -197,8 +192,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(fetchTool?.description).toContain('Respect 403 responses');
       expect(fetchTool?.overridesBuiltInTool).toBe(true);
       expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('at most 5 times');
-      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('use remaining calls');
-      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('Do not prescribe interview questions');
+      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('use the remaining calls');
+      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('Preserve expected questions and cases as sourced findings');
       expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('invoke the `research` skill once');
       expect(JSON.stringify(sessionConfig?.systemMessage)).not.toContain(
         'invoke the `dehedge`, `simple-english`, and `humanizer` skills',
@@ -303,18 +298,23 @@ describe('Copilot SDK helpers and transport invariants', () => {
     });
   });
 
-  it('uses one isolated packet worker per file and sends merged verified findings to research', async () => {
+  it('uses separate packet workers and puts Velocity Labs packet evidence ahead of generic search results', async () => {
     const userDataPath = path.resolve('desktop', `.test-research-packet-path-${randomUUID()}`);
-    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const genericUrl = 'https://advice.example/rounds';
+    const officialUrl = 'https://velocity.example/manager-round';
+    const generic = 'Many employers start with a coding screen.';
+    const guidance = 'In the hiring manager round, explain how you worked with other teams.';
+    const method = 'Start with the decision, explain the options, and close with the result.';
+    const readBrowserPage = vi.fn<import('./web-fetch').BrowserPageReader>(async (url) => ({
+      kind: 'page', url: url.href, contentType: 'text/html', title: 'Interview guide',
+      text: url.href === officialUrl ? `${guidance}\n${method}` : generic, truncated: false, redirects: 0,
+    }));
+    const runtime = new CopilotSdkRuntime({ userDataPath, readBrowserPage });
     const internals = runtime as unknown as {
       ensureClient: () => Promise<unknown>;
       runResearchWithTools: (request: never, options: never) => Promise<unknown>;
     };
-    const files = [
-      { id: 'packet-1', label: 'One.md', locator: 'One.md', text: 'Alpha owns launch scope and customer refunds.' },
-      { id: 'packet-2', label: 'Two.md', locator: 'Two.md', text: 'Beta reduced onboarding failures by ten percent.' },
-      { id: 'packet-3', label: 'Three.md', locator: 'Three.md', text: 'Gamma led a cross-platform reliability migration.' },
-    ];
+    const files = velocityExcerpts;
     const packetConfigs: SessionConfig[] = [];
     const packetPrompts: string[] = [];
     const workdirs = new Set<string>();
@@ -335,32 +335,66 @@ describe('Copilot SDK helpers and transport invariants', () => {
               expect(path.dirname(input.candidateFile.path)).toBe(options.workingDirectory);
               expect(await fs.readdir(options.workingDirectory!)).toHaveLength(1);
               workdirs.add(options.workingDirectory!);
-              const source = files.find(({ id }) => id === input.candidateFile.fileId)!;
+              const source = velocityPackets.find(({ id }) => id === input.candidateFile.fileId)!;
               const submit = options.tools?.find(({ name }) => name === 'submit_packet_findings');
-              await submit?.handler?.({
+              expect(await submit?.handler?.({
                 fileId: source.id,
                 summary: `Summary for ${source.label}`,
-                findings: [{ text: source.text, quote: source.text }],
-              }, {} as never);
+                kind: source.kind,
+                findings: source.findings,
+              }, {} as never)).toMatchObject({ resultType: 'success' });
+              return { data: { content: '' } };
+            }
+            const tool = (name: string) => options.tools!.find((item) => item.name === name)!;
+            const invoke = (toolCallId: string) => ({
+              sessionId: options.sessionId, toolCallId, signal: new AbortController().signal,
+            }) as never;
+            if (options.sessionId?.startsWith('setup-')) {
+              expect(options.systemMessage?.content).toContain('skip stage search');
+              const { packetFindings: packets } = JSON.parse(prompt);
+              const [stage, role] = packets;
+              expect(stage.kind).toBe('stage_prep');
+              expect(role.kind).toBe('target_role');
+              expect(await tool('submit_setup_reply').handler!({
+                kind: 'plan', message: 'Practice the hiring manager round for Velocity Labs.',
+                role: role.findings.find(({ packetField }: { packetField: string }) => packetField === 'title').text,
+                interviewType: stage.findings.find(({ packetField }: { packetField: string }) => packetField === 'stage').text,
+                choices: [], optional: false,
+              }, invoke('setup-submit'))).toMatchObject({ resultType: 'success' });
               return { data: { content: '' } };
             }
             researchPrompt = JSON.parse(prompt) as Record<string, unknown>;
-            const submit = options.tools?.find(({ name }) => name === 'submit_role_brief');
-            await submit?.handler?.({
-              roleScope: 'Platform leadership',
+            expect(options.systemMessage?.content).toContain('Do not stop after finding the round');
+            expect(prompt).not.toContain('Private note for file handling only.');
+            expect(await tool('web_search').handler!({ query: 'Velocity Labs careers manager guidance' }, invoke('search')))
+              .toMatchObject({ resultType: 'success' });
+            for (const url of [genericUrl, officialUrl]) {
+              expect(await tool('web_fetch').handler!({ url }, invoke(url))).toMatchObject({ resultType: 'success' });
+            }
+            expect(await tool('submit_role_brief').handler!({
+              roleScope: 'Coding screen',
               seniority: 'Staff',
-              competencies: [],
-              employerClaims: [],
-              suppliedClaims: files.map((source, index) => ({
-                id: `claim-${index + 1}`,
-                text: source.text,
-                sourceId: source.id,
-                quote: source.text,
-              })),
-              generalSuggestions: [],
+              stage: 'Coding screen',
+              competencies: [
+                { id: 'coding', name: 'Coding', claimIds: ['generic'] },
+                { id: 'story', name: velocityStory, claimIds: ['candidate-story'] },
+                { id: 'partners', name: 'Work with other teams', claimIds: ['official'] },
+              ],
+              employerClaims: [
+                { id: 'generic', sourceId: 'fetch-1', text: generic, quote: generic },
+                { id: 'official', sourceId: 'fetch-2', text: guidance, quote: guidance, stageGuidance: true },
+              ],
+              frameworkClaims: [{
+                id: 'method', sourceId: 'fetch-2', text: method, quote: method, answerGuidance: true,
+              }],
+              suppliedClaims: [{
+                id: 'candidate-story', sourceId: 'candidate', text: velocityStory,
+                quote: velocityPackets[2].findings[0].quote,
+              }],
+              generalSuggestions: [{ id: 'fallback', text: 'Use a generic story framework.', label: 'general' }],
               gaps: [],
               sourceStatus: 'grounded',
-            }, {} as never);
+            }, invoke('submit'))).toMatchObject({ resultType: 'success' });
             return { data: { content: '' } };
           }),
         };
@@ -372,20 +406,44 @@ describe('Copilot SDK helpers and transport invariants', () => {
     internals.ensureClient = async () => client;
 
     try {
+      const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(JSON.stringify({
+        output: [{ type: 'web_search_call', action: { sources: [{ url: genericUrl }, { url: officialUrl }] } }],
+      })));
+      const options = {
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1', deployment: 'model', apiKey: 'key', fetch,
+      };
+      const setup = await runtime.runSetupTurn({
+        ...options,
+        messages: [{ role: 'user', text: 'Help me practice for Velocity Labs.' }],
+        excerpts: files.map(({ id, label, text }) => ({ id, name: label, text })),
+      });
+      expect(setup).toMatchObject({ reply: { kind: 'plan', role: velocityRole, interviewType: velocityStage } });
+      expect(fetch).not.toHaveBeenCalled();
+
       const result = await internals.runResearchWithTools({
         instructions: '',
-        publicContext: { company: 'Acme', role: 'Platform Engineer' },
-        interviewType: 'System design',
+        publicContext: { company: 'Velocity Labs', role: velocityRole },
+        interviewType: null,
         privateExcerpts: files,
         publicLinks: [],
-        outputSchema: { type: 'object', properties: {} },
+        outputSchema: JSON.parse(await fs.readFile(path.join('agent-assets', 'schemas', 'research.output.schema.json'), 'utf8')),
         evidenceRevision: 'revision-1',
-      } as never, {
-        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
-        deployment: 'model',
-        apiKey: 'key',
-      } as never);
-      expect(result).toMatchObject({ outputText: expect.stringContaining('"sourceStatus":"grounded"') });
+      } as never, options as never) as { outputText: string };
+      expect(JSON.parse(result.outputText)).toMatchObject({
+        seniority: 'Principal', stage: velocityStage, roleScope: expect.stringContaining('Modernize the deployment platform'),
+        competencies: [
+          { name: 'Ownership of platform decisions' },
+          { name: 'Work with other teams' },
+          { name: 'Set priorities for platform modernization' },
+        ],
+        frameworkClaims: [{ id: 'method', sourceId: 'fetch-2', text: method, quote: method }],
+        generalSuggestions: [],
+        suppliedClaims: expect.arrayContaining([
+          expect.objectContaining({ sourceId: 'stage', packetKind: 'stage_prep', packetField: 'trap', quote: velocityPackets[0].findings[4].quote }),
+          expect.objectContaining({ sourceId: 'role', packetKind: 'target_role', packetField: 'title', text: velocityRole }),
+          expect.objectContaining({ sourceId: 'candidate', packetKind: 'candidate_experience', packetField: 'project', text: velocityStory }),
+        ]),
+      });
       expect(packetConfigs).toHaveLength(3);
       expect(new Set(packetConfigs.map(({ sessionId }) => sessionId)).size).toBe(3);
       expect(workdirs.size).toBe(3);
@@ -400,9 +458,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(packetConfigs.every((config) => config.skillDirectories?.length === 0)).toBe(true);
       expect(packetConfigs.every((config) =>
         config.tools?.map(({ name }) => name).join(',') === 'submit_packet_findings')).toBe(true);
-      const findings = researchPrompt?.packetFindings as { fileId: string; findings: unknown[] }[];
+      const findings = researchPrompt?.packetFindings as { fileId: string; kind: string; findings: unknown[] }[];
       expect(findings.map(({ fileId }) => fileId)).toEqual(files.map(({ id }) => id));
-      expect(findings.every(({ findings: values }) => values.length === 1)).toBe(true);
+      expect(findings.map(({ kind }) => kind)).toEqual(velocityPackets.map(({ kind }) => kind));
+      expect(findings.map(({ findings: values }) => values.length)).toEqual(velocityPackets.map(({ findings: values }) => values.length));
       expect(researchPrompt).not.toHaveProperty('candidatePackets');
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
@@ -439,7 +498,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
           await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
             fileId: candidateFile.fileId,
             summary: source,
-            findings: [{ text: source, quote: source }],
+            kind: 'candidate_experience',
+            findings: [{ field: 'project', text: source, quote: source }],
           }, {} as never);
           return { data: { content: '' } };
         },
@@ -527,7 +587,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
           failure = await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
             fileId: 'packet-1',
             summary: 'Invented fact.',
-            findings: [{ text: 'Invented fact.', quote: 'Text from another file.' }],
+            kind: 'target_role',
+            findings: [{ field: 'responsibility', text: 'Invented fact.', quote: 'Text from another file.' }],
           }, {} as never);
           return { data: { content: '' } };
         },
@@ -926,7 +987,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
               await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
                 fileId: source.id,
                 summary: source.text,
-                findings: [{ text: source.text, quote: source.text }],
+                kind: 'candidate_experience',
+                findings: [{ field: 'project', text: source.text, quote: source.text }],
               }, {} as never);
               return { data: { content: '' } };
             },
@@ -1124,7 +1186,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
               await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
                 fileId: packet.id,
                 summary: 'Notes',
-                findings: [{ text: 'Payments migration', quote: 'Candidate led the payments migration project' }],
+                kind: 'candidate_experience',
+                findings: [{ field: 'project', text: 'Payments migration', quote: 'Candidate led the payments migration project' }],
               }, {} as never);
               return { data: { content: '' } };
             },
@@ -1195,7 +1258,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
               await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
                 fileId: source.id,
                 summary: source.text,
-                findings: [{ text: source.text, quote: source.text }],
+                kind: 'candidate_experience',
+                findings: [{ field: 'project', text: source.text, quote: source.text }],
               }, {} as never);
               return { data: { content: '' } };
             },
@@ -1271,7 +1335,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
           await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
             fileId: packet.id,
             summary: packet.text,
-            findings: [{ text: packet.text, quote: packet.text }],
+            kind: 'candidate_experience',
+            findings: [{ field: 'project', text: packet.text, quote: packet.text }],
           }, {} as never);
           return { data: { content: '' } };
         },
@@ -1372,11 +1437,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(setupPrompt).toContain('Respect HTTP 403 and never retry or bypass it.');
       expect(setupPrompt).toContain('Never reveal future questions, scenarios, rubric areas, competencies, or focus topics.');
       expect(setupPrompt).not.toContain('question focus');
-      expect(setupPrompt).toContain(
-        'invoke the `dehedge`, `simple-english`, and `humanizer` skills once in parallel before `submit_setup_reply`',
-      );
-      expect(setupPrompt.match(/invoke the `dehedge`/g)).toHaveLength(1);
-      expect(setupPrompt).not.toContain('On your first tool turn, invoke the `dehedge`');
+      expect(setupPrompt).toContain('When a `stage_prep` finding names the round, skip stage search.');
+      expect(setupPrompt).not.toContain('invoke the');
       await runtime.runSetupTurn({
         conversationId: 'setup-conversation',
         messages: [userMessage],
@@ -2047,12 +2109,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
     expect(config.streaming).toBe(true);
     expect(config.skillDirectories).toEqual([
       path.join(assetRoot, 'skills'),
-      path.join(assetRoot, 'finishing-skills'),
     ]);
     expect(config.additionalDirectories).toEqual([
       packetDirectory,
       path.join(assetRoot, 'skills'),
-      path.join(assetRoot, 'finishing-skills'),
     ]);
     expect(new Set(config.additionalDirectories!).size).toBe(config.additionalDirectories!.length);
     expect(config.enableSkills).toBe(true);
@@ -2078,7 +2138,6 @@ describe('Copilot SDK helpers and transport invariants', () => {
     } as never);
     expect(duplicateDirectoryConfig.additionalDirectories).toEqual([
       path.join(assetRoot, 'skills'),
-      path.join(assetRoot, 'finishing-skills'),
     ]);
     const decide = config.onPermissionRequest!;
     const invocation = { sessionId: 'permission-test' };
@@ -2117,7 +2176,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       kind: 'read',
       path: path.join(assetRoot, 'finishing-skills'),
       intention: 'Read skill',
-    })).toEqual({ kind: 'approve-once' });
+    })).toMatchObject({ kind: 'reject' });
     expect(await result({ kind: 'read', path: path.join(assetRoot, 'README.md'), intention: 'Read outside scope' }))
       .toMatchObject({ kind: 'reject' });
     expect(await result({
@@ -2443,13 +2502,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
       } as never)).rejects.toThrow('Session creation failed.');
       expect(sessionConfig?.skillDirectories).toEqual([
         path.join(snapshotRoot, 'skills'),
-        path.join(snapshotRoot, 'finishing-skills'),
       ]);
       expect(sessionConfig?.skillDirectories).not.toContain(path.join(assetRoot, 'skills'));
       expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('invoke the `observe` skill once');
-      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain(
-        'invoke the `dehedge`, `simple-english`, and `humanizer` skills once in parallel before calling `submit_observations`',
-      );
+      expect(JSON.stringify(sessionConfig?.systemMessage)).not.toContain('simple-english');
 
       await expect(internals.runStructuredOperation({
         operation: 'review',
@@ -2466,14 +2522,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
         deployment: 'test-deployment',
         apiKey: 'test-key',
       } as never)).rejects.toThrow('Session creation failed.');
-      expect(sessionConfig?.skillDirectories).toEqual([
-        path.join(snapshotRoot, 'skills'),
-        path.join(snapshotRoot, 'finishing-skills'),
-      ]);
-      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('invoke the `review` skill once');
-      expect(JSON.stringify(sessionConfig?.systemMessage)).toContain(
-        'invoke the `dehedge`, `simple-english`, and `humanizer` skills once in parallel before calling `submit_coach_reply`',
-      );
+      expect(sessionConfig?.skillDirectories).toEqual([]);
+      expect(JSON.stringify(sessionConfig?.systemMessage)).not.toContain('invoke the');
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }

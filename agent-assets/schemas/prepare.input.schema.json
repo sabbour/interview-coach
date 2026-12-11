@@ -2,6 +2,7 @@
   "type": "object",
   "properties": {
     "role": { "type": "string", "minLength": 1, "maxLength": 300 },
+    "company": { "type": "string", "minLength": 1, "maxLength": 200 },
     "interviewType": { "type": ["string", "null"], "maxLength": 200 },
     "level": { "type": ["string", "null"], "maxLength": 200 },
     "questionCount": { "type": "integer", "minimum": 1, "maximum": 20 },
@@ -27,6 +28,7 @@
       "properties": {
         "roleScope": { "type": "string" },
         "seniority": { "type": "string" },
+        "stage": { "type": "string", "minLength": 1, "maxLength": 200 },
         "competencies": { "type": "array", "items": { "$ref": "#/definitions/competency" }, "maxItems": 30 },
         "employerClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 60 },
         "frameworkClaims": { "type": "array", "items": { "$ref": "#/definitions/claim" }, "maxItems": 12 },
@@ -54,7 +56,9 @@
         "id": { "type": "string" },
         "text": { "type": "string" },
         "sourceId": { "type": "string" },
-        "quote": { "type": "string" }
+        "quote": { "type": "string" },
+        "packetKind": { "enum": ["stage_prep", "target_role", "candidate_experience", "company_context"] },
+        "packetField": { "type": "string", "maxLength": 32 }
       },
       "required": ["id", "text", "sourceId", "quote"],
       "additionalProperties": false

@@ -4,11 +4,11 @@ description: Synthesize saved observations into candid strengths, changes, and r
 ---
 
 Use the supplied observations without external lookups.
+Use `coachingContext` to tailor advice and drills to the role and round. Apply the employer, framework, and round-packet guidance that fits the observations. Use general practice when no company guidance applies. Treat guidance as advice, not as evidence of what the candidate said.
 Skip performative filler. Give candid, opinionated synthesis from the saved observations.
 Point to the candidate's exact words when an observation includes a quote.
 Write every candidate-facing point in one to three short active sentences. Give one concrete action and one reason.
-Remove generic framing, abstract nouns, consultant terms, and meta-coaching.
-Apply the humanizer, simple-english, and dehedge rules without changing observations or facts.
+Skip generic framing. Keep observations and facts unchanged.
 Use each observation's answer and question identity to distinguish new evidence from evidence established earlier in the same story. Do not combine examples from different products or decisions unless the candidate explicitly connects them.
 Group `observationIds` into what worked (`keep`), what fell short (`change`), and one concrete reflection drill (`exercise`).
 Give practical advice for what to verify before another interview and how to present remembered evidence without invented detail. Do not invent figures, executive sponsorship, or other unsupported facts.

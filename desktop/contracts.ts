@@ -11,6 +11,8 @@ import {
 import {
   isActivityFailureReason,
   MAX_FOLLOW_UPS_PER_QUESTION,
+  packetFieldMatches,
+  type SourcedClaim,
 } from '../src/agent/types';
 
 type AgentOperation = 'research' | 'prepare' | 'proposeProbe' | 'observe' | 'review';
@@ -56,10 +58,11 @@ export type PracticeQuestion = {
 export type RoleBrief = {
   roleScope: string;
   seniority: string;
+  stage?: string;
   competencies: readonly { id: string; name: string; claimIds: readonly string[] }[];
   employerClaims: readonly { id: string; text: string; sourceId: string; quote: string }[];
   frameworkClaims?: readonly { id: string; text: string; sourceId: string; quote: string }[];
-  suppliedClaims: readonly { id: string; text: string; sourceId: string; quote: string }[];
+  suppliedClaims: readonly SourcedClaim[];
   generalSuggestions: readonly { id: string; text: string; label: 'general' }[];
   gaps: readonly string[];
   sourceStatus: SourceStatus;
@@ -997,23 +1000,26 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
   });
 }
 
-function isSourcedClaim(value: unknown) {
+function isSourcedClaim(value: unknown, supplied = false) {
   return isRecord(value)
-    && exact(value, ['id', 'text', 'sourceId', 'quote'])
+    && exactOptional(value, ['id', 'text', 'sourceId', 'quote'], supplied ? ['packetKind', 'packetField'] : [])
     && string(value.id, 1, 128)
     && string(value.text, 1, 2000)
     && string(value.sourceId, 1, 128)
-    && string(value.quote, 0, 2000);
+    && string(value.quote, 0, 2000)
+    && ((value.packetKind === undefined && value.packetField === undefined)
+      || (supplied && packetFieldMatches(value.packetKind, value.packetField)));
 }
 
 function isRoleBrief(value: unknown): value is RoleBrief {
   if (!isRecord(value)
     || !Object.keys(value).every((key) => [
       'roleScope', 'seniority', 'competencies', 'employerClaims', 'frameworkClaims',
-      'suppliedClaims', 'generalSuggestions', 'gaps', 'sourceStatus',
+      'suppliedClaims', 'generalSuggestions', 'gaps', 'sourceStatus', 'stage',
     ].includes(key))
     || !string(value.roleScope, 1, 500)
     || !string(value.seniority, 1, 200)
+    || (value.stage !== undefined && !string(value.stage, 1, 200))
     || !Array.isArray(value.competencies)
     || value.competencies.length > 30
     || !value.competencies.every((competency: unknown) => isRecord(competency)
@@ -1023,14 +1029,14 @@ function isRoleBrief(value: unknown): value is RoleBrief {
       && strings(competency.claimIds, 40, 128))
     || !Array.isArray(value.employerClaims)
     || value.employerClaims.length > 60
-    || !value.employerClaims.every(isSourcedClaim)
+    || !value.employerClaims.every((claim: unknown) => isSourcedClaim(claim))
     || (value.frameworkClaims !== undefined
       && (!Array.isArray(value.frameworkClaims)
         || value.frameworkClaims.length > 12
-        || !value.frameworkClaims.every(isSourcedClaim)))
+        || !value.frameworkClaims.every((claim: unknown) => isSourcedClaim(claim))))
     || !Array.isArray(value.suppliedClaims)
     || value.suppliedClaims.length > 60
-    || !value.suppliedClaims.every(isSourcedClaim)
+    || !value.suppliedClaims.every((claim: unknown) => isSourcedClaim(claim, true))
     || !Array.isArray(value.generalSuggestions)
     || value.generalSuggestions.length > 40
     || !value.generalSuggestions.every((suggestion: unknown) => isRecord(suggestion)

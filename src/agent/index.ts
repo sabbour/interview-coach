@@ -1,4 +1,5 @@
-export { AgentBundleError, loadAgentBundle } from "./bundle.ts";
+export { AgentBundleError, loadAgentBundle, validateAgentManifest } from "./bundle.ts";
+export { PACKET_FIELDS } from "./types.ts";
 export {
   AgentAdapterError,
   createAgent,
@@ -8,7 +9,8 @@ export {
 } from "./core.ts";
 export { resolveJsonSchema, validateJsonValue } from "./schema.ts";
 export {
-  SPOKEN_OUTPUT_CONTRACT,
+  COACH_VOICE,
+  INTERVIEWER_VOICE,
   spokenCorrectionIssue,
   spokenOutputIssue,
 } from "./spoken-output.ts";
@@ -28,6 +30,7 @@ export type {
   CoachingReview,
   Coach,
   CoachReviewInput,
+  CoachingContext,
   Competency,
   CommittedAnswer,
   EvidenceKind,

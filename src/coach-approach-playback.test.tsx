@@ -319,6 +319,7 @@ async function startCall({
     questionTitle,
     coachTurns,
     coachActivity,
+    approachText: () => container.querySelector('#coach-approach-text')?.textContent ?? '',
     holdSpeech(text: string) {
       const gate = deferred<void>();
       heldSpeech.set(text, gate);
@@ -412,21 +413,26 @@ it('lets Coach finish while a failed probe waits for Retry on the same saved ans
 
 it('preserves the Coach conversation and unsent draft while pausing and resuming the same question', async () => {
   const call = await startCall();
+  const message = await call.askMessage('What does this question ask for?');
+  await act(async () => message.reply.resolve('Explain what you decided.'));
   const approach = await call.askApproach();
   await act(async () => approach.reply.resolve(APPROACH));
-  await waitFor(() => call.coachTurns().some((turn) => turn.includes(APPROACH)), 'Coach reply');
+  await waitFor(() => call.approachText().includes(APPROACH), 'Suggested approach');
   const thread = () => [...call.container.querySelectorAll('.coach-thread-message .markdown-body')]
     .map((message) => message.textContent);
   const messages = thread();
-  const draft = 'Could I lead with the result?';
-  await act(async () => call.container.querySelector<HTMLButtonElement>('.recipient-toggle')!.click());
+  const draft = 'Can I lead with the result?';
   await typeDraft(call.container, draft);
 
   await act(async () => buttonNamed(call.container, 'Pause').click());
   await resumePausedLoop(call.container);
 
   expect(call.questionTitle()).toBe(QUESTION);
+  expect(messages).toEqual(['What does this question ask for?', 'Explain what you decided.']);
   expect(thread()).toEqual(messages);
+  await act(async () => buttonNamed(call.container, 'Read approach').click());
+  expect(call.approachText()).toContain(APPROACH);
+  expect(call.coachRequests).toHaveLength(2);
   expect(call.container.querySelector<HTMLTextAreaElement>('#answer-draft')?.value).toBe(draft);
 });
 
@@ -457,14 +463,16 @@ it('restores each paused loop’s Coach thread, draft, and recipient after switc
   await act(async () => buttonNamed(call.container, 'Pause').click());
   await resumePausedLoop(call.container, 1);
 
-  expect(call.coachTurns().join()).toContain(APPROACH);
-  expect(call.coachTurns().join()).not.toContain(FOLLOW_UP_APPROACH);
+  expect(call.approachText()).toContain(APPROACH);
+  expect(call.approachText()).not.toContain(FOLLOW_UP_APPROACH);
+  expect(call.coachTurns()).toEqual([]);
   expect(recipient().textContent).toContain('Coach');
   expect(draft()).toBe('Draft for loop A');
 
   await act(async () => buttonNamed(call.container, 'Pause').click());
   await resumePausedLoop(call.container, 1);
-  expect(call.coachTurns().join()).toContain(FOLLOW_UP_APPROACH);
+  expect(call.approachText()).toContain(FOLLOW_UP_APPROACH);
+  expect(call.coachTurns()).toEqual([]);
   expect(recipient().textContent).toContain('Interviewer');
   await act(async () => recipient().click());
   expect(draft()).toBe('Draft for loop B');
@@ -480,15 +488,16 @@ it('saves a pending Coach reply for the paused loop after switching to another l
   expect(second.request.question.id).toBe(first.request.question.id);
 
   await act(async () => first.reply.resolve(APPROACH));
-  expect(call.coachTurns().join()).not.toContain(APPROACH);
-  expect(call.coachActivity()).toContain('Thinking…');
+  expect(call.approachText()).not.toContain(APPROACH);
+  expect(call.approachText()).toContain('Preparing approach…');
   await act(async () => second.reply.resolve(FOLLOW_UP_APPROACH));
-  expect(call.coachTurns().join()).toContain(FOLLOW_UP_APPROACH);
+  expect(call.approachText()).toContain(FOLLOW_UP_APPROACH);
 
   await act(async () => buttonNamed(call.container, 'Pause').click());
   await resumePausedLoop(call.container, 1);
-  expect(call.coachTurns().join()).toContain(APPROACH);
-  expect(call.coachTurns().join()).not.toContain(FOLLOW_UP_APPROACH);
+  expect(call.approachText()).toContain(APPROACH);
+  expect(call.approachText()).not.toContain(FOLLOW_UP_APPROACH);
+  expect(call.coachTurns()).toEqual([]);
   expect(call.container.querySelector('.coach-request-status')).toBeNull();
   await settle();
   expect(call.synthesized).not.toContain(APPROACH);
@@ -763,12 +772,12 @@ it('drops an approach reply that arrives while the answer is submitting', async 
   const call = await startCall({ holdTurn: true });
   const approach = await call.askApproach();
   await call.showCoachActivity(approach.request);
-  expect(call.coachActivity()).toContain('Thinking…');
+  expect(call.approachText()).toContain('Preparing approach…');
   expect(call.coachActivity()).not.toContain('Answer Coach question');
 
   await call.submitAnswer('I changed the decision rule for residents.');
   await act(async () => approach.reply.resolve(APPROACH));
-  await waitFor(() => call.coachTurns().some((turn) => turn.includes(APPROACH)), 'the approach reply');
+  await waitFor(() => call.approachText().includes(APPROACH), 'the approach reply');
   await settle();
   expect(call.synthesized).not.toContain(APPROACH);
 
@@ -883,6 +892,8 @@ it('lays out the question, answer guide, and response with Coach as three ordere
   const answer = screen.querySelector('.answer-pane')!;
   expect(answer.getAttribute('aria-label')).toBe('Your response and Coach');
   expect(answer.querySelector('.answer-composer #answer-draft')).not.toBeNull();
+  expect(answer.querySelector('.answer-content .coach-thread')).not.toBeNull();
+  expect(answer.querySelector('.answer-content .answer-composer')).toBeNull();
   expect(call.container.querySelector('.research-browser')).toBeNull();
 });
 
@@ -904,6 +915,9 @@ it('reads the approach inline without any audio request', async () => {
   expect(text().textContent).toContain('Preparing approach…');
   await act(async () => call.coachRequests[0].reply.resolve(APPROACH));
   await waitFor(() => text().textContent?.includes(APPROACH) ?? false, 'the inline approach');
+  expect(call.coachTurns()).toEqual([]);
+  expect(call.coachActivity()).not.toContain(call.coachRequests[0].request.message);
+  expect(call.coachActivity()).not.toContain(APPROACH);
   await settle();
   expect(call.synthesized).not.toContain(APPROACH);
   expect(call.played.slice(playedBefore)).toEqual([]);
@@ -922,8 +936,11 @@ it('reads an approach the candidate already heard without asking Coach again', a
   await act(async () => approach.reply.resolve(APPROACH));
   await waitFor(() => call.played.includes(APPROACH), 'approach playback');
 
+  expect(call.approachText()).toContain(APPROACH);
+  expect(call.coachTurns()).toEqual([]);
   await act(async () => buttonNamed(call.container, 'Read approach').click());
-  expect(call.container.querySelector('#coach-approach-text')?.textContent).toContain(APPROACH);
+  await act(async () => buttonNamed(call.container, 'Read approach').click());
+  expect(call.approachText()).toContain(APPROACH);
   expect(call.coachRequests).toHaveLength(1);
 });
 

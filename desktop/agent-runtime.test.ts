@@ -9,6 +9,7 @@ import { AgentRuntime } from './agent-runtime';
 import { createFixtureAgentAdapters, createFixtureResponsesAdapter } from './fixture-responses';
 import { createActivityRecorder } from './activity';
 import { assertSubmitTurnReply } from './contracts';
+import { velocityClaims, velocityExcerpts, velocityQuestion, velocityRole, velocitySpoiler, velocityStage } from './velocity-packet-fixture';
 
 const defaultRoot = path.resolve('agent-assets');
 const providerSettings = {
@@ -280,15 +281,21 @@ describe('agent runtime acceptance', () => {
       expect(started.questions).toHaveLength(1);
       expect(startActivities.snapshot().map(({ name }) => name)).not.toContain('interviewer/research');
 
-      await runtime.prewarmSetupResearch({
+      const changedRole = {
         ...preparedRequest,
         publicContext: { ...preparedRequest.publicContext, role: 'Platform engineer' },
-      }, adapters);
+      };
+      await runtime.prewarmSetupResearch(changedRole, adapters);
       expect(researchCalls).toBe(2);
 
-      runtime.clearSetupResearch('setup-research');
-      await runtime.prewarmSetupResearch(preparedRequest, adapters);
+      const prompt = path.join(store.localRoot, 'skills', 'research', 'SKILL.md');
+      await writeFile(prompt, `${await readFile(prompt, 'utf8')}\nAsk about this team.\n`);
+      await runtime.prewarmSetupResearch(changedRole, adapters);
       expect(researchCalls).toBe(3);
+
+      runtime.clearSetupResearch('setup-research');
+      await runtime.prewarmSetupResearch(changedRole, adapters);
+      expect(researchCalls).toBe(4);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -506,7 +513,7 @@ describe('agent runtime acceptance', () => {
       ]));
       for (const prompt of prompts) {
         expect(prompt.instructions).toContain('Read each sentence in the voice of the announcer');
-        expect(prompt.instructions).toContain('Write plain English that a smart reader outside your field understands on one read.');
+        expect(prompt.instructions).not.toContain('Simple English:');
         expect(prompt.instructions).toContain('Humanizer: remove AI writing patterns');
         expect(prompt.instructions).toContain('Keep the existing JSON shape and scoring fields.');
         expect(prompt.instructions).not.toContain('python scripts/cya_scan.py');
@@ -1771,12 +1778,115 @@ describe('agent runtime acceptance', () => {
       });
       expect(asideRequest?.input).not.toContain('privateExcerpts');
       expect(asideRequest?.instructions).toContain(
-        'Format your answer in concise Markdown. Put numbered or bulleted items on separate lines and use bold for key terms. Do not use HTML.',
+        'Use concise Markdown. Put bullets on separate lines.',
       );
       expect(asideRequest?.maxOutputTokens).toBe(900);
       runtime.closeInterview(prepared.interviewId);
       await expect(runtime.askCoach(aside)).rejects.toThrow('stale');
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the researched round method and retries a question that gives away the candidate’s choice', async () => {
+    const root = path.resolve('desktop', `.test-runtime-${randomUUID()}`);
+    const fixture = createFixtureResponsesAdapter();
+    const requests: ResponsesRequest[] = [];
+    const signal = 'Show the options you weighed with your partners.';
+    const method = 'Start with the decision, explain the options, and close with the result.';
+    const employerClaims = [{ id: 'signal', sourceId: 'guide', text: signal, quote: signal }];
+    const frameworkClaims = [{ id: 'method', sourceId: 'guide', text: method, quote: method }];
+    const stagePrepClaims = velocityClaims.filter(({ packetKind }) => packetKind === 'stage_prep');
+    const suggested = [
+      'Use the decision, options, and result structure. Choose the AKS agent runtime story.',
+      '- Start with the decision you owned.',
+      '- Name the options you weighed with your partners.',
+      '- Close with the measured result.',
+      'Likely probe: What would have changed your choice?',
+      'Trap: Don’t let “we” hide your role.',
+    ].join('\n');
+    let firstQuestionAttempts = 0;
+    const runtime = new AgentRuntime(new AgentAssetStore(defaultRoot, path.join(root, 'profile')), {
+      researchWithTools: {
+        async research() {
+          return {
+            providerVersion: 'fixture',
+            sources: [{
+              id: 'guide', kind: 'employer_public', title: 'Velocity Labs guide',
+              locator: 'https://velocity.example/manager-round',
+              url: 'https://velocity.example/manager-round',
+              text: `${signal}\n${method}`, contentHash: '',
+            }],
+            outputText: JSON.stringify({
+              roleScope: 'Modernize the deployment platform.', seniority: 'Principal', stage: velocityStage,
+              competencies: [], employerClaims, frameworkClaims, suppliedClaims: velocityClaims,
+              generalSuggestions: [], gaps: [], sourceStatus: 'grounded',
+            }),
+          };
+        },
+      },
+      responses: {
+        async create(input) {
+          requests.push(input);
+          if (input.schemaVersion === 'coach-aside-v1') {
+            return { providerVersion: 'fixture', outputText: JSON.stringify({ text: suggested }) };
+          }
+          const reply = await fixture.create(input);
+          if (input.operation !== 'prepare' || JSON.parse(input.input).previousQuestions?.length) return reply;
+          firstQuestionAttempts += 1;
+          const output = JSON.parse(reply.outputText);
+          output.questions[0].text = firstQuestionAttempts === 1 ? velocitySpoiler : velocityQuestion;
+          return { ...reply, outputText: JSON.stringify(output) };
+        },
+      },
+    }, 'fixture');
+    try {
+      const prepared = await runtime.prepare({
+        ...request('velocity', 1),
+        publicContext: { company: 'Velocity Labs', role: velocityRole },
+        interviewType: '',
+        privateExcerpts: velocityExcerpts,
+      });
+      const question = prepared.questions[0];
+      expect(question.text).toBe(velocityQuestion);
+      await expect(runtime.prefetch(prefetchRequest(prepared, question.id, 1)))
+        .resolves.toMatchObject({ status: 'completed' });
+      const prepares = requests.filter(({ operation }) => operation === 'prepare');
+      expect(prepares).toHaveLength(3);
+      expect(prepares[1].instructions).toContain("Remove the candidate's specific choices or results");
+      for (const { input } of prepares) {
+        expect(JSON.parse(input)).toMatchObject({ level: 'Principal', interviewType: velocityStage });
+      }
+
+      const turn = submittedTurn(prepared, 0, 'velocity-turn', 'velocity-answer');
+      const ids = {
+        interviewId: turn.interviewId, bundleRevision: turn.bundleRevision,
+        evidenceRevision: turn.evidenceRevision, rubricVersion: turn.rubricVersion,
+      };
+      await runtime.submitTurn(turn);
+      await expect(runtime.coachFeedback(turn)).resolves.toMatchObject({ status: 'ready' });
+      expect(await runtime.review(ids)).not.toBeNull();
+      await expect(runtime.askCoach({
+        ...ids, requestId: 'velocity-aside', question: turn.question, rubric: turn.rubric,
+        message: 'What approach should I use?', history: [],
+      })).resolves.toMatchObject({ text: suggested });
+      const aside = requests.find(({ schemaVersion }) => schemaVersion === 'coach-aside-v1')!;
+      expect(aside.instructions).toContain('Apply the method for this company and round');
+      expect(JSON.parse(aside.input).roleBrief).toMatchObject({
+        employerClaims, frameworkClaims, suppliedClaims: velocityClaims, generalSuggestions: [],
+      });
+      const coachingRequests = requests.filter(({ operation, schemaVersion }) =>
+        operation === 'observe' || (operation === 'review' && schemaVersion !== 'coach-aside-v1'));
+      expect(coachingRequests.map(({ operation }) => operation)).toEqual(['observe', 'review']);
+      for (const { input } of coachingRequests) {
+        expect(JSON.parse(input).coachingContext).toEqual({
+          role: velocityRole, company: 'Velocity Labs', interviewType: velocityStage,
+          employerClaims, frameworkClaims, stagePrepClaims: [stagePrepClaims[4], ...stagePrepClaims.slice(0, 4)],
+          generalSuggestions: [],
+        });
+      }
+    } finally {
+      runtime.closeInterview('velocity');
       await rm(root, { recursive: true, force: true });
     }
   });
