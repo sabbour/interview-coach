@@ -283,7 +283,7 @@ describe('desktop IPC contracts', () => {
 
   it('requires the full operation map and validates probe response identity', () => {
     const operations = {
-      research: { agent: 'interviewer', deadlineMs: 150_000 },
+      research: { agent: 'interviewer', deadlineMs: 600_000 },
       prepare: { agent: 'interviewer', deadlineMs: 30_000 },
       proposeProbe: { agent: 'interviewer', deadlineMs: 20_000 },
       observe: { agent: 'coach', deadlineMs: 30_000 },
@@ -301,6 +301,13 @@ describe('desktop IPC contracts', () => {
       revision: 'a'.repeat(64),
       message: 'Editable agent profiles are ready.',
       operations: { ...operations, proposeProbe: { agent: 'coach', deadlineMs: 20_000 } },
+      backend: 'fixture',
+    })).toThrow();
+    expect(() => assertAgentStatusReply({
+      ready: true,
+      revision: 'a'.repeat(64),
+      message: 'Editable agent profiles are ready.',
+      operations: { ...operations, prepare: { agent: 'interviewer', deadlineMs: 600_000 } },
       backend: 'fixture',
     })).toThrow();
 

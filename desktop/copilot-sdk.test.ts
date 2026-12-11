@@ -9,6 +9,7 @@ import type {
   SessionEvent,
 } from '@microsoft/copilot-sdk';
 import { AgentAdapterError } from '@agent-core';
+import { OPERATION_DEADLINES } from './agent-assets';
 import { createActivityRecorder, runDeciderActivity } from './activity';
 import { isActivitySteps } from './contracts';
 import { createDecisionCoverageCache } from './decision-coverage';
@@ -3075,6 +3076,38 @@ describe('Copilot SDK helpers and transport invariants', () => {
     );
     expect(response.status).toBe(200);
     expect(outgoing?.reasoning).toEqual({ summary: 'detailed', effort: 'low' });
+  });
+
+  it('uses the overall remaining research budget for each Foundry request', async () => {
+    vi.useFakeTimers();
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const handler = new FoundryCopilotRequestHandler();
+    handler.registerSession('session-research-timeout', {
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'test-deployment',
+      apiKey: 'test-key',
+      minOutputTokens: 4096,
+      deadlineMs: OPERATION_DEADLINES.research,
+      deadlineAt: Date.now() + OPERATION_DEADLINES.research,
+      fetch: vi.fn(async () => new Response(JSON.stringify({ status: 'completed', output: [] }))),
+    } as never);
+    try {
+      await vi.advanceTimersByTimeAsync(1_000);
+      await (handler as unknown as {
+        sendRequest: (req: Request, ctx: { sessionId?: string }) => Promise<Response>;
+      }).sendRequest(
+        new Request('https://resource.services.ai.azure.com/openai/v1/responses', {
+          method: 'POST',
+          headers: { accept: 'application/json' },
+          body: JSON.stringify({}),
+        }),
+        { sessionId: 'session-research-timeout' },
+      );
+      expect(timeout).toHaveBeenCalledWith(OPERATION_DEADLINES.research - 1_000);
+    } finally {
+      timeout.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it('uses streamed transport reasoning when the completed output item has an empty summary', async () => {

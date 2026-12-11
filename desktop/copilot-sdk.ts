@@ -3859,6 +3859,7 @@ export class CopilotSdkRuntime {
       apiKey: options.apiKey,
       minOutputTokens: OPERATION_MIN_TOKENS.research,
       deadlineMs: remainingOperationMs(),
+      deadlineAt: operationDeadlineAt,
       fetch: options.fetch,
     };
     this.requestHandler.registerSession(sessionId, sessionCtx);
@@ -4075,15 +4076,18 @@ export class CopilotSdkRuntime {
       throw new AgentAdapterError('credential_required', 'Foundry API key is required.');
     }
 
-    const client = await this.ensureClient();
-    const sessionId = `${input.operation}-${randomUUID()}`;
-    const minTokens = OPERATION_MIN_TOKENS[input.operation];
-    const maxTokens = Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(input.maxOutputTokens, minTokens));
-    const deadlineMs = Math.min(
+    const requestedDeadlineMs = Math.min(
       OPERATION_DEADLINES[input.operation],
       deadlineMsOverride ?? OPERATION_DEADLINES[input.operation],
       input.outputCorrection ? input.outputCorrection.deadlineAt - Date.now() : Infinity,
     );
+    if (requestedDeadlineMs <= 0) throw new AgentAdapterError('deadline', 'Provider operation timed out.', true);
+    const deadlineAt = Date.now() + requestedDeadlineMs;
+    const client = await this.ensureClient();
+    const sessionId = `${input.operation}-${randomUUID()}`;
+    const minTokens = OPERATION_MIN_TOKENS[input.operation];
+    const maxTokens = Math.min(MAX_OUTPUT_TOKENS_CEILING, Math.max(input.maxOutputTokens, minTokens));
+    const deadlineMs = Math.max(0, deadlineAt - Date.now());
     if (deadlineMs <= 0) throw new AgentAdapterError('deadline', 'Provider operation timed out.', true);
     const packets: PacketItem[] = [];
     const searchContext = options.searchContext;
@@ -4107,7 +4111,7 @@ export class CopilotSdkRuntime {
       apiKey: options.apiKey,
       minOutputTokens: maxTokens,
       deadlineMs,
-      deadlineAt: input.outputCorrection?.deadlineAt,
+      deadlineAt,
       ...((input.operation === 'proposeProbe' || input.operation === 'observe')
         ? { reasoningEffort: 'low' as const }
         : {}),

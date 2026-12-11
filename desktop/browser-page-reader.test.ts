@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   EmbeddedResearchBrowser, readBrowserPage, RESEARCH_BROWSER_VIEWPORT, type ResearchBrowserStatus,
 } from './browser-page-reader';
-import { fetchPublicWebPage, type BrowserPageReader } from './web-fetch';
+import { fetchPublicWebPage, WEB_FETCH_TIMEOUT_MS, type BrowserPageReader } from './web-fetch';
 
 type BeforeRequest = NonNullable<Parameters<WebRequest['onBeforeRequest']>[0]>;
 type HeadersReceived = NonNullable<Parameters<WebRequest['onHeadersReceived']>[0]>;
@@ -287,6 +287,24 @@ describe('isolated research browser', () => {
     })).rejects.toMatchObject({ code: 'timeout' });
     expect(loadedPage).not.toHaveBeenCalled();
     expect(closePage).not.toHaveBeenCalled();
+  });
+
+  it('expires each browser read at the default 12-second deadline', async () => {
+    vi.useFakeTimers();
+    const read = reader(new URL(startUrl), {
+      maxLength: 100,
+      signal: new AbortController().signal,
+    });
+    const result = expect(read).rejects.toMatchObject({ code: 'timeout' });
+    try {
+      await vi.waitFor(() => expect(loadedPage).toHaveBeenCalledOnce());
+      await vi.advanceTimersByTimeAsync(WEB_FETCH_TIMEOUT_MS - 1);
+      expect(closePage).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await result;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('serializes complete reads so an earlier view cannot be overwritten', async () => {

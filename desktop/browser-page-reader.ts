@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { BrowserWindow, WebContentsView } from 'electron';
 import {
   abortError, checkWebRedirect, checkWebResponse, headerValue, MAX_WEB_REDIRECTS,
-  normalizePublicWebUrl, PublicFetchError, raceWithSignal, resolvePublicAddress, webContentType,
+  normalizePublicWebUrl, PublicFetchError, raceWithSignal, resolvePublicAddress, WEB_FETCH_TIMEOUT_MS, webContentType,
   type BrowserPageReader, type PublicPageResult,
 } from './web-fetch';
 
@@ -310,7 +310,7 @@ export class EmbeddedResearchBrowser {
     if (options.signal.aborted) throw abortError(options.signal);
     this.assertSetupScope(scope);
     // The deadline starts when the read is queued, so queued reads cannot add up past one deadline.
-    const deadline = (options.deadlineMs && options.deadlineMs > 0 ? options.deadlineMs : 12_000)
+    const deadline = (options.deadlineMs && options.deadlineMs > 0 ? options.deadlineMs : WEB_FETCH_TIMEOUT_MS)
       - (Date.now() - queuedAt);
     if (deadline <= 0) throw new PublicFetchError('timeout');
     url = normalizePublicWebUrl(url.href);

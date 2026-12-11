@@ -278,6 +278,7 @@ describe('editable agent assets', () => {
       expect(status.revision).toBe(bundle.revision);
       expect(status.operations?.proposeProbe.agent).toBe('interviewer');
       expect(status.operations?.observe.agent).toBe('coach');
+      expect(status.operations?.research.deadlineMs).toBe(600_000);
       for (const [relativePath, expectedHash] of Object.entries(upstreamHashes)) {
         const source = await readFile(
           path.join(defaultRoot, 'finishing-skills', ...relativePath.split('/')),

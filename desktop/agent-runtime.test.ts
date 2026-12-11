@@ -4,7 +4,7 @@ import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { AgentAdapterError, type PracticeQuestion, type ResponsesAdapter, type ResponsesRequest, type SubmittedTurn } from '@agent-core';
-import { AgentAssetStore } from './agent-assets';
+import { AgentAssetStore, OPERATION_DEADLINES } from './agent-assets';
 import { AgentRuntime } from './agent-runtime';
 import { createFixtureAgentAdapters, createFixtureResponsesAdapter } from './fixture-responses';
 import { createActivityRecorder } from './activity';
@@ -462,6 +462,37 @@ describe('agent runtime acceptance', () => {
       expect(researchCalls).toBe(4);
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('lets setup research continue beyond the former 150-second deadline', async () => {
+    let startResearch!: () => void;
+    let releaseResearch!: () => void;
+    const started = new Promise<void>((resolve) => { startResearch = resolve; });
+    const gate = new Promise<void>((resolve) => { releaseResearch = resolve; });
+    const harness = await setupResearchRuntime('long-budget', async () => {
+      startResearch();
+      await gate;
+    });
+    vi.useFakeTimers();
+    let outcome: 'resolved' | unknown;
+    const research = harness.runtime.prewarmSetupResearch(
+      setupResearchRequest('start-long-budget', 'setup-long-budget'),
+      harness.adapters,
+    ).then(() => { outcome = 'resolved'; }, (error) => { outcome = error; });
+    try {
+      await started;
+      expect(OPERATION_DEADLINES.research).toBe(600_000);
+      await vi.advanceTimersByTimeAsync(150_001);
+      expect(outcome).toBeUndefined();
+      releaseResearch();
+      await research;
+      expect(outcome).toBe('resolved');
+    } finally {
+      releaseResearch();
+      await research;
+      vi.useRealTimers();
+      await rm(harness.root, { recursive: true, force: true });
     }
   });
 

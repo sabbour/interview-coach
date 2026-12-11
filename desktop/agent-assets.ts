@@ -47,7 +47,7 @@ const FINISHING_SOURCES = {
 const DEFAULT_LEDGER = '.defaults.json';
 
 export const OPERATION_DEADLINES: Record<AgentOperation, number> = {
-  research: 150_000,
+  research: 600_000,
   prepare: 90_000,
   proposeProbe: 20_000,
   observe: 30_000,
