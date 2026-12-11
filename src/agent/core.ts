@@ -52,6 +52,8 @@ const MAX_CANDIDATE_CHARACTERS = 10 * 250_000;
 const MAX_QUESTIONS = 20;
 const MAX_MODEL_INPUT_CHARACTERS = 60_000;
 const MAX_MODEL_OUTPUT_CHARACTERS = 100_000;
+const PREPARE_CLAIM_GROUPS = ["employerClaims", "frameworkClaims", "suppliedClaims"] as const;
+const MIN_PREPARE_QUOTE_CHARACTERS = 160;
 
 function normalizedQuestionText(text: string) {
   return text.trim().replace(/\s+/g, " ").toLocaleLowerCase("en-US");
@@ -343,7 +345,7 @@ export function createAgent(
       bundleRevision: bundle.revision,
       evidenceRevision: input.evidenceRevision,
     };
-    const modelInput = {
+    let modelInput = {
       role: input.role,
       ...(input.company?.trim() && bundle.schemas["prepare.input"].properties?.company
         ? { company: input.company.trim() }
@@ -357,6 +359,15 @@ export function createAgent(
         ? { previousQuestions: previousQuestions.map(({ id, text }) => ({ id, text })) }
         : {}),
     };
+    try {
+      modelInput = JSON.parse(JSON.stringify(modelInput)) as typeof modelInput;
+    } catch {
+      return failure("invalid_input", "Model input must contain bounded JSON data.");
+    }
+    // Validate before compaction so dropping claims cannot hide invalid input.
+    const inputIssue = validateJsonValue(modelInput, bundle.schemas[bundle.manifest.operations.prepare.inputSchema]);
+    if (inputIssue) return failure("invalid_input", inputIssue);
+    boundPreparationBrief(modelInput);
     const model = await callModel("prepare", modelInput, correlation);
     if (!model.ok) return model;
 
@@ -365,12 +376,8 @@ export function createAgent(
     if (!Array.isArray(questions) || questions.length !== input.questionCount) {
       return failure("invalid_output", "The question count does not match the requested plan.");
     }
-    const claimIds = new Set([
-      ...input.brief.employerClaims.map((claim) => claim.id),
-      ...(input.brief.frameworkClaims ?? []).map((claim) => claim.id),
-      ...input.brief.suppliedClaims.map((claim) => claim.id),
-    ]);
-    const competencies = new Set(input.brief.competencies.map((item) => item.name));
+    const claimIds = new Set(PREPARE_CLAIM_GROUPS.flatMap((key) => modelInput.brief[key]?.map(({ id }) => id) ?? []));
+    const competencies = new Set(modelInput.brief.competencies.map((item) => item.name));
     const questionIds = new Set<string>();
     const questionTexts = new Set<string>();
     const anchorIds = new Set<string>();
@@ -1248,6 +1255,65 @@ function validateBriefShape(brief: RoleBrief): string | undefined {
     }
   }
   return undefined;
+}
+
+function boundPreparationBrief(input: { brief: RoleBrief }): void {
+  const { brief } = input;
+  const original = { ...brief };
+  const cited = new Set(brief.competencies.flatMap(({ claimIds }) => claimIds));
+  const claims = PREPARE_CLAIM_GROUPS.flatMap((key) => (brief[key] ?? []).map((claim) => ({ key, claim })));
+  const priority = ({ key, claim }: (typeof claims)[number]) => {
+    if (cited.has(claim.id)) return 0;
+    if (key !== "suppliedClaims" || claim.packetKind === "target_role"
+      || (claim.packetKind === "stage_prep"
+        && (claim.packetField === "answer_method" || claim.packetField === "evaluation_signal" || claim.packetField === "trap"))) return 1;
+    return 2;
+  };
+  const seen = new Map<string, string>();
+  const aliases = new Map<string, string>();
+  const lowestFirst = claims.sort((a, b) => priority(a) - priority(b)).filter(({ claim }) => {
+    const pair = JSON.stringify([claim.sourceId, claim.quote]);
+    const kept = seen.get(pair);
+    if (kept !== undefined) {
+      aliases.set(claim.id, kept);
+      return false;
+    }
+    seen.set(pair, claim.id);
+    return true;
+  }).reverse();
+  const omitted = new Set(aliases.keys());
+  const refreshBrief = () => {
+    for (const key of PREPARE_CLAIM_GROUPS) {
+      if (original[key]) brief[key] = original[key].filter(({ id }) => !omitted.has(id));
+    }
+    brief.competencies = original.competencies.map((competency) => ({
+      ...competency,
+      claimIds: [...new Set(competency.claimIds.map((id) => aliases.get(id) ?? id))]
+        .filter((id) => !omitted.has(id)),
+    }));
+    if (omitted.size === claims.length) {
+      brief.sourceStatus = brief.generalSuggestions.length ? "general_only" : "missing_sources";
+    }
+  };
+  if (omitted.size) refreshBrief();
+
+  let excess = JSON.stringify(input).length - MAX_MODEL_INPUT_CHARACTERS;
+  for (const { claim } of lowestFirst) {
+    if (excess <= 0) return;
+    if (claim.quote.length <= MIN_PREPARE_QUOTE_CHARACTERS) continue;
+    const quote = claim.quote.slice(0, Math.max(MIN_PREPARE_QUOTE_CHARACTERS, claim.quote.length - excess))
+      .replace(/[\uD800-\uDBFF]$/, "").trimEnd();
+    if (!quote) continue;
+    excess += JSON.stringify(quote).length - JSON.stringify(claim.quote).length;
+    claim.quote = quote;
+  }
+  for (const { claim } of lowestFirst) {
+    if (excess <= 0) return;
+    omitted.add(claim.id);
+    refreshBrief();
+    // ponytail: remeasure after each drop; track field sizes if claim limits grow.
+    excess = JSON.stringify(input).length - MAX_MODEL_INPUT_CHARACTERS;
+  }
 }
 
 function snapshotTurn(

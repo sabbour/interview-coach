@@ -9,7 +9,9 @@ import type {
   CoachingReview,
   ObserveResult,
   PracticeQuestion,
+  QuestionPreparationInput,
   ResponsesRequest,
+  RoleBrief,
   SourceExcerpt,
   SubmittedTurn,
 } from "../index.ts";
@@ -295,6 +297,82 @@ test("preparation accepts a legacy saved brief without framework claims", async 
   });
   assert.ok(prepared.ok);
   assert.equal(Object.hasOwn(JSON.parse(fixture.requests[1].input).brief, "frameworkClaims"), false);
+});
+
+test("preparation bounds large briefs with and without previous questions", async () => {
+  const suppliedClaims: RoleBrief["suppliedClaims"][number][] = Array.from({ length: 60 }, (_, index) => ({
+    id: `packet-${index}`,
+    text: `Synthetic finding ${index}. `.padEnd(300, "x"),
+    sourceId: "packet-source",
+    quote: `Excerpt "${index}"\n`.padEnd(600, "q"),
+    packetKind: "candidate_experience",
+    packetField: "project",
+  }));
+  const [guidance, role, cited] = suppliedClaims.slice(-3);
+  Object.assign(guidance, { packetKind: "stage_prep", packetField: "answer_method" });
+  Object.assign(role, { packetKind: "target_role", packetField: "responsibility" });
+  Object.assign(cited, { packetKind: "stage_prep", packetField: "focus_area" });
+  suppliedClaims[0].quote = cited.quote;
+  const brief = {
+    ...researchOutput,
+    suppliedClaims,
+    competencies: [{ ...researchOutput.competencies[0], claimIds: [cited.id] }],
+  };
+  const original = structuredClone(brief);
+  const question = { ...planOutput.questions[0], claimIds: [cited.id] };
+  const fixture = await harness({ replies: { prepare: { questions: [question] } } });
+  const input: QuestionPreparationInput = {
+    interviewId: "interview-1",
+    requestId: "prepare-large",
+    evidenceRevision: "sha256:evidence",
+    role: "Backend engineer",
+    interviewType: "technical",
+    level: "Senior",
+    questionCount: 1,
+    brief,
+  };
+
+  assert.ok(JSON.stringify(brief).length > 60_000);
+  assert.ok((await fixture.agent.interviewer.prepare(input)).ok);
+  assert.equal(fixture.requests.length, 1);
+  const setupRequest = fixture.requests[0].input;
+  assert.ok(setupRequest.length <= 60_000);
+  const setupBrief: RoleBrief = JSON.parse(setupRequest).brief;
+  assert.equal(setupBrief.suppliedClaims.length, 59);
+  assert.ok(!setupBrief.suppliedClaims.some(({ id }) => id === suppliedClaims[0].id));
+  assert.deepEqual(setupBrief.competencies, brief.competencies);
+  assert.deepEqual(setupBrief.suppliedClaims.slice(-3), [guidance, role, cited]);
+  assert.ok(setupBrief.suppliedClaims.some(({ quote }) => quote.length < 600));
+  for (const { id, quote } of setupBrief.suppliedClaims) {
+    assert.ok(quote && suppliedClaims.find((claim) => claim.id === id)?.quote.startsWith(quote));
+  }
+
+  const prefetch = {
+    ...input,
+    requestId: "prefetch-large",
+    brief: { ...brief, suppliedClaims: suppliedClaims.slice(3) },
+    previousQuestions: Array.from({ length: 40 }, (_, index) => ({
+      id: `past-${index}`,
+      text: `Past question ${index}? `.padEnd(1_100, "h"),
+    })),
+  };
+  assert.ok(JSON.stringify(prefetch.brief).length < 60_000);
+  assert.ok((await fixture.agent.interviewer.prepare(prefetch)).ok);
+  assert.equal(fixture.requests.length, 2);
+  const prefetchRequest = fixture.requests[1].input;
+  assert.ok(prefetchRequest.length <= 60_000);
+  const sent = JSON.parse(prefetchRequest) as QuestionPreparationInput;
+  assert.deepEqual(sent.previousQuestions, prefetch.previousQuestions);
+  assert.deepEqual(sent.brief.competencies, brief.competencies);
+  assert.deepEqual(sent.brief.suppliedClaims.slice(-3).map(({ id }) => id), [guidance.id, role.id, cited.id]);
+  const omitted = prefetch.brief.suppliedClaims.find(({ id }) => !sent.brief.suppliedClaims.some((claim) => claim.id === id));
+  assert.ok(omitted);
+  question.claimIds = [omitted.id];
+  const rejected = await fixture.agent.interviewer.prepare({ ...prefetch, requestId: "prefetch-omitted" });
+  assert.equal(fixture.requests.length, 3);
+  assert.ok(!rejected.ok);
+  assert.equal(rejected.error.code, "invalid_output");
+  assert.deepEqual(brief, original);
 });
 
 test("preparation accepts a question based on a public framework, separate from employer claims", async () => {

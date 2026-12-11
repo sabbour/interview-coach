@@ -342,6 +342,11 @@ describe('synthetic cloud connection tests', () => {
       .toBe('Foundry rate-limited the request. Wait a moment, then select Start practice again.');
     expect(prepareFailureMessage(new AgentAdapterError('deadline', 'private-secret', true)))
       .toBe('Interview preparation timed out. Select Start practice to try again.');
+    expect(prepareFailureMessage(new AgentAdapterError(
+      'invalid_input',
+      'Model input exceeds the request size limit.',
+      false,
+    ))).toBe('The researched interview plan is too large to prepare. Remove a packet or shorten the setup details, then try again.');
     expect(prepareFailureMessage(new AgentAdapterError('invalid_output', 'private-secret', false)))
       .toBe('Foundry returned an incomplete interview plan. Select Start practice to try again.');
     expect(prepareFailureMessage(new AgentAdapterError('provider_unavailable', 'Foundry output token budget was exhausted.', true)))
