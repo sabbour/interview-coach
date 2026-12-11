@@ -63,7 +63,7 @@ import {
   pendingSetupActivitySteps,
   recordLocalActivity,
 } from './activity-trace';
-import { SetupSourceSummaryRows } from './setup-source-summary';
+import { SetupSourceSummaryRows, type PacketSourceStatus } from './setup-source-summary';
 import { WindowControls } from './WindowControls';
 import { isFoundryReady } from './provider-readiness';
 import { composerEnterAction, insertComposerNewline } from './composer-keyboard';
@@ -183,6 +183,7 @@ type SetupTurn = ProviderSetupMessage & {
   requestId?: string;
   turnIndex?: number;
   sources?: SetupSourceSummary;
+  packetSources?: PacketSourceStatus[];
   planRole?: string;
   planInterviewType?: string;
   attachments?: string[];
@@ -332,32 +333,66 @@ function companyFromText(value: string, role = '', urls: readonly string[] = [])
   return 'Not specified';
 }
 
-export function buildPacketExcerpts(packets: readonly Packet[], maxTotalChars: number): SetupExcerpt[] {
+async function packetContentHash(bytes: ArrayBuffer) {
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export async function buildPacketExcerpts(packets: readonly Packet[], maxTotalChars: number) {
   const excerpts: SetupExcerpt[] = [];
-  const includedPackets = packets.slice(0, MAX_SETUP_PACKETS);
-  let remaining = maxTotalChars;
-  for (let index = 0; index < includedPackets.length
-    && excerpts.length < MAX_SETUP_PACKET_CHUNKS && remaining > 0; index += 1) {
-    const item = includedPackets[index];
-    if (!item.text.trim()) continue;
-    const raw = item.text;
-    const baseId = `packet-${index + 1}`;
-    let offset = 0;
-    let part = 1;
-    while (offset < raw.length && excerpts.length < MAX_SETUP_PACKET_CHUNKS && remaining > 0) {
-      const sliceLength = Math.min(12_000, remaining, raw.length - offset);
-      const slice = raw.slice(offset, offset + sliceLength);
+  const packetSources: PacketSourceStatus[] = [];
+  const included: { text: string; source: PacketSourceStatus; id: string }[] = [];
+  const seen = new Set<string>();
+  for (const [index, packet] of packets.entries()) {
+    const source: PacketSourceStatus = {
+      name: packet.name,
+      includedChars: 0,
+      omittedChars: packet.text.length,
+      extractionTruncated: packet.extractionTruncated,
+    };
+    packetSources.push(source);
+    if (!packet.text.trim()) {
+      source.omission = 'empty';
+      continue;
+    }
+    const hash = packet.contentHash ?? await packetContentHash(await packet.file.arrayBuffer());
+    if (seen.has(hash)) {
+      source.omission = 'duplicate';
+      continue;
+    }
+    seen.add(hash);
+    if (included.length >= MAX_SETUP_PACKETS) {
+      source.omission = 'packet_limit';
+      continue;
+    }
+    included.push({ text: packet.text, source, id: `packet-${index + 1}` });
+  }
+  let remaining = Math.min(24_000, maxTotalChars);
+  let pending = included;
+  while (remaining > 0 && pending.length > 0) {
+    const share = Math.floor(remaining / pending.length);
+    const extra = remaining % pending.length;
+    for (const [index, { source }] of pending.entries()) {
+      const count = Math.min(share + Number(index < extra), source.omittedChars);
+      source.includedChars += count;
+      source.omittedChars -= count;
+      remaining -= count;
+    }
+    pending = pending.filter(({ source }) => source.omittedChars > 0);
+  }
+  for (const { text, source, id } of included) {
+    const count = source.includedChars;
+    if (!count) source.omission = 'budget';
+    const selected = text.slice(0, count).trim() ? text.slice(0, count) : text.trimStart().slice(0, count);
+    for (let offset = 0; offset < selected.length && excerpts.length < MAX_SETUP_PACKET_CHUNKS; offset += 12_000) {
       excerpts.push({
-        id: part === 1 ? baseId : `${baseId}-part-${part}`,
-        name: item.name.slice(0, 200),
-        text: slice,
+        id: offset === 0 ? id : `${id}-part-${offset / 12_000 + 1}`,
+        name: source.name.slice(0, 200),
+        text: selected.slice(offset, offset + 12_000),
       });
-      remaining -= slice.length;
-      part += 1;
-      offset += sliceLength;
     }
   }
-  return excerpts;
+  return { excerpts, packetSources };
 }
 
 function cleanDesktopErrorMessage(error: unknown): string | null {
@@ -896,7 +931,7 @@ function App() {
   ): Promise<PrepareReply> => {
     if (!window.interviewCoach) throw new Error('Desktop bridge is unavailable.');
     const urls = urlsFromText(brief);
-    const packetExcerpts = buildPacketExcerpts(
+    const { excerpts: packetExcerpts } = await buildPacketExcerpts(
       selectedPacket,
       urls.length > 0 ? 16_000 : 24_000,
     );
@@ -2448,7 +2483,8 @@ function App() {
           continue;
         }
         try {
-          const bytes = new Uint8Array(await file.arrayBuffer());
+          const buffer = await file.arrayBuffer();
+          const bytes = new Uint8Array(buffer);
           const extracted = await window.interviewCoach.interview.extractPacket({
             name: file.name,
             bytes,
@@ -2463,6 +2499,8 @@ function App() {
             name: file.name,
             text: extracted.text,
             file,
+            contentHash: await packetContentHash(buffer),
+            extractionTruncated: extracted.truncated,
           });
         } catch {
           if (generation !== setupChatGeneration.current) return;
@@ -2639,7 +2677,8 @@ function App() {
       const urls = urlsFromText(userText);
       const company = companyFromText(userText, '', urls);
       setupCompanyRef.current = company;
-      const excerpts = buildPacketExcerpts(activePackets, urls.length > 0 ? 16_000 : 24_000);
+      const { excerpts, packetSources } = await buildPacketExcerpts(activePackets, urls.length > 0 ? 16_000 : 24_000);
+      if (generation !== setupChatGeneration.current) return;
       const reply = await window.interviewCoach.interview.setup({
         requestId,
         conversationId: setupConversationIdRef.current,
@@ -2664,6 +2703,7 @@ function App() {
         requestId,
         turnIndex,
         ...(reply.sources ? { sources: reply.sources } : {}),
+        packetSources,
         ...(reply.kind === 'plan'
           ? { planRole: reply.role, planInterviewType: reply.interviewType }
           : {}),
@@ -4273,7 +4313,7 @@ function App() {
                           <span className="setup-plan-tag">Interview type: {message.planInterviewType}</span>
                         </div>
                       )}
-                      {message.sources && <SetupSourceSummaryRows sources={message.sources} />}
+                      <SetupSourceSummaryRows sources={message.sources} packets={message.packetSources} />
                       {inlineSetupActions
                         && index === setupMessages.length - 1
                         && message.role === 'assistant'

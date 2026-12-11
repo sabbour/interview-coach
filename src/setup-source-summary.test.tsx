@@ -21,4 +21,15 @@ describe('Setup source summary', () => {
     expect(markup).not.toContain('Read ');
     expect(markup).not.toContain('Cannot read ');
   });
+
+  it('shows included and omitted text, duplicate names, and the packet limit', () => {
+    const markup = renderToStaticMarkup(<SetupSourceSummaryRows packets={[
+      { name: 'Resume.txt', includedChars: 100, omittedChars: 20, extractionTruncated: true },
+      { name: 'Copy.txt', includedChars: 0, omittedChars: 120, omission: 'duplicate' },
+      { name: 'Extra.txt', includedChars: 0, omittedChars: 30, omission: 'packet_limit' },
+    ]} />);
+    expect(markup).toContain('Resume.txt — 100 characters used, 20 omitted; file extraction reached its limit');
+    expect(markup).toContain('Copy.txt — omitted (duplicate file)');
+    expect(markup).toContain('Extra.txt — omitted (10-packet limit)');
+  });
 });

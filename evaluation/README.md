@@ -1,6 +1,6 @@
 # Interview Coach evaluation
 
-The runner uses the production Foundry adapter, agent runtime, assets, search, and tools. It runs each scenario in a separate runtime and output folder. Candidate answers and each judgment phase are served automatically by the configured Foundry deployment; the file protocol remains available as an explicit compatibility fallback.
+The runner uses the production Foundry adapter, agent runtime, assets, search, and tools. It runs each scenario in a separate runtime and output folder. `npm run evaluation:run` runs in Electron so Setup, research, and automatic judging can read public pages in an isolated browser. Candidate answers and each judgment phase are served automatically by the configured Foundry deployment; the file protocol remains available as an explicit compatibility fallback.
 
 The default v1 matrix has 18 synthetic cases, including five principal-level roles. The separate `focused-v1` set has two full principal Product Manager hiring-manager scenarios: Microsoft and Google. Both sets have no candidate backgrounds or preset focus topics. Company and stage fields identify the scenario only; company interview style remains judge/source evidence, not an asserted scenario fact.
 

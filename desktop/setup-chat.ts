@@ -80,14 +80,14 @@ function validSetupExcerpts(value: unknown): value is readonly SetupExcerpt[] {
   return packetNames.size <= MAX_SETUP_PACKETS && packetContent.size === packetNames.size;
 }
 
-export function groupSetupExcerpts(excerpts: readonly SetupExcerpt[]): SetupExcerpt[] {
-  const groups = new Map<string, { order: number; chunks: { part: number; text: string }[]; name: string }>();
+export function groupSetupExcerpts(excerpts: readonly SetupExcerpt[]) {
+  const groups = new Map<string, { order: number; chunks: (SetupExcerpt & { part: number })[]; name: string }>();
   excerpts.forEach((excerpt, order) => {
     const match = excerpt.id.match(/^(.*)-part-(\d+)$/);
     const packetId = match?.[1] ?? excerpt.id;
     const part = Number(match?.[2] ?? 1);
     const group = groups.get(packetId) ?? { order, chunks: [], name: excerpt.name };
-    group.chunks.push({ part, text: excerpt.text });
+    group.chunks.push({ ...excerpt, part });
     groups.set(packetId, group);
   });
   return [...groups.entries()]
@@ -97,12 +97,16 @@ export function groupSetupExcerpts(excerpts: readonly SetupExcerpt[]): SetupExce
       if (leftNumber && rightNumber) return Number(leftNumber) - Number(rightNumber);
       return left.order - right.order;
     })
-    .map(([id, group]) => ({
-      id,
-      name: group.name,
-      text: group.chunks.sort((left, right) => left.part - right.part)
-        .map(({ text: chunk }) => chunk).join(''),
-    }));
+    .map(([id, group]) => {
+      let text = '';
+      const sourceChunks = group.chunks.sort((left, right) => left.part - right.part)
+        .map((chunk) => {
+          const start = text.length;
+          text += chunk.text;
+          return { sourceId: chunk.id, start, end: text.length };
+        });
+      return { id, name: group.name, text, sourceChunks };
+    });
 }
 
 function validSetupSourceList(value: unknown, requireCleanDisplay = false): value is string[] {

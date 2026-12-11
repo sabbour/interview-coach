@@ -130,6 +130,10 @@ Activity traces show live Setup, Call, Ask Coach, and Review steps. They show st
 
 Sending a setup message sends the conversation text to the configured Foundry Responses endpoint. Link credentials, queries, and fragments are removed from setup requests. When a setup plan names a role, setup researches that role and can read the attached packet text. Review the plan and select **Start practice** to begin; send another message to change it. **Start practice** uses that research again when the company, role, interview type, links, packets, endpoint, and deployment are the same. When one of them changes, or when the setup research fails, **Start practice** researches the role again. Question preparation then uses the researched brief and packet files without another web search.
 
+The research window opens public pages, reads their rendered text, and closes automatically. PDF and supported file downloads use the bounded file reader. A site that returns HTTP 403 stays unreadable.
+
+Setup shares the text budget across up to ten distinct packets in selection order. The source summary shows how much text Setup used and which packets it omitted.
+
 The Foundry connection test sends one synthetic request with a 1,024-token response budget and retries once on an empty completed reply. A passing test confirms endpoint and deployment access. Setup puts its JSON reply contract in the system instructions and omits `text.format`. The app parses the JSON and validates each reply before use. Setup uses 8,192 response tokens, and interview skill requests use at least 4,096 response tokens. Failed setup requests keep the message for **Retry**.
 
 Setup input messages include `type: "message"`, as required by the [Foundry Responses REST reference](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/responses#openaieasyinputmessage).

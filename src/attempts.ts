@@ -10,6 +10,8 @@ export type Packet = {
   name: string;
   text: string;
   file: File;
+  contentHash?: string;
+  extractionTruncated?: boolean;
 };
 
 export type AnswerResult = {

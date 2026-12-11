@@ -65,6 +65,7 @@ import {
   type EvaluationProtocol,
 } from './protocol';
 import { AutomaticFoundryResponder } from './automatic-protocol';
+import type { BrowserPageReader } from '../web-fetch';
 import {
   ConnectionKeyManager,
   requireConnectionKey,
@@ -99,6 +100,7 @@ export type EvaluationRunOptions = {
   resume?: boolean;
   credentials: EvaluationCredentials;
   secretValues?: readonly string[];
+  readBrowserPage?: BrowserPageReader;
 };
 
 export type EvaluationFailure = {
@@ -1387,6 +1389,7 @@ async function createScenarioRuntime(
     assetRoot: assetProfile,
     packaged: false,
     resourcesPath: options.repositoryRoot,
+    readBrowserPage: options.readBrowserPage,
     setupFailureLog: (entry) => {
       const safeEntry = { ...entry, scenarioId: state.scenario.id };
       appendSetupFailure(safeEntry);
@@ -3187,6 +3190,7 @@ export async function runEvaluation(options: EvaluationRunOptions): Promise<Eval
               apiKey: effectiveOptions.credentials.foundryKey,
               schemaDirectory: path.join(options.repositoryRoot, 'evaluation', 'schemas'),
               maxPasses: effectiveOptions.maxProtocolPasses ?? 128,
+              readBrowserPage: effectiveOptions.readBrowserPage,
             }),
           );
         return await processScenario(scenario, effectiveOptions, runDirectory, protocol);

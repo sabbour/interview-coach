@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import {
   createPublicWebFetchTool,
   fetchPublicWebPage,
@@ -6,6 +7,7 @@ import {
   PublicFetchError,
   WEB_FETCH_ACCEPT,
   WEB_FETCH_USER_AGENT,
+  type BrowserPageReader,
   type PublicFetchDependencies,
   type PublicFetchRequest,
   type PublicFetchResponse,
@@ -34,7 +36,11 @@ function dependencies(
   ],
   extra: Partial<PublicFetchDependencies> = {},
 ): PublicFetchDependencies {
-  return { request, resolveHost, ...extra };
+  return {
+    request, resolveHost,
+    readBrowserPage: async (url) => ({ kind: 'file', url: url.href, contentType: '', redirects: 0 }),
+    ...extra,
+  };
 }
 
 describe('app-owned public web fetch', () => {
@@ -47,9 +53,7 @@ describe('app-owned public web fetch', () => {
         if (request.url.hostname === 'example.test') {
           return response(302, { location: 'https://other.example/second' });
         }
-        return response(200, { 'content-type': 'text/html; charset=utf-8' }, [
-          '<html><head><title>Research guide</title></head><body><p>Useful evidence</p></body></html>',
-        ]);
+        return response(200, { 'content-type': 'text/plain; charset=utf-8' }, ['Useful evidence']);
       },
       async (hostname) => {
         resolved.push(hostname);
@@ -67,8 +71,8 @@ describe('app-owned public web fetch', () => {
     expect(result).toMatchObject({
       requestedUrl: 'https://example.test/first',
       url: 'https://other.example/second',
-      title: 'Research guide',
-      contentType: 'text/html',
+      title: 'other.example',
+      contentType: 'text/plain',
       text: 'Useful evidence',
       truncated: false,
     });
@@ -93,15 +97,22 @@ describe('app-owned public web fetch', () => {
     ))).rejects.toMatchObject({ code });
   });
 
-  it('bounds text extraction for malformed HTML without a closing tag', async () => {
-    const malformed = `${' '.repeat(80_000)}${'<head>'.repeat(8_000)}`;
-    const result = await fetchPublicWebPage(
-      'https://example.test/malformed',
-      {},
-      dependencies(async () => response(200, { 'content-type': 'text/html' }, [malformed])),
-    );
-
-    expect(result.text).toBe('');
+  it('reads rendered content with the browser and never requests ordinary HTML through Node', async () => {
+    const request = vi.fn();
+    const readBrowserPage = vi.fn<BrowserPageReader>(async (url) => ({
+      kind: 'page', url: `${url.origin}/final`, contentType: 'text/html', redirects: 1,
+      title: 'Rendered job', text: 'Rendered role details', truncated: false,
+    }));
+    await expect(fetchPublicWebPage('https://example.test/root', { maxLength: 8 }, {
+      request, readBrowserPage,
+    })).resolves.toMatchObject({
+      url: 'https://example.test/final', retrievalMethod: 'browser', text: 'Rendered', truncated: true,
+    });
+    expect(readBrowserPage).toHaveBeenCalledOnce();
+    expect(request).not.toHaveBeenCalled();
+    await expect(fetchPublicWebPage('https://example.test/root', {}, { request }))
+      .rejects.toMatchObject({ code: 'browser_unavailable' });
+    expect(request).not.toHaveBeenCalled();
   });
 
   it('returns a distinct timeout code when a request does not complete', async () => {
@@ -218,6 +229,7 @@ describe('app-owned public web fetch', () => {
     );
     expect(WEB_FETCH_ACCEPT).toContain('application/pdf');
     expect(seen.map(({ headers }) => headers.Accept)).toEqual([WEB_FETCH_ACCEPT, WEB_FETCH_ACCEPT]);
+    expect(seen[0]?.headers['Accept-Encoding']).toBe('gzip, deflate, br');
     expect(Object.keys(seen[1]!.headers).some((key) => /authorization|cookie/i.test(key))).toBe(false);
     expect(result).toEqual({
       requestedUrl: 'https://school.example/start',
@@ -226,6 +238,7 @@ describe('app-owned public web fetch', () => {
       contentType: 'application/pdf',
       text: 'Teacher interview answers\n\nClassroom management examples',
       truncated: false,
+      retrievalMethod: 'direct',
     });
 
     await expect(fetchPublicWebPage(
@@ -243,8 +256,9 @@ describe('app-owned public web fetch', () => {
   it.each([
     ['image/png', undefined, 'unsupported_content_type'],
     ['application/octet-stream', undefined, 'unsupported_content_type'],
-    ['text/html', 'gzip', 'unsupported_content_encoding'],
-    ['application/pdf', 'identity, br', 'unsupported_content_encoding'],
+    ['text/html', 'gzip', 'unsupported_content_type'],
+    ['application/pdf', 'zip', 'unsupported_content_encoding'],
+    ['application/pdf', 'identity, br', 'invalid_content_encoding'],
   ] as const)('rejects %s with encoding %s as %s without parsing it', async (contentType, encoding, code) => {
     const openPdfTask = vi.fn<PdfTaskOpener>();
     await expect(fetchPublicWebPage('https://example.test/file', {}, dependencies(
@@ -256,6 +270,47 @@ describe('app-owned public web fetch', () => {
       { openPdfTask },
     ))).rejects.toMatchObject({ code });
     expect(openPdfTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['gzip', gzipSync],
+    ['deflate', deflateSync],
+    ['br', brotliCompressSync],
+    ['gzip, br', (bytes: Buffer) => brotliCompressSync(gzipSync(bytes))],
+  ] as const)('decodes %s in the direct PDF handoff', async (encoding, compress) => {
+    const request = vi.fn(async (_input: PublicFetchRequest) => response(200, {
+      'content-type': 'application/pdf', 'content-encoding': encoding,
+    }, [compress(Buffer.from(buildMinimalPdf(['Public PDF text'])))]));
+    await expect(fetchPublicWebPage('https://school.example/start', {}, dependencies(
+      request, undefined, {
+        readBrowserPage: async () => ({
+          kind: 'file', url: 'https://school.example/download', contentType: 'application/pdf', redirects: 1,
+        }),
+      },
+    ))).resolves.toMatchObject({ retrievalMethod: 'direct', text: 'Public PDF text' });
+    expect(request.mock.calls).toHaveLength(1);
+    expect(request.mock.calls[0][0].url.pathname).toBe('/download');
+  });
+
+  it('bounds both compressed and decompressed file bytes', async () => {
+    const bytes = gzipSync(Buffer.from('a'.repeat(1_000)));
+    const request = async () => response(200, {
+      'content-type': 'text/plain', 'content-encoding': 'gzip',
+    }, [bytes]);
+    for (const maxBodyBytes of [bytes.length - 1, bytes.length]) {
+      await expect(fetchPublicWebPage('https://example.test/file', {}, dependencies(
+        request, undefined, { maxBodyBytes },
+      ))).rejects.toMatchObject({ code: 'body_too_large' });
+    }
+  });
+
+  it('does not retry a browser 403 through Node', async () => {
+    const request = vi.fn();
+    await expect(fetchPublicWebPage('https://example.test/denied', {}, {
+      request,
+      readBrowserPage: async () => { throw new PublicFetchError('http_403'); },
+    })).rejects.toMatchObject({ code: 'http_403' });
+    expect(request).not.toHaveBeenCalled();
   });
 
   it('reports a PDF response without a PDF header as unreadable', async () => {
@@ -302,6 +357,7 @@ describe('app-owned public web fetch', () => {
         contentType: 'text/plain',
         text: 'Evidence remains usable.',
         truncated: false,
+        retrievalMethod: 'browser' as const,
       };
     });
     const tool = createPublicWebFetchTool({

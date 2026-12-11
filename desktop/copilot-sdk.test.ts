@@ -273,29 +273,42 @@ describe('Copilot SDK helpers and transport invariants', () => {
     }
   });
 
-  it('uses the materialized filename in the research packet manifest', async () => {
+  it('lists and materializes one file for each research packet, preserving split quote sources', async () => {
     const userDataPath = path.resolve('desktop', `.test-research-packet-path-${randomUUID()}`);
-    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const readBrowserPage = vi.fn<import('./web-fetch').BrowserPageReader>(async (url) => ({
+      kind: 'page', url: url.href, contentType: 'text/html', title: 'Role', text: 'Public role details.',
+      truncated: false, redirects: 0,
+    }));
+    const runtime = new CopilotSdkRuntime({ userDataPath, readBrowserPage });
     const internals = runtime as unknown as {
       ensureClient: () => Promise<unknown>;
       runResearchWithTools: (request: never, options: never) => Promise<unknown>;
     };
-    let packetText = '';
-    let packetPath = '';
+    let packets: { path: string; sourceChunks?: unknown }[] = [];
+    let contents: string[] = [];
+    let fetchResult: unknown;
+    let config: SessionConfig;
     const session = {
       on: () => () => {},
       disconnect: vi.fn(async () => {}),
       sendAndWait: vi.fn(async ({ prompt }: { prompt: string }) => {
         const input = JSON.parse(prompt) as {
-          candidatePackets: { path: string }[];
+          candidatePackets: typeof packets;
         };
-        packetPath = input.candidatePackets[0].path;
-        packetText = await fs.readFile(packetPath, 'utf8');
+        packets = input.candidatePackets;
+        contents = await Promise.all(packets.map(({ path }) => fs.readFile(path, 'utf8')));
+        const fetchTool = config.tools?.find(({ name }) => name === 'web_fetch');
+        fetchResult = await fetchTool?.handler?.({ url: 'https://acme.example/role' }, {
+          signal: new AbortController().signal,
+        } as never);
         return { data: { content: '' } };
       }),
     };
     const client = {
-      createSession: vi.fn(async () => session),
+      createSession: vi.fn(async (options: SessionConfig) => {
+        config = options;
+        return session;
+      }),
       deleteSession: vi.fn(async () => []),
     };
     internals.ensureClient = async () => client;
@@ -305,13 +318,13 @@ describe('Copilot SDK helpers and transport invariants', () => {
         instructions: '',
         publicContext: { company: 'Acme', role: 'Platform Engineer' },
         interviewType: 'System design',
-        privateExcerpts: [{
-          id: 'packet-1',
-          label: 'Resume.pdf',
-          locator: 'Resume.pdf',
-          text: 'Private packet contents.',
-        }],
-        publicLinks: [],
+        privateExcerpts: [
+          ['packet-1', 'Resume.pdf', 'a'.repeat(12_000)],
+          ['packet-1-part-2', 'Resume.pdf', 'More resume.'],
+          ['packet-2', 'Role.txt', 'Role packet.'],
+          ['packet-3', 'Notes.md', 'Interview notes.'],
+        ].map(([id, label, text]) => ({ id, label, locator: label, text })),
+        publicLinks: ['https://acme.example/role'],
         outputSchema: { type: 'object', properties: {} },
         evidenceRevision: 'revision-1',
       } as never, {
@@ -320,9 +333,17 @@ describe('Copilot SDK helpers and transport invariants', () => {
         apiKey: 'key',
       } as never)).rejects.toThrow('Foundry returned no completed research output.');
 
-      expect(path.basename(packetPath)).toBe('1-Resume.pdf.txt');
-      expect(packetText).toBe('Private packet contents.');
-      await expect(fs.access(path.dirname(packetPath))).rejects.toThrow();
+      expect(packets.map((packet) => path.basename(packet.path))).toEqual([
+        '1-Resume.pdf.txt', '2-Role.txt.txt', '3-Notes.md.txt',
+      ]);
+      expect(contents).toEqual([`${'a'.repeat(12_000)}More resume.`, 'Role packet.', 'Interview notes.']);
+      expect(fetchResult).toMatchObject({ resultType: 'success' });
+      expect(readBrowserPage).toHaveBeenCalledOnce();
+      expect(packets[0].sourceChunks).toEqual([
+        { sourceId: 'packet-1', start: 0, end: 12_000 },
+        { sourceId: 'packet-1-part-2', start: 12_000, end: 12_012 },
+      ]);
+      await expect(fs.access(path.dirname(packets[0].path))).rejects.toThrow();
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }
@@ -644,17 +665,25 @@ describe('Copilot SDK helpers and transport invariants', () => {
 
   it('lets Setup fetch links from the user message and refuses other links', async () => {
     const userDataPath = path.resolve('desktop', `.test-setup-user-links-${randomUUID()}`);
-    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const readBrowserPage = vi.fn<import('./web-fetch').BrowserPageReader>(async (url) => ({
+      kind: 'page', url: url.href, contentType: 'text/html', title: 'Role', text: 'Role details.',
+      truncated: false, redirects: 0,
+    }));
+    const runtime = new CopilotSdkRuntime({ userDataPath, readBrowserPage });
     let sessionConfig: SessionConfig | undefined;
     const fetchResults: unknown[] = [];
-    // Private IP literals stop inside the fetcher with no network call, after the allowlist check.
-    const userUrl = 'https://127.0.0.1/hcmUI/jobs/350611?utm_medium=jobboard&utm_source=LinkedIn';
+    const excerpts = ['Resume.', 'Role packet.', 'Interview notes.']
+      .map((text, index) => ({ id: `packet-${index + 1}`, name: `Packet ${index + 1}.txt`, text }));
+    let packetText: string[] = [];
+    const userUrl = 'https://example.test/hcmUI/jobs/350611?utm_medium=jobboard&utm_source=LinkedIn';
     const session = {
       on: () => () => {},
-      sendAndWait: async () => {
+      sendAndWait: async ({ prompt }: { prompt: string }) => {
+        const { availablePackets } = JSON.parse(prompt) as { availablePackets: { path: string }[] };
+        packetText = await Promise.all(availablePackets.map(({ path }) => fs.readFile(path, 'utf8')));
         const fetchTool = sessionConfig?.tools?.find(({ name }) => name === 'web_fetch');
         if (!fetchTool?.handler) throw new Error('Missing setup fetch tool.');
-        for (const url of [userUrl, 'https://127.0.0.2/hcmUI/jobs/350611']) {
+        for (const url of [userUrl, 'https://other.example/hcmUI/jobs/350611']) {
           fetchResults.push(await fetchTool.handler({ url }, {
             sessionId: 'setup-session',
             toolCallId: `fetch-${fetchResults.length}`,
@@ -689,11 +718,14 @@ describe('Copilot SDK helpers and transport invariants', () => {
     try {
       await runtime.runSetupTurn({
         messages: [{ role: 'user', text: `Help me prepare for ${userUrl}` }],
+        excerpts,
         endpoint: 'https://resource.services.ai.azure.com/openai/v1',
         deployment: 'model',
         apiKey: 'key',
       } as never);
-      expect(fetchResults[0]).toMatchObject({ resultType: 'failure', error: 'private_network_blocked' });
+      expect(fetchResults[0]).toMatchObject({ resultType: 'success' });
+      expect(readBrowserPage).toHaveBeenCalledOnce();
+      expect(packetText).toEqual(excerpts.map(({ text }) => text));
       expect(fetchResults[1]).toMatchObject({ resultType: 'failure', error: 'source_not_allowed' });
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });

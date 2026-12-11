@@ -1,11 +1,38 @@
 import type { SetupSourceSummary } from '../desktop/setup-chat';
 
-export function SetupSourceSummaryRows({ sources }: { sources: SetupSourceSummary }) {
-  if (sources.packetNames.length === 0) return null;
+export type PacketSourceStatus = {
+  name: string;
+  includedChars: number;
+  omittedChars: number;
+  extractionTruncated?: boolean;
+  omission?: 'duplicate' | 'packet_limit' | 'empty' | 'budget';
+};
+
+const omissionLabels = {
+  duplicate: 'duplicate file',
+  packet_limit: '10-packet limit',
+  empty: 'no readable text',
+  budget: 'text limit',
+};
+
+export function SetupSourceSummaryRows({ sources, packets }: {
+  sources?: SetupSourceSummary;
+  packets?: readonly PacketSourceStatus[];
+}) {
+  if (!packets?.length && !sources?.packetNames.length) return null;
 
   return (
     <div className="setup-sources" aria-label="Setup sources">
-      {sources.packetNames.map((name) => (
+      {packets?.length ? packets.map((packet, index) => (
+        <span className="setup-source setup-source--packet" key={index}>
+          Packet: {packet.name}
+          {packet.omission
+            ? ` — omitted (${omissionLabels[packet.omission]})`
+            : ` — ${packet.includedChars.toLocaleString()} characters used${packet.omittedChars
+              ? `, ${packet.omittedChars.toLocaleString()} omitted` : ''}${packet.extractionTruncated
+              ? '; file extraction reached its limit' : ''}`}
+        </span>
+      )) : sources?.packetNames.map((name) => (
         <span className="setup-source setup-source--packet" key={`packet-${name}`}>
           Packet: {name}
         </span>

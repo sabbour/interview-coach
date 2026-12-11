@@ -82,6 +82,7 @@ import {
 } from './agent-runtime';
 import { createFixtureAgentAdapters } from './fixture-responses';
 import { CopilotSdkRuntime } from './copilot-sdk';
+import { readBrowserPage } from './browser-page-reader';
 import {
   createSetupFailureLog,
   setupHttpSummary,
@@ -2626,6 +2627,7 @@ async function initializeAgentRuntime() {
     packaged: app.isPackaged,
     resourcesPath: process.resourcesPath,
     setupFailureLog,
+    readBrowserPage: (url, options) => readBrowserPage(url, options, mainWindow),
   });
   if ((smokeMode && !verificationScreenshotsMode) || foundrySmokeMode) {
     await copilotSdkRuntime.warmup();

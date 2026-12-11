@@ -163,7 +163,7 @@ describe('setup chat contracts', () => {
       messages: [{ role: 'user', text: 'Prepare me.' }],
       excerpts,
     })).not.toThrow();
-    expect(groupSetupExcerpts(excerpts)[0]).toEqual({
+    expect(groupSetupExcerpts(excerpts)[0]).toMatchObject({
       id: 'packet-1',
       name: 'Packet 1.txt',
       text: 'firstsecond',

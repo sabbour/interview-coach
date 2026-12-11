@@ -1,6 +1,8 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
+import { promisify } from 'node:util';
+import { brotliDecompress, gunzip, inflate } from 'node:zlib';
 import { defineTool, type Tool, type ToolResultObject } from '@github/copilot-sdk';
 import { extractPdfDocumentText, PdfExtractTimeoutError, type PdfTaskOpener } from './packet-extractor';
 
@@ -11,7 +13,7 @@ export const WEB_FETCH_MAX_BODY_BYTES = 1_000_000;
 export const WEB_FETCH_MAX_PDF_BYTES = 5_000_000;
 export const WEB_FETCH_PDF_TIMEOUT_MS = 10_000;
 export const WEB_FETCH_MAX_TEXT_LENGTH = 20_000;
-const MAX_REDIRECTS = 4;
+export const MAX_WEB_REDIRECTS = 4;
 const PDF_CONTENT_TYPES = new Set(['application/pdf', 'application/x-pdf']);
 export const SEARCH_BLOCKED_HOSTS = ['glassdoor.com'] as const;
 
@@ -37,10 +39,14 @@ export type PublicFetchErrorCode =
   | 'http_404'
   | `http_${number}`
   | 'timeout'
+  | 'cancelled'
+  | 'empty_page'
+  | 'browser_unavailable'
   | 'fetch_failed'
   | 'body_too_large'
   | 'unsupported_content_type'
   | 'unsupported_content_encoding'
+  | 'invalid_content_encoding'
   | 'pdf_unreadable'
   | 'redirect_limit'
   | 'redirect_invalid'
@@ -69,6 +75,7 @@ export type PublicFetchRequest = {
   signal: AbortSignal;
 };
 export type PublicFetchDependencies = {
+  readBrowserPage?: BrowserPageReader;
   resolveHost?: (hostname: string) => Promise<readonly ResolvedAddress[]>;
   request?: (request: PublicFetchRequest) => Promise<PublicFetchResponse>;
   timeoutMs?: number;
@@ -84,7 +91,16 @@ export type PublicPageResult = {
   contentType: string;
   text: string;
   truncated: boolean;
+  retrievalMethod: 'browser' | 'direct';
 };
+
+export type BrowserPageReader = (
+  url: URL,
+  options: { maxLength: number; signal: AbortSignal; blockedRedirectHosts?: readonly string[] },
+) => Promise<{ url: string; contentType: string; redirects: number } & (
+  | { kind: 'page'; title: string; text: string; truncated: boolean }
+  | { kind: 'file' }
+)>;
 
 function inIpv4Subnet(address: string, network: string, prefix: number) {
   const toNumber = (value: string) => value.split('.')
@@ -192,11 +208,12 @@ function hostnameForLookup(url: URL) {
     : url.hostname;
 }
 
-async function resolvePublicAddress(
+export async function resolvePublicAddress(
   url: URL,
-  resolver: NonNullable<PublicFetchDependencies['resolveHost']>,
   signal: AbortSignal,
+  resolver: NonNullable<PublicFetchDependencies['resolveHost']> = defaultResolver,
 ): Promise<ResolvedAddress> {
+  if (signal.aborted) throw abortError(signal);
   const hostname = hostnameForLookup(url);
   if (isIP(hostname)) {
     if (!isPublicIpAddress(hostname)) throw new PublicFetchError('private_network_blocked');
@@ -220,14 +237,17 @@ async function resolvePublicAddress(
   return { address: selected.address, family };
 }
 
-function abortError(signal: AbortSignal) {
+export function abortError(signal: AbortSignal) {
   return signal.reason instanceof PublicFetchError
     ? signal.reason
-    : new PublicFetchError('fetch_failed');
+    : new PublicFetchError('cancelled');
 }
 
-function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(abortError(signal));
+export function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(abortError(signal));
+  }
   return new Promise((resolve, reject) => {
     const onAbort = () => {
       cleanup();
@@ -257,6 +277,7 @@ function defaultRequest(request: PublicFetchRequest): Promise<PublicFetchRespons
     const hostname = hostnameForLookup(request.url);
     const clientRequest = httpsRequest(request.url, {
       method: 'GET',
+      agent: false,
       headers: request.headers,
       servername: isIP(hostname) ? undefined : hostname,
       maxHeaderSize: 16_384,
@@ -281,12 +302,57 @@ function defaultRequest(request: PublicFetchRequest): Promise<PublicFetchRespons
   });
 }
 
-function headerValue(
+export function headerValue(
   headers: PublicFetchResponse['headers'],
   key: string,
 ) {
-  const value = headers[key];
-  return Array.isArray(value) ? value[0] ?? '' : value ?? '';
+  const value = headers[key] ?? headers[Object.keys(headers).find((name) => name.toLowerCase() === key) ?? ''];
+  return typeof value === 'string' ? value : value?.[0] ?? '';
+}
+
+export function webContentType(headers: PublicFetchResponse['headers']) {
+  return headerValue(headers, 'content-type').split(';', 1)[0].trim().toLowerCase();
+}
+
+export function checkWebRedirect(url: URL, blockedHosts?: readonly string[]) {
+  const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+  if (blockedHosts?.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`))) {
+    throw new PublicFetchError('source_not_allowed');
+  }
+}
+
+export function checkWebResponse(url: URL, status: number, redirects: number) {
+  if (status < 200 || status >= 300) throw new PublicFetchError(`http_${status}`);
+  if (redirects > 0 && ['true', '1'].includes((url.searchParams.get('error') ?? '').toLowerCase())) {
+    throw new PublicFetchError('http_404');
+  }
+}
+
+const decompressors = new Map([
+  ['gzip', promisify(gunzip)],
+  ['deflate', promisify(inflate)],
+  ['br', promisify(brotliDecompress)],
+]);
+
+async function decodeBody(response: PublicFetchResponse, limit: number, signal: AbortSignal) {
+  const encoding = response.headers['content-encoding'];
+  const encodings = (typeof encoding === 'string' ? encoding : encoding?.join(',') ?? '')
+    .toLowerCase().split(',').map((value) => value.trim()).filter((value) => value !== 'identity');
+  if (encoding !== undefined && encodings.some((value) => !decompressors.has(value))) {
+    throw new PublicFetchError('unsupported_content_encoding');
+  }
+  let body = await readBoundedBody(response, limit, signal);
+  if (encoding === undefined) return body;
+  for (const value of encodings.reverse()) {
+    try {
+      body = await raceWithSignal(decompressors.get(value)!(body, { maxOutputLength: limit }), signal);
+    } catch (error) {
+      if (signal.aborted) throw abortError(signal);
+      throw new PublicFetchError((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE'
+        ? 'body_too_large' : 'invalid_content_encoding');
+    }
+  }
+  return body;
 }
 
 function isDnsError(error: unknown) {
@@ -322,88 +388,6 @@ async function readBoundedBody(
     response.destroy?.();
     throw error;
   }
-}
-
-function decodeHtmlEntities(value: string) {
-  return value
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&apos;|&#39;/gi, "'")
-    .replace(/&#(\d+);/g, (entity, number: string) => {
-      const codePoint = Number(number);
-      return codePoint > 0 && codePoint <= 0x10ffff
-        && !(codePoint >= 0xd800 && codePoint <= 0xdfff)
-        ? String.fromCodePoint(codePoint)
-        : entity;
-    })
-    .replace(/&#x([\da-f]+);/gi, (entity, number: string) => {
-      const codePoint = Number.parseInt(number, 16);
-      return codePoint > 0 && codePoint <= 0x10ffff
-        && !(codePoint >= 0xd800 && codePoint <= 0xdfff)
-        ? String.fromCodePoint(codePoint)
-        : entity;
-    });
-}
-
-function extractHtmlTitle(html: string) {
-  const lowered = html.toLowerCase();
-  const opening = lowered.indexOf('<title');
-  if (opening < 0) return '';
-  const afterOpening = html.indexOf('>', opening + 6);
-  const closing = lowered.indexOf('</title', afterOpening + 1);
-  if (afterOpening < 0 || closing < 0) return '';
-  return htmlToText(html.slice(afterOpening + 1, closing)).slice(0, 300);
-}
-
-function htmlToText(html: string) {
-  const output: string[] = [];
-  const ignoredTags = new Set(['head', 'script', 'style', 'noscript', 'svg', 'template']);
-  const lineBreakTags = new Set([
-    'br', 'hr', 'p', 'div', 'section', 'article', 'header', 'footer',
-    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'tr', 'blockquote',
-  ]);
-  let ignoredTag: string | null = null;
-  let ignoredDepth = 0;
-  let cursor = 0;
-  while (cursor < html.length) {
-    const opening = html.indexOf('<', cursor);
-    if (opening < 0) {
-      if (ignoredTag === null) output.push(html.slice(cursor));
-      break;
-    }
-    if (ignoredTag === null) output.push(html.slice(cursor, opening));
-    if (html.startsWith('<!--', opening)) {
-      const end = html.indexOf('-->', opening + 4);
-      if (end < 0) break;
-      cursor = end + 3;
-      continue;
-    }
-    const closing = html.indexOf('>', opening + 1);
-    if (closing < 0) break;
-    const tag = html.slice(opening + 1, closing).trim();
-    const match = /^\/?\s*([a-z][\w:-]*)/i.exec(tag);
-    const name = match?.[1]?.toLowerCase() ?? '';
-    const isClosing = tag.startsWith('/');
-    if (ignoredTag !== null) {
-      if (name === ignoredTag) {
-        if (isClosing) ignoredDepth -= 1;
-        else ignoredDepth += 1;
-        if (ignoredDepth === 0) ignoredTag = null;
-      }
-    } else if (ignoredTags.has(name) && !isClosing) {
-      ignoredTag = name;
-      ignoredDepth = 1;
-    } else if (lineBreakTags.has(name)) {
-      output.push('\n');
-    } else {
-      output.push(' ');
-    }
-    cursor = closing + 1;
-  }
-  return normalizeWebText(decodeHtmlEntities(output.join('')));
 }
 
 function normalizeWebText(value: string) {
@@ -453,7 +437,6 @@ function displayUrl(rawUrl: string) {
 export async function fetchPublicWebPage(
   rawUrl: string,
   options: {
-    raw?: boolean;
     maxLength?: number;
     signal?: AbortSignal;
     blockedRedirectHosts?: readonly string[];
@@ -462,7 +445,7 @@ export async function fetchPublicWebPage(
 ): Promise<PublicPageResult> {
   const controller = new AbortController();
   const timeoutMs = dependencies.timeoutMs ?? WEB_FETCH_TIMEOUT_MS;
-  let timeout = setTimeout(
+  const timeout = setTimeout(
     () => controller.abort(new PublicFetchError('timeout')),
     timeoutMs,
   );
@@ -474,17 +457,36 @@ export async function fetchPublicWebPage(
     WEB_FETCH_MAX_TEXT_LENGTH,
     Number.isInteger(options.maxLength) ? options.maxLength! : 12_000,
   ));
-  let requestedUrl = '';
   let response: PublicFetchResponse | undefined;
   try {
     let url = normalizePublicWebUrl(rawUrl);
-    requestedUrl = url.href;
+    const requestedUrl = url.href;
+    if (signal.aborted) throw abortError(signal);
+    if (!dependencies.readBrowserPage) throw new PublicFetchError('browser_unavailable');
+    const browser = await dependencies.readBrowserPage(url, {
+      maxLength, signal, blockedRedirectHosts: options.blockedRedirectHosts,
+    });
+    url = normalizePublicWebUrl(browser.url);
+    if (signal.aborted) throw abortError(signal);
+    if (browser.kind === 'page') {
+      if (!browser.text.trim()) throw new PublicFetchError('empty_page');
+      return {
+        requestedUrl: displayUrl(requestedUrl),
+        url: displayUrl(url.href),
+        title: browser.title || url.hostname,
+        contentType: browser.contentType,
+        text: browser.text.slice(0, maxLength),
+        truncated: browser.truncated || browser.text.length > maxLength,
+        retrievalMethod: 'browser',
+      };
+    }
+
     const resolver = dependencies.resolveHost ?? defaultResolver;
     const requester = dependencies.request ?? defaultRequest;
-    let redirects = 0;
+    let redirects = browser.redirects;
 
     while (true) {
-      const resolved = await resolvePublicAddress(url, resolver, signal);
+      const resolved = await resolvePublicAddress(url, signal, resolver);
       response = await raceWithSignal(requester({
         url,
         address: resolved.address,
@@ -492,13 +494,13 @@ export async function fetchPublicWebPage(
         headers: {
           'User-Agent': WEB_FETCH_USER_AGENT,
           Accept: WEB_FETCH_ACCEPT,
-          'Accept-Encoding': 'identity',
+          'Accept-Encoding': 'gzip, deflate, br',
         },
         signal,
       }), signal);
 
       if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
-        if (redirects >= MAX_REDIRECTS) throw new PublicFetchError('redirect_limit');
+        if (redirects >= MAX_WEB_REDIRECTS) throw new PublicFetchError('redirect_limit');
         const location = headerValue(response.headers, 'location');
         response.destroy?.();
         if (!location) throw new PublicFetchError('redirect_invalid');
@@ -508,55 +510,23 @@ export async function fetchPublicWebPage(
           if (error instanceof PublicFetchError) throw error;
           throw new PublicFetchError('redirect_invalid');
         }
-        const redirectedHostname = url.hostname.toLowerCase().replace(/\.$/, '');
-        if (options.blockedRedirectHosts?.some((domain) =>
-          redirectedHostname === domain || redirectedHostname.endsWith(`.${domain}`))) {
-          throw new PublicFetchError('source_not_allowed');
-        }
+        checkWebRedirect(url, options.blockedRedirectHosts);
         redirects += 1;
         continue;
       }
-      if (redirects > 0
-        && ['true', '1'].includes((url.searchParams.get('error') ?? '').toLowerCase())) {
-        response.destroy?.();
-        throw new PublicFetchError('http_404');
-      }
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        response.destroy?.();
-        throw new PublicFetchError(`http_${response.statusCode}`);
-      }
-
-      const contentType = headerValue(response.headers, 'content-type').split(';', 1)[0]!.trim().toLowerCase();
+      checkWebResponse(url, response.statusCode, redirects);
+      const contentType = webContentType(response.headers);
       const isPdf = PDF_CONTENT_TYPES.has(contentType);
-      if (!isPdf && !(contentType.startsWith('text/') || contentType === 'application/xhtml+xml')) {
-        response.destroy?.();
+      if (!isPdf && (!contentType.startsWith('text/') || contentType === 'text/html')) {
         throw new PublicFetchError('unsupported_content_type');
       }
-      const encodingHeader = response.headers['content-encoding'];
-      const contentEncodings = (typeof encodingHeader === 'string' ? encodingHeader : encodingHeader?.join(',') ?? '')
-        .toLowerCase()
-        .split(',')
-        .map((value: string) => value.trim())
-        .filter(Boolean);
-      if (contentEncodings.some((value: string) => value !== 'identity')) {
-        response.destroy?.();
-        throw new PublicFetchError('unsupported_content_encoding');
-      }
+      const body = await decodeBody(response, isPdf
+        ? dependencies.maxPdfBodyBytes ?? WEB_FETCH_MAX_PDF_BYTES : maxBodyBytes, signal);
       if (isPdf) {
-        const pdfBytes = await readBoundedBody(
-          response,
-          dependencies.maxPdfBodyBytes ?? WEB_FETCH_MAX_PDF_BYTES,
-          signal,
-        );
         const pdfTimeoutMs = dependencies.pdfTimeoutMs ?? WEB_FETCH_PDF_TIMEOUT_MS;
-        clearTimeout(timeout);
-        timeout = setTimeout(
-          () => controller.abort(new PublicFetchError('timeout')),
-          pdfTimeoutMs,
-        );
         let pdf: Awaited<ReturnType<typeof extractPdfDocumentText>>;
         try {
-          pdf = await extractPdfDocumentText(pdfBytes, {
+          pdf = await extractPdfDocumentText(body, {
             signal,
             timeoutMs: pdfTimeoutMs,
             maxChars: maxLength,
@@ -575,20 +545,19 @@ export async function fetchPublicWebPage(
           contentType,
           text: pdf.text,
           truncated: pdf.truncated,
+          retrievalMethod: 'direct',
         };
       }
-      const body = (await readBoundedBody(response, maxBodyBytes, signal)).toString('utf8');
-      const title = extractHtmlTitle(body) || url.hostname;
-      const text = contentType === 'text/html' || contentType === 'application/xhtml+xml'
-        ? options.raw ? body : htmlToText(body)
-        : normalizeWebText(body);
+      const text = normalizeWebText(body.toString('utf8'));
+      if (!text) throw new PublicFetchError('empty_page');
       return {
         requestedUrl: displayUrl(requestedUrl),
         url: displayUrl(url.href),
-        title,
+        title: url.hostname,
         contentType,
         text: text.slice(0, maxLength),
         truncated: text.length > maxLength,
+        retrievalMethod: 'direct',
       };
     }
   } catch (error) {
@@ -607,17 +576,21 @@ function errorText(code: PublicFetchErrorCode) {
     case 'http_403': return 'The site returned HTTP 403 and denied access. Respect the denial; do not retry or bypass it. Use other sources.';
     case 'http_404': return 'The site returned HTTP 404. Treat this page as unavailable and choose another source.';
     case 'timeout': return 'The page fetch timed out. Use another source; do not treat this as evidence.';
+    case 'cancelled': return 'The page read was cancelled.';
+    case 'empty_page': return 'The page has no readable text. Use another source.';
+    case 'browser_unavailable': return 'The research browser is unavailable.';
     case 'dns_failed': return 'The page hostname could not be resolved. Use another source.';
     case 'private_network_blocked': return 'The page resolved to a non-public network address and was blocked.';
     case 'unsafe_url': return 'Only public HTTPS URLs without embedded credentials or credential-like query parameters can be fetched.';
     case 'source_not_allowed': return 'Fetch only an exact URL from the user message or from a web_search `urls` list. Links inside a search summary are not fetchable unless they are in `urls`.';
     case 'body_too_large': return 'The page exceeded the response-size limit and was not read.';
     case 'unsupported_content_type': return 'This file type cannot be read. Only bounded HTML, text, or PDF pages can be read. Use another source.';
-    case 'unsupported_content_encoding': return 'The site sent a compressed response. Only uncompressed responses can be read. Use another source.';
+    case 'unsupported_content_encoding': return 'The file uses an unsupported compression format.';
+    case 'invalid_content_encoding': return 'The compressed file could not be decoded.';
     case 'pdf_unreadable': return 'The PDF has no readable text, or it is damaged or protected. Use another source.';
     case 'redirect_limit': return 'The page exceeded the redirect limit.';
     case 'redirect_invalid': return 'The page returned an invalid redirect.';
-    case 'invalid_arguments': return 'Provide a URL, an optional raw boolean, and an optional positive max_length.';
+    case 'invalid_arguments': return 'Provide a URL and an optional positive max_length.';
     default: return 'The page could not be fetched. Use another source.';
   }
 }
@@ -633,7 +606,7 @@ export type PublicWebFetchToolContext = {
 
 export function createPublicWebFetchTool(
   context: PublicWebFetchToolContext | (() => PublicWebFetchToolContext | undefined),
-): Tool<{ url: string; raw?: boolean; max_length?: number }> {
+): Tool<{ url: string; max_length?: number }> {
   return defineTool('web_fetch', {
     description: 'Read one public HTML, text, or PDF page from a URL supplied by the user or returned by web_search. Returns bounded text and source provenance. Respect 403 responses; do not bypass them.',
     overridesBuiltInTool: true,
@@ -644,7 +617,6 @@ export function createPublicWebFetchTool(
       additionalProperties: false,
       properties: {
         url: { type: 'string', description: 'Public HTTPS URL supplied by the user or returned by web_search.' },
-        raw: { type: 'boolean', description: 'Return bounded raw text instead of extracting readable HTML text. PDFs always return extracted text.' },
         max_length: { type: 'integer', minimum: 1, maximum: WEB_FETCH_MAX_TEXT_LENGTH },
       },
       required: ['url'],
@@ -660,7 +632,6 @@ export function createPublicWebFetchTool(
       }
       if (!args || typeof args !== 'object'
         || typeof args.url !== 'string'
-        || (args.raw !== undefined && typeof args.raw !== 'boolean')
         || (args.max_length !== undefined
           && (!Number.isInteger(args.max_length) || args.max_length < 1))) {
         return {
@@ -701,7 +672,6 @@ export function createPublicWebFetchTool(
       }
       try {
         const result = await (activeContext.fetchPage ?? fetchPublicWebPage)(url, {
-          raw: args.raw,
           maxLength: args.max_length,
           signal: invocation.signal,
         });
@@ -715,6 +685,7 @@ export function createPublicWebFetchTool(
             requestedUrl: result.requestedUrl,
             url: result.url,
             contentType: result.contentType,
+            retrievalMethod: result.retrievalMethod,
             text: result.text,
             truncated: result.truncated,
             ...(activeContext.getProvenance?.(url) ?? {}),

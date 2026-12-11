@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { searchFoundryPublicWeb } from '../copilot-sdk';
-import { fetchPublicWebPage, PublicFetchError, SEARCH_BLOCKED_HOSTS } from '../web-fetch';
+import { fetchPublicWebPage, publicWebUrlKey, PublicFetchError, SEARCH_BLOCKED_HOSTS, type BrowserPageReader } from '../web-fetch';
 import {
   completedOutputText,
   normalizeFoundryEndpoint,
@@ -46,7 +46,7 @@ export type AutomaticProtocolOptions = {
   schemaDirectory: string;
   maxPasses: number;
   fetch?: typeof globalThis.fetch;
-  fetchPage?: typeof fetchPublicWebPage;
+  readBrowserPage?: BrowserPageReader;
 };
 
 function isRecord(value: unknown): value is JsonRecord {
@@ -132,13 +132,12 @@ async function fetchResearchPage(
   url: string,
   options: AutomaticProtocolOptions,
 ) {
-  const fetchPage = options.fetchPage ?? fetchPublicWebPage;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      return await fetchPage(url, {
+      return await fetchPublicWebPage(url, {
         maxLength: 12_000,
         blockedRedirectHosts: SEARCH_BLOCKED_HOSTS,
-      });
+      }, { readBrowserPage: options.readBrowserPage });
     } catch (error) {
       const code = error instanceof PublicFetchError
         ? error.code
@@ -245,22 +244,19 @@ async function findQuestionJudgeResearch(
           let acceptedForQuery = 0;
           for (const raw of result.sources) {
             if (!isRecord(raw) || typeof raw.url !== 'string') continue;
-            let parsedUrl: URL;
-            try {
-              parsedUrl = new URL(raw.url);
-            } catch {
-              continue;
-            }
-            if (parsedUrl.protocol !== 'https:' || !parsedUrl.hostname
-              || parsedUrl.username || parsedUrl.password || seenUrls.has(parsedUrl.href)) continue;
+            const pageUrl = publicWebUrlKey(raw.url);
+            if (!pageUrl || seenUrls.has(pageUrl)) continue;
+            seenUrls.add(pageUrl);
             let text = '';
             let title = typeof raw.title === 'string' && raw.title.trim()
               ? raw.title.trim().slice(0, 300)
-              : parsedUrl.href;
+              : pageUrl;
+            let finalUrl = pageUrl;
             try {
-              const fetched = await fetchResearchPage(parsedUrl.href, options);
+              const fetched = await fetchResearchPage(pageUrl, options);
               text = fetched.text;
               title = fetched.title || title;
+              finalUrl = fetched.url;
             } catch (error) {
               sourceFailure = error instanceof PublicFetchError
                 ? error.code
@@ -273,11 +269,10 @@ async function findQuestionJudgeResearch(
               sourceFailure ??= 'empty_source';
               continue;
             }
-            seenUrls.add(parsedUrl.href);
             sources.push({
               sourceId: `research-${sources.length + 1}`,
               title,
-              url: parsedUrl.href,
+              url: finalUrl,
               text: text.trim().slice(0, 1_200),
               query,
             });
