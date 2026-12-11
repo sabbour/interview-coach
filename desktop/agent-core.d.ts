@@ -14,7 +14,11 @@ export declare class AgentAdapterError extends Error {
   );
 }
 
-export declare function createAgent(adapters: AgentAdapters, bundle: AgentBundle): InterviewAgent;
+export declare function createAgent(
+  adapters: AgentAdapters,
+  bundle: AgentBundle,
+  outputCorrection?: import('../src/agent/types.ts').ResponsesRequest['outputCorrection'],
+): InterviewAgent;
 export declare function loadAgentBundle(directory: string): Promise<AgentBundle>;
 export declare function validateAgentManifest(value: unknown): import('../src/agent/types.ts').AgentManifest;
 export declare const MAX_EXCERPT_CHARACTERS: number;

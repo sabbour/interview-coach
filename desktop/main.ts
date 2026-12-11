@@ -2085,11 +2085,12 @@ async function runSmoke(window: BrowserWindow) {
       'https://resource.cognitiveservices.azure.com/',
     );
     decisionEndpoint.dispatchEvent(new Event('input', { bubbles: true }));
-    document.querySelector('[aria-label="Assess submitted answers with Decision-1"]').click();
+    const decisionSwitch = document.querySelector('[aria-label="Use Decision-1 during practice"]');
+    if (decisionSwitch?.getAttribute('aria-checked') === 'false') decisionSwitch.click();
     await waitFor(
-      () => document.querySelector('[aria-label="Assess submitted answers with Decision-1"]')
+      () => document.querySelector('[aria-label="Use Decision-1 during practice"]')
         ?.getAttribute('aria-checked') === 'true',
-      'Decision coverage opt-in',
+      'Decision coverage setting',
     );
     await new Promise((resolve) => setTimeout(resolve, 50));
     const speechStatusText = document.querySelector('.speech-status')?.textContent?.trim();
@@ -2696,7 +2697,18 @@ async function initializeAgentRuntime() {
       };
     }
     return { adapters: fixtureAdapters, backend: 'fixture' };
-  }, backend);
+  }, backend, (request) => {
+    if (smokeMode || request.sample) return undefined;
+    const secrets = activeConnectionSecrets.get(request.interviewId);
+    const decision = secrets?.decision;
+    if (!decision?.coverageEnabled || !decision.key || !decision.deployment) return undefined;
+    return {
+      endpoint: decision.endpoint,
+      model: decision.deployment,
+      apiKey: decision.key,
+      redact: [secrets?.foundry?.key, secrets?.speech?.key].filter((key): key is string => Boolean(key)),
+    };
+  });
 }
 
 function initializeLocalServices() {

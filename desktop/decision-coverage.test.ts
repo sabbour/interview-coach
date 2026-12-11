@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createActivityRecorder } from './activity';
 import {
   buildCoveragePayload,
+  checkDecisionQuality,
   createDecisionCoverageCache,
   createDecisionCoverageClient,
   type DecisionTrace,
@@ -47,6 +49,62 @@ describe('Decision coverage', () => {
     expect(payload.state).toBe('I led the launch and raised activation by 8%.');
     expect(Object.keys(payload.questions)).toEqual(['criterion_0', 'criterion_1']);
     expect(JSON.stringify(payload)).not.toContain('raw draft');
+  });
+
+  describe('Decision quality checks', () => {
+    const input = {
+      role: 'Product manager',
+      interviewType: 'Hiring manager',
+      employerClaims: [],
+      frameworkClaims: [],
+      stagePrepClaims: [],
+      question: 'What decision did you own?',
+      coachText: 'Name the decision you made. Bearer example-token',
+    };
+    const connection = {
+      endpoint: 'https://resource.cognitiveservices.azure.com/openai/v1/',
+      model: 'Decision-1',
+      apiKey: 'saved-decision-key',
+    };
+    const result = (pass: string, fail: string, confidence: number) => ({
+      type: 'choice',
+      choice: fail,
+      confidence,
+      probabilities: { [pass]: 1 - confidence, [fail]: confidence },
+    });
+
+    it('uses one request and returns only exact failure reasons with sufficient confidence', async () => {
+      const fetcher = vi.fn<typeof fetch>(async () => response({
+        company_method: result('aligned', 'misaligned', 0.6),
+        actionable_coaching: result('concrete', 'generic_or_scripted', 0.59),
+      }));
+      await expect(checkDecisionQuality({ ...connection, fetch: fetcher }, input, Date.now() + 5_000))
+        .resolves.toEqual(['company_method: misaligned']);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      const [url, request] = fetcher.mock.calls[0];
+      expect(String(url)).toMatch(/\/providers\/microsoft\/v1\/systemone$/);
+      expect(request?.body).not.toContain(connection.apiKey);
+      expect(request?.body).not.toContain('example-token');
+    });
+
+    it('fails open at the remaining operation deadline even when the body stalls', async () => {
+      vi.useFakeTimers();
+      try {
+        const activities = createActivityRecorder({ kind: 'prepare', interviewId: 'deadline' });
+        const fetcher = vi.fn<typeof fetch>(async () => new Response(new ReadableStream({
+          pull: () => new Promise<void>(() => {}),
+        })));
+        const pending = checkDecisionQuality({ ...connection, fetch: fetcher }, input, Date.now() + 200, activities);
+        await vi.advanceTimersByTimeAsync(100);
+        await expect(pending).resolves.toEqual([]);
+        expect(fetcher.mock.calls[0][1]?.signal?.aborted).toBe(true);
+        expect(activities.snapshot()).toMatchObject([{
+          name: 'decision-api', status: 'failed', meta: { decisionStatus: 'failed', decisionErrorCode: 'timeout' },
+        }]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it('returns only matching covered anchor IDs from one validated reply', async () => {

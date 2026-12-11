@@ -605,26 +605,27 @@ export function SettingsPanel({
                 >
                   <div className="connection-row-heading">
                     <div>
-                      <h3>Decision-1 coverage</h3>
-                      <p>When enabled, Decision classifies the criteria in each submitted answer.</p>
+                      <h3>Decision-1</h3>
+                      <p>Save a key to use Decision-1 during practice.</p>
                     </div>
                   </div>
                   <label>SystemOne endpoint<input value={providerSettings.decisionEndpoint} onChange={(event) => updateProvider('decisionEndpoint', event.target.value)} autoComplete="url" /></label>
                   <label>Decision deployment<input value={providerSettings.decisionDeployment} onChange={(event) => updateProvider('decisionDeployment', event.target.value)} /></label>
                   <div className="settings-row settings-row--decision-coverage">
                     <div>
-                      <h4>Assess submitted answers</h4>
-                      <p>Each new interview keeps this choice. Coach assessment remains the fallback.</p>
+                      <h4>Quality checks and answer coverage</h4>
+                      <p>Decision-1 checks questions, coaching, and submitted answers. Each new interview keeps this choice.</p>
                     </div>
                     <button
                       className="settings-switch"
                       type="button"
                       role="switch"
                       aria-checked={providerSettings.decisionCoverageEnabled}
-                      aria-label="Assess submitted answers with Decision-1"
+                      aria-label="Use Decision-1 during practice"
                       onClick={() => onProviderSettingsChange({
                         ...providerSettings,
                         decisionCoverageEnabled: !providerSettings.decisionCoverageEnabled,
+                        decisionEnabledDefaultV2: true,
                       })}
                     >
                       <span>{providerSettings.decisionCoverageEnabled ? 'On' : 'Off'}</span>

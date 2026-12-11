@@ -31,12 +31,14 @@ import {
 } from '../src/agent/types';
 import { AgentAssetStore, OPERATION_DEADLINES, type AgentProfileStatus } from './agent-assets';
 import type { ActivityName, ActivityRecorder, ActivityRunOptions, ActivityStep } from './activity';
-import type {
-  CoachAskReply,
-  CoachAskRequest,
-  CoachFeedbackReply,
-  ProviderSettings,
-  SkipQuestionRequest,
+import { checkDecisionQuality, type DecisionQualityInput } from './decision-coverage';
+import {
+  COACH_APPROACH_MESSAGE,
+  type CoachAskReply,
+  type CoachAskRequest,
+  type CoachFeedbackReply,
+  type ProviderSettings,
+  type SkipQuestionRequest,
 } from './contracts';
 
 export type PrepareRequest = {
@@ -292,6 +294,15 @@ function coachingContext(session: ActiveInterview): CoachingContext {
     stagePrepClaims: boundedClaims([...new Set([...preferred, ...stageClaims])]),
     generalSuggestions: roleBrief.generalSuggestions.slice(0, 6)
       .map((suggestion) => ({ ...suggestion, text: suggestion.text.slice(0, 1200) })),
+  };
+}
+
+function questionQualityContext(request: PrepareRequest, roleBrief: RoleBrief) {
+  return {
+    role: request.publicContext.role,
+    level: roleBrief.seniority,
+    interviewType: request.interviewType || roleBrief.stage || null,
+    roleBrief,
   };
 }
 
@@ -556,18 +567,49 @@ export class AgentRuntime {
     private readonly assets: AgentAssetStore,
     adapterSource: AgentAdapterSource,
     private readonly backend: 'fixture' | 'foundry',
+    private readonly decisionFor?: (request: PrepareRequest) => Parameters<typeof checkDecisionQuality>[0] | undefined,
   ) {
     this.adapterSource = adapterSource;
   }
 
-  private operationAgent(session: ActiveInterview, activities?: ActivityRecorder): InterviewAgent {
-    if (typeof this.adapterSource !== 'function') return session.agent;
-    return createAgent(this.adapterSource(session.request, activities).adapters, session.bundle);
+  private operationAgent(
+    session: ActiveInterview,
+    activities?: ActivityRecorder,
+    correction?: ResponsesRequest['outputCorrection'],
+  ): InterviewAgent {
+    if (!correction && typeof this.adapterSource !== 'function') return session.agent;
+    return createAgent(this.operationAdapters(session, activities), session.bundle, correction);
   }
 
   private operationAdapters(session: ActiveInterview, activities?: ActivityRecorder): AgentAdapters {
     if (typeof this.adapterSource !== 'function') return session.adapters;
     return this.adapterSource(session.request, activities).adapters;
+  }
+
+  private async qualityGate<T>(
+    request: PrepareRequest,
+    activities: ActivityRecorder | undefined,
+    deadlineMs: number,
+    label: string,
+    generate: (correction?: ResponsesRequest['outputCorrection']) => Promise<T>,
+    qualityInput: (output: T) => DecisionQualityInput | null,
+  ): Promise<T> {
+    const decision = this.decisionFor?.(request);
+    if (!decision) return timeout(generate(), deadlineMs, label);
+    const correction: NonNullable<ResponsesRequest['outputCorrection']> = { deadlineAt: Date.now() + deadlineMs };
+    const original = await timeout(generate(correction), deadlineMs, label);
+    const input = qualityInput(original);
+    if (!input) return original;
+    const reasons = await checkDecisionQuality(decision, input, correction.deadlineAt, activities);
+    const timeLeft = correction.deadlineAt - Date.now();
+    if (!reasons.length || correction.styleUsed || timeLeft <= 100) return original;
+    correction.qualityInstructions = `Correct these Decision-1 quality criteria: ${reasons.join('; ')}.`;
+    try {
+      return await timeout(generate(correction), timeLeft, label);
+    } catch (error) {
+      if (!(error instanceof AgentAdapterError)) throw error;
+      return original;
+    }
   }
 
   private async performResearch(
@@ -678,19 +720,25 @@ export class AgentRuntime {
     );
     const research = researched.result;
     const warnings = researched.warnings;
-    const prepared = await runActivity(activities, 'interviewer/prepare', async () =>
-      unwrap(await timeout(scopedAgent.interviewer.prepare({
-        interviewId: request.interviewId,
-        requestId: `${request.interviewId}:prepare:${randomUUID()}`,
-        evidenceRevision: research.evidence.revision,
-        role: request.publicContext.role,
-        company: request.publicContext.company,
-        interviewType: request.interviewType || research.brief.stage || null,
-        level: research.brief.seniority,
-        questionCount: 1,
-        brief: research.brief,
-        previousQuestions: [],
-      }), OPERATION_DEADLINES.prepare, 'Preparation')));
+    const prepareId = `${request.interviewId}:prepare:${randomUUID()}`;
+    const prepared = await runActivity(activities, 'interviewer/prepare', () => this.qualityGate(
+      request, activities, OPERATION_DEADLINES.prepare, 'Preparation',
+      async (correction) => {
+        const interviewer = (correction ? createAgent(resolved.adapters, bundle, correction) : scopedAgent).interviewer;
+        return unwrap(await interviewer.prepare({
+          interviewId: request.interviewId,
+          requestId: prepareId,
+          evidenceRevision: research.evidence.revision,
+          role: request.publicContext.role,
+          company: request.publicContext.company,
+          interviewType: request.interviewType || research.brief.stage || null,
+          level: research.brief.seniority,
+          questionCount: 1,
+          brief: research.brief,
+          previousQuestions: [],
+        }));
+      }, ({ questions }) => ({ ...questionQualityContext(request, research.brief), questions }),
+    ));
     if (!validateQuestionSequence(prepared.questions) || prepared.questions.length !== 1) {
       throw new AgentAdapterError('invalid_output', 'Question preparation returned an invalid initial plan.');
     }
@@ -1095,15 +1143,20 @@ export class AgentRuntime {
 
     let result: { followUp: { anchorId: string; text: string } | null };
     try {
-      result = await runActivity(activities, 'interviewer/probe', async () =>
-        unwrap(await timeout(
-          this.operationAgent(session, activities).interviewer.proposeProbe(probeTurn, allowedAnchorIds, {
-            followUpsUsed: followUpCount,
-            maxFollowUpsPerQuestion: session.maxFollowUpsPerQuestion,
-          }, answerHistory),
-          PRESENTATION_PROBE_DEADLINE_MS,
-          'Interviewer follow-up',
-        )));
+      result = await runActivity(activities, 'interviewer/probe', () =>
+        this.qualityGate(session.request, activities, PRESENTATION_PROBE_DEADLINE_MS, 'Interviewer follow-up',
+          async (correction) => unwrap(await this.operationAgent(session, activities, correction)
+            .interviewer.proposeProbe(probeTurn, allowedAnchorIds, {
+              followUpsUsed: followUpCount,
+              maxFollowUpsPerQuestion: session.maxFollowUpsPerQuestion,
+            }, answerHistory)), ({ followUp }) => followUp && this.active.get(turn.interviewId) === session
+            && session.latestProbeKey === keyText ? {
+              ...questionQualityContext(session.request, session.roleBrief),
+              questions: [{
+                text: followUp.text,
+                anchors: parentQuestion.anchors.filter(({ id }) => id === followUp.anchorId),
+              }],
+            } : null));
     } catch (error) {
       const stale = this.active.get(turn.interviewId) !== session || session.latestProbeKey !== keyText;
       return {
@@ -1416,12 +1469,17 @@ export class AgentRuntime {
       maxOutputTokens: 900,
       store: false,
     };
-    const text = await runActivity(activities, 'coach/ask-coach', async () => {
-      let correction = '';
+    const generate = async (outputCorrection?: ResponsesRequest['outputCorrection']) => {
+      let styleCorrection = '';
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const reply = await this.operationAdapters(session, activities).responses.create({
           ...request,
-          instructions: [request.instructions, correction].filter(Boolean).join('\n\n'),
+          instructions: [request.instructions, outputCorrection?.qualityInstructions, styleCorrection]
+            .filter(Boolean).join('\n\n'),
+          ...(outputCorrection ? { outputCorrection } : {}),
+        }).catch((error: unknown) => {
+          if (!outputCorrection?.qualityInstructions || error instanceof AgentAdapterError) throw error;
+          throw new AgentAdapterError('provider_unavailable', 'Coach provider is unavailable.', true);
         });
         let output: unknown;
         try {
@@ -1436,15 +1494,20 @@ export class AgentRuntime {
           throw new AgentAdapterError('invalid_output', 'Coach reply is malformed.');
         }
         const styleIssue = spokenOutputIssue('review', output, 'coach-aside-v1');
-        if (styleIssue && attempt === 0) {
-          correction = spokenCorrectionIssue('review', styleIssue);
+        if (styleIssue && attempt === 0 && !outputCorrection?.styleUsed && !outputCorrection?.qualityInstructions) {
+          if (outputCorrection) outputCorrection.styleUsed = true;
+          styleCorrection = spokenCorrectionIssue('review', styleIssue);
           continue;
         }
         if (styleIssue) throw new AgentAdapterError('invalid_output', styleIssue);
         return output.text;
       }
       throw new AgentAdapterError('invalid_output', 'Coach reply style is invalid.');
-    });
+    };
+    const text = await runActivity(activities, 'coach/ask-coach', () => input.message === COACH_APPROACH_MESSAGE
+      ? this.qualityGate(session.request, activities, OPERATION_DEADLINES.review, 'Coach approach', generate,
+        (coachText) => session.closed ? null : { ...coachingContext(session), question: question.text, coachText })
+      : generate());
     if (this.active.get(input.interviewId) !== session || session.closed) {
       throw new Error('Coach message is stale.');
     }
@@ -1469,30 +1532,39 @@ export class AgentRuntime {
     activities?: ActivityRecorder,
   ): Promise<{ status: 'completed' | 'failed' | 'stale'; question: PracticeQuestion | null }> {
     try {
-      const prepared = await runActivity(activities, 'interviewer/prepare', async () => unwrap(await timeout(this.operationAgent(session, activities).interviewer.prepare({
-        interviewId: session.request.interviewId,
-        requestId: `${session.request.interviewId}:prefetch:${request.sequence}:${randomUUID()}`,
-        evidenceRevision: session.evidenceRevision,
-        role: session.request.publicContext.role,
-        company: session.request.publicContext.company,
-        interviewType: session.request.interviewType || session.roleBrief.stage || null,
-        level: session.roleBrief.seniority,
-        questionCount: 1,
-        brief: session.roleBrief,
-        previousQuestions: session.baseQuestions.map(({ id, text }) => ({ id, text })),
-      }), OPERATION_DEADLINES.prepare, 'Question prefetch')));
+      const prepareId = `${session.request.interviewId}:prefetch:${request.sequence}:${randomUUID()}`;
+      const duplicate = (questions: readonly PracticeQuestion[]) => questions.length !== 1
+        || session.questions.some((existing) =>
+          existing.id === questions[0].id || normalizedQuestionText(existing.text) === normalizedQuestionText(questions[0].text));
+      const prepared = await runActivity(activities, 'interviewer/prepare', () => this.qualityGate(
+        session.request, activities, OPERATION_DEADLINES.prepare, 'Question prefetch', async (correction) => {
+          const plan = unwrap(await this.operationAgent(session, activities, correction).interviewer.prepare({
+            interviewId: session.request.interviewId,
+            requestId: prepareId,
+            evidenceRevision: session.evidenceRevision,
+            role: session.request.publicContext.role,
+            company: session.request.publicContext.company,
+            interviewType: session.request.interviewType || session.roleBrief.stage || null,
+            level: session.roleBrief.seniority,
+            questionCount: 1,
+            brief: session.roleBrief,
+            previousQuestions: session.baseQuestions.map(({ id, text }) => ({ id, text })),
+          }));
+          if (correction?.qualityInstructions && duplicate(plan.questions)) {
+            throw new AgentAdapterError('invalid_output', 'Question preparation returned a duplicate question.');
+          }
+          return plan;
+        }, ({ questions }) => !session.closed && session.prefetchToken === token
+          ? { ...questionQualityContext(session.request, session.roleBrief), questions }
+          : null,
+      ));
       if (this.active.get(request.interviewId) !== session
         || session.closed
         || session.prefetchToken !== token) {
         return { status: 'stale', question: null };
       }
-      const question = prepared.questions[0];
-      const duplicate = !question
-        || prepared.questions.length !== 1
-        || session.questions.some((existing) =>
-          existing.id === question.id || normalizedQuestionText(existing.text) === normalizedQuestionText(question.text));
-      if (duplicate) return { status: 'failed', question: null };
-      const nextBase = immutable(question);
+      if (duplicate(prepared.questions)) return { status: 'failed', question: null };
+      const nextBase = immutable(prepared.questions[0]);
       session.questions.push(nextBase);
       session.baseQuestions.push(nextBase);
       session.bufferedBase = nextBase;
@@ -1631,14 +1703,15 @@ export class AgentRuntime {
       });
     }
     try {
-      const observations = await runActivity(task.activities, 'coach/observe', async () =>
-        unwrap(await timeout(
-          this.operationAgent(task.session, task.activities).coach.observe(
-            task.turn, task.answerHistory, coachingContext(task.session),
-          ),
-          OPERATION_DEADLINES.observe,
-          'Coach observation',
-        )));
+      const context = coachingContext(task.session);
+      const observations = await runActivity(task.activities, 'coach/observe', () =>
+        this.qualityGate(task.session.request, task.activities, OPERATION_DEADLINES.observe, 'Coach observation',
+          async (correction) => unwrap(await this.operationAgent(task.session, task.activities, correction).coach.observe(
+            task.turn, task.answerHistory, context,
+          )), ({ feedback }) => {
+            const coachText = [feedback.strength, feedback.improvement].filter(Boolean).join('\n');
+            return coachText && !task.session.closed ? { ...context, question: task.turn.question.text, coachText } : null;
+          }));
       if (!task.session.closed
         && this.active.get(task.turn.interviewId) === task.session
         && task.session.bundle.revision === turnKeyRevision(task.turn)) {

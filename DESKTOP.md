@@ -172,7 +172,9 @@ Settings stores keys in Windows Credential Manager for the current Windows user.
 
 Voice settings store a separate choice for Interviewer and Coach. MAI Voice 2 stores an explicit voice ID for each role. Active and saved interviews keep both choices.
 
-Decision-1 coverage is off by default. Turn on **Assess submitted answers** in Settings to send each committed answer and its frozen criteria to the pinned Decision endpoint. The Coach assessment stays the fallback. The request does not delay the next question.
+Decision-1 is on by default and runs when you save a key for its endpoint. It checks questions, follow-ups, suggested approaches, and Coach feedback. It also checks submitted answers against their criteria without delaying the next question.
+
+Turn off **Quality checks and answer coverage** in Settings to stop Decision-1 on new interviews. If Decision-1 is unavailable, the interview continues.
 
 The API key field masks a draft key. **Save** stores the draft and clears the field. **Cancel** clears the draft. **Remove** deletes the key for the current endpoint.
 

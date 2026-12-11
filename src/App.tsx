@@ -101,8 +101,10 @@ import {
   isCurrentSetupEpoch,
 } from './setup-epoch';
 import {
+  COACH_APPROACH_MESSAGE,
   MAX_PACKET_FILE_BYTES,
   SUBMIT_TURN_REJECTED_MESSAGE,
+  migrateDecisionEnabledDefault,
   type CoachAskReply,
   type PrepareReply,
   type PrepareRequest,
@@ -139,7 +141,6 @@ import {
   submittedTurn,
 } from './interview-agent';
 import {
-  COACH_APPROACH_MESSAGE,
   canStartCoachPlayback,
   coachEvaluationForAnswer,
   coachEvaluationMessage,
@@ -962,6 +963,14 @@ function App() {
     providerSettings.speechEndpoint,
     providerSettingsHydrated,
   ]);
+
+  const decisionKeyStatus = connectionKeyStatuses.decision;
+  useEffect(() => {
+    if (!decisionKeyStatus.configured) return;
+    setProviderSettings((current) => current.decisionEndpoint === decisionKeyStatus.endpoint
+      ? migrateDecisionEnabledDefault(current, true)
+      : current);
+  }, [decisionKeyStatus]);
 
   const prepareDesktopInterview = async (
     interviewId: string,

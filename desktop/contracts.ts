@@ -204,6 +204,8 @@ export type CoachFeedbackReply = {
   | { status: 'ready'; feedback: CoachFeedbackText }
   | { status: 'unavailable'; feedback: null }
 );
+export const COACH_APPROACH_MESSAGE = 'How should I approach my answer to this question?';
+
 export type CoachAskRequest = {
   interviewId: string;
   requestId: string;
@@ -299,12 +301,20 @@ export type ProviderSettings = {
   decisionEndpoint: string;
   decisionDeployment: string;
   decisionCoverageEnabled: boolean;
+  decisionEnabledDefaultV2?: true;
   speechEndpoint: string;
   speechRegion: string;
   speechLocale: string;
   speechVoice: string;
   speechCoachVoice: string;
 };
+
+export function migrateDecisionEnabledDefault(settings: ProviderSettings, hasSavedKey: boolean): ProviderSettings {
+  if (!hasSavedKey || !settings.decisionEndpoint.trim()
+    || settings.decisionCoverageEnabled || settings.decisionEnabledDefaultV2) return settings;
+  return { ...settings, decisionCoverageEnabled: true, decisionEnabledDefaultV2: true };
+}
+
 export type ConnectionService = 'foundry' | 'decision' | 'speech';
 export type ConnectionErrorCode =
   | 'endpoint_invalid'
@@ -697,16 +707,17 @@ function validEndpointField(value: unknown) {
 
 function isProviderSettings(value: unknown): value is ProviderSettings {
   return isRecord(value)
-    && exact(value, [
+    && exactOptional(value, [
       'responsesEndpoint', 'responsesDeployment', 'decisionEndpoint', 'decisionDeployment',
       'decisionCoverageEnabled',
       'speechEndpoint', 'speechRegion', 'speechLocale', 'speechVoice', 'speechCoachVoice',
-    ])
+    ], ['decisionEnabledDefaultV2'])
     && validEndpointField(value.responsesEndpoint)
     && string(value.responsesDeployment, 0, 128)
     && validEndpointField(value.decisionEndpoint)
     && string(value.decisionDeployment, 0, 128)
     && typeof value.decisionCoverageEnabled === 'boolean'
+    && (value.decisionEnabledDefaultV2 === undefined || value.decisionEnabledDefaultV2 === true)
     && validEndpointField(value.speechEndpoint)
     && string(value.speechRegion, 0, 63)
     && string(value.speechLocale, 5, 5)

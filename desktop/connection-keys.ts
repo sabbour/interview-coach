@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
-import type {
-  ConnectionErrorCode,
-  ConnectionKeyRequest,
-  ConnectionKeyResult,
-  ConnectionKeySaveRequest,
-  ConnectionKeyStatusReply,
-  ConnectionService,
-  ProviderSettings,
-  SpeechSettings,
+import {
+  migrateDecisionEnabledDefault,
+  type ConnectionErrorCode,
+  type ConnectionKeyRequest,
+  type ConnectionKeyResult,
+  type ConnectionKeySaveRequest,
+  type ConnectionKeyStatusReply,
+  type ConnectionService,
+  type ProviderSettings,
+  type SpeechSettings,
 } from './contracts';
 import { normalizeDecisionEndpoint } from './decision-shadow';
 import { normalizeFoundryEndpoint } from './foundry';
@@ -147,12 +148,16 @@ export async function captureInterviewSecrets(
 
   let decision: ActiveConnectionSecrets['decision'] = null;
   if (settings.decisionEndpoint.trim()) {
-    const resolved = await keys.resolve('decision', settings.decisionEndpoint);
-    decision = {
-      ...resolved,
-      deployment: settings.decisionDeployment,
-      coverageEnabled: settings.decisionCoverageEnabled,
-    };
+    try {
+      const resolved = await keys.resolve('decision', settings.decisionEndpoint);
+      decision = {
+        ...resolved,
+        deployment: settings.decisionDeployment.trim(),
+        coverageEnabled: migrateDecisionEnabledDefault(settings, resolved.key !== null).decisionCoverageEnabled,
+      };
+    } catch (error) {
+      if (!(error instanceof ConnectionKeyError)) throw error;
+    }
   }
 
   let speech: ActiveConnectionSecrets['speech'] = null;

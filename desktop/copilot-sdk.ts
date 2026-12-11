@@ -46,7 +46,7 @@ import {
   activityQueryLabel,
 } from './activity-labels';
 import type { BrowserAction, EmbeddedResearchBrowser } from './browser-page-reader';
-import type { DecisionCoverageCache, DecisionTrace } from './decision-coverage';
+import { startDecisionActivity, type DecisionCoverageCache } from './decision-coverage';
 import {
   FoundryResponseError,
   OBSERVE_QUOTE_RULE,
@@ -275,6 +275,7 @@ type SessionTransportContext = {
   apiKey: string;
   minOutputTokens: number;
   deadlineMs: number;
+  deadlineAt?: number;
   reasoningEffort?: 'low';
   fetch?: Fetch;
   lastModel?: string;
@@ -778,7 +779,8 @@ export class FoundryCopilotRequestHandler extends CopilotRequestHandler {
       authorization: `Bearer ${sessionCtx.apiKey}`,
     });
 
-    const timeoutSignal = AbortSignal.timeout(sessionCtx.deadlineMs);
+    const remainingMs = Math.min(sessionCtx.deadlineMs, (sessionCtx.deadlineAt ?? Infinity) - Date.now());
+    const timeoutSignal = remainingMs > 0 ? AbortSignal.timeout(remainingMs) : AbortSignal.abort();
     const signal = ctx.signal ? AbortSignal.any([timeoutSignal, ctx.signal]) : timeoutSignal;
     const fetcher = sessionCtx.fetch ?? globalThis.fetch;
     const reasoningKey = `${targetUrl.origin}${targetUrl.pathname}:${sessionCtx.deployment}`;
@@ -3959,7 +3961,9 @@ export class CopilotSdkRuntime {
     const deadlineMs = Math.min(
       OPERATION_DEADLINES[input.operation],
       deadlineMsOverride ?? OPERATION_DEADLINES[input.operation],
+      input.outputCorrection ? input.outputCorrection.deadlineAt - Date.now() : Infinity,
     );
+    if (deadlineMs <= 0) throw new AgentAdapterError('deadline', 'Provider operation timed out.', true);
     const packets: PacketItem[] = [];
     const searchContext = options.searchContext;
 
@@ -3982,6 +3986,7 @@ export class CopilotSdkRuntime {
       apiKey: options.apiKey,
       minOutputTokens: maxTokens,
       deadlineMs,
+      deadlineAt: input.outputCorrection?.deadlineAt,
       ...((input.operation === 'proposeProbe' || input.operation === 'observe')
         ? { reasoningEffort: 'low' as const }
         : {}),
@@ -4008,12 +4013,16 @@ export class CopilotSdkRuntime {
         );
         if (!checked.ok) {
           submitFailures += 1;
-          if (submitFailures >= MAX_SUBMIT_FAILURES || (checked.styleIssue && spokenRetryUsed)) {
+          if (submitFailures >= MAX_SUBMIT_FAILURES || input.outputCorrection?.qualityInstructions
+            || (checked.styleIssue && (spokenRetryUsed || input.outputCorrection?.styleUsed))) {
             sessionCtx.terminalError = new AgentAdapterError('invalid_output', checked.message, false);
             sessionCtx.lastError = sessionCtx.terminalError;
             return { resultType: 'success', textResultForLlm: 'Stopping after repeated invalid submissions.' };
           }
-          if (checked.styleIssue) spokenRetryUsed = true;
+          if (checked.styleIssue) {
+            spokenRetryUsed = true;
+            if (input.outputCorrection) input.outputCorrection.styleUsed = true;
+          }
           return {
             resultType: 'failure',
             textResultForLlm: `${checked.message} Fix the object and call ${submitToolName} again.`,
@@ -4039,27 +4048,12 @@ export class CopilotSdkRuntime {
         additionalProperties: false,
       },
       handler: async (): Promise<ToolResultObject> => {
-        const activity = options.activities?.start('tool', 'decision-api', {
-          decisionOperation: 'classify',
-        });
+        const record = startDecisionActivity(options.activities);
         const startedAtMs = Date.now();
         let traceRecorded = false;
-        const recordTrace = (trace: DecisionTrace) => {
+        const recordTrace: typeof record = (trace) => {
           traceRecorded = true;
-          const meta = {
-            decisionStatus: trace.status,
-            ...(trace.source ? { decisionSource: trace.source } : {}),
-            ...(trace.operation ? { decisionOperation: trace.operation } : {}),
-            decisionStartedAt: trace.startedAt,
-            decisionEndedAt: trace.endedAt,
-            decisionDurationMs: trace.durationMs,
-            decisionErrorCode: trace.errorCode,
-          };
-          if (trace.status === 'failed' || trace.status === 'unavailable') {
-            activity?.fail(trace.errorCode ?? 'provider_unavailable', meta);
-          } else {
-            activity?.complete(meta);
-          }
+          record(trace);
         };
         try {
           const turn = parseDecisionTurn(input.input);
@@ -4184,10 +4178,9 @@ export class CopilotSdkRuntime {
         input.operation === 'prepare' || input.operation === 'proposeProbe',
       ).dispose;
 
-      const assistantEvent = await session.sendAndWait(
-        { prompt },
-        deadlineMs,
-      );
+      const remainingMs = Math.min(deadlineMs, (sessionCtx.deadlineAt ?? Infinity) - Date.now());
+      if (remainingMs <= 0) throw new AgentAdapterError('deadline', 'Provider operation timed out.', true);
+      const assistantEvent = await session.sendAndWait({ prompt }, remainingMs);
       if (sessionCtx.terminalError) throw sessionCtx.terminalError;
 
       if (!submittedJson) {
@@ -4275,7 +4268,8 @@ export class CopilotSdkRuntime {
       ),
     };
     const responses: AgentAdapters['responses'] = {
-      create: (input) => input.operation === 'research' || input.operation === 'prepare'
+      create: (input) => (input.operation === 'research' || input.operation === 'prepare')
+        && !input.outputCorrection?.qualityInstructions
         ? this.retryProviderOperation(
           input.operation,
           (deadlineMs) => this.runStructuredOperation(input, stableOptions, deadlineMs),

@@ -507,6 +507,11 @@ export interface ResponsesRequest {
   };
   maxOutputTokens: number;
   store: false;
+  outputCorrection?: {
+    deadlineAt: number;
+    styleUsed?: boolean;
+    qualityInstructions?: string;
+  };
 }
 
 export interface ResponsesReply {

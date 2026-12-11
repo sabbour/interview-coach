@@ -113,6 +113,22 @@ describe('connection key storage', () => {
     });
   });
 
+  it('enables legacy Decision coverage for the exact saved endpoint and respects a later Off', async () => {
+    const keys = new ConnectionKeyManager(new FakeSecretStore());
+    const decisionEndpoint = 'https://resource.cognitiveservices.azure.com';
+    const legacy = { ...settings, decisionEndpoint };
+    await keys.save({ service: 'decision', endpoint: decisionEndpoint, draftKey: 'decision-key' });
+
+    await expect(captureInterviewSecrets(legacy, keys)).resolves.toMatchObject({
+      decision: { key: 'decision-key', coverageEnabled: true },
+    });
+    await expect(captureInterviewSecrets({ ...legacy, decisionEnabledDefaultV2: true }, keys)).resolves.toMatchObject({
+      decision: { key: 'decision-key', coverageEnabled: false },
+    });
+    await expect(captureInterviewSecrets({ ...legacy, decisionEndpoint: 'https://example.net' }, keys))
+      .resolves.toMatchObject({ decision: null });
+  });
+
   it('uses the required target format and rejects missing or oversized drafts', async () => {
     const canonicalEndpoint = canonicalConnectionEndpoint('speech', 'https://eastus.tts.speech.microsoft.com');
     const digest = createHash('sha256').update(canonicalEndpoint, 'utf8').digest('hex');

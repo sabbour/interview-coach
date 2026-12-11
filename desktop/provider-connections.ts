@@ -29,7 +29,7 @@ export function readProviderSettings(env: Environment = process.env): ProviderSe
       ?? env.INTERVIEW_COACH_SYSTEMONE_ENDPOINT?.trim()
       ?? '',
     decisionDeployment: env.INTERVIEW_COACH_DECISION_DEPLOYMENT?.trim() || 'Decision-1',
-    decisionCoverageEnabled: false,
+    decisionCoverageEnabled: true,
     speechEndpoint: env.INTERVIEW_COACH_SPEECH_ENDPOINT?.trim() ?? '',
     speechRegion: env.INTERVIEW_COACH_SPEECH_REGION?.trim() ?? '',
     speechLocale: env.INTERVIEW_COACH_SPEECH_LOCALE && /^[a-z]{2}-[A-Z]{2}$/.test(env.INTERVIEW_COACH_SPEECH_LOCALE)

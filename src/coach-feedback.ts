@@ -127,5 +127,3 @@ export function interviewerStatusText(state: {
   if (state.preparing) return 'Interviewer is preparing…';
   return 'Interviewer ready';
 }
-
-export const COACH_APPROACH_MESSAGE = 'How should I approach my answer to this question?';

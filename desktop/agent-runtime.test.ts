@@ -8,7 +8,7 @@ import { AgentAssetStore } from './agent-assets';
 import { AgentRuntime } from './agent-runtime';
 import { createFixtureAgentAdapters, createFixtureResponsesAdapter } from './fixture-responses';
 import { createActivityRecorder } from './activity';
-import { assertSubmitTurnReply } from './contracts';
+import { assertSubmitTurnReply, COACH_APPROACH_MESSAGE } from './contracts';
 import { velocityClaims, velocityExcerpts, velocityQuestion, velocityRole, velocitySpoiler, velocityStage } from './velocity-packet-fixture';
 
 const defaultRoot = path.resolve('agent-assets');
@@ -188,6 +188,7 @@ function followUpTurnFor(
 
 async function setupRuntime(options: {
   responses?: ResponsesAdapter;
+  decisionFor?: ConstructorParameters<typeof AgentRuntime>[3];
 } = {}) {
   const root = path.resolve('desktop', `.test-runtime-${randomUUID()}`);
   const store = new AgentAssetStore(defaultRoot, path.join(root, 'profile'));
@@ -201,7 +202,37 @@ async function setupRuntime(options: {
     root,
     store,
     fixture,
-    runtime: new AgentRuntime(store, adapters, 'fixture'),
+    runtime: new AgentRuntime(store, adapters, 'fixture', options.decisionFor),
+  };
+}
+
+function qualityDecision(failures: Record<string, string> = {}) {
+  const states: unknown[] = [];
+  const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+    const { state, questions } = JSON.parse(String(init?.body)) as {
+      state: string;
+      questions: Record<string, { criteria: Record<string, string> }>;
+    };
+    states.push(JSON.parse(state));
+    const answers = Object.fromEntries(Object.entries(questions).map(([key, { criteria }]) => {
+      const choices = Object.keys(criteria);
+      const choice = failures[key] ?? choices[0];
+      return [key, {
+        type: 'choice', choice, confidence: 0.9,
+        probabilities: Object.fromEntries(choices.map((name) => [name, name === choice ? 0.9 : 0.1])),
+      }];
+    }));
+    return Response.json({ model: 'Decision-1', answers, usage: { input: 10, output: 5 } });
+  });
+  return {
+    states,
+    fetcher,
+    decisionFor: () => ({
+      endpoint: 'https://resource.services.ai.azure.com',
+      model: 'Decision-1',
+      apiKey: 'decision-test-key',
+      fetch: fetcher,
+    }),
   };
 }
 
@@ -244,6 +275,136 @@ async function setupResearchRuntime(
 }
 
 describe('agent runtime acceptance', () => {
+  it('regenerates once when Decision flags a question spoiler', async () => {
+    const { states, decisionFor } = qualityDecision({ answer_spoiler: 'spoils_answer' });
+    const fixture = createFixtureResponsesAdapter();
+    const prepare = vi.fn<ResponsesAdapter['create']>(async (input) => {
+      const reply = await fixture.create(input);
+      if (input.operation !== 'prepare' || input.instructions.includes('answer_spoiler: spoils_answer')) return reply;
+      const output = JSON.parse(reply.outputText);
+      output.questions[0].anchors[0].label = 'The launch raised adoption by 25%';
+      return { ...reply, outputText: JSON.stringify(output) };
+    });
+    const { runtime, root } = await setupRuntime({ responses: { create: prepare }, decisionFor });
+    try {
+      const prepared = await runtime.prepare(request('decision-spoiler', 1));
+      expect(prepare).toHaveBeenCalledTimes(2);
+      expect(prepare.mock.calls[1][0].instructions).toContain('answer_spoiler: spoils_answer');
+      expect(prepared.questions[0].anchors[0].label).not.toContain('25%');
+      expect(states).toMatchObject([{
+        role: 'Product manager',
+        interviewType: 'Behavioral interview',
+        questions: [{ anchorLabels: expect.arrayContaining(['The launch raised adoption by 25%']) }],
+      }]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('regenerates a misaligned Suggested approach once and does not check other asides', async () => {
+    const { states, decisionFor } = qualityDecision({ company_method: 'misaligned' });
+    const fixture = createFixtureResponsesAdapter();
+    const responses = vi.fn<ResponsesAdapter['create']>(async (input) => {
+      if (input.schemaVersion !== 'coach-aside-v1') return fixture.create(input);
+      return {
+        providerVersion: 'fixture',
+        outputText: JSON.stringify({
+          text: input.instructions.includes('company_method: misaligned')
+            ? 'Start with the decision you owned.'
+            : 'Focus on what the entire team did.',
+        }),
+      };
+    });
+    const { runtime, root } = await setupRuntime({ responses: { create: responses }, decisionFor });
+    try {
+      const prepared = await runtime.prepare(request('decision-aside', 1));
+      const turn = submittedTurn(prepared, 0, 'unused', 'unused');
+      const aside = { ...turn, requestId: 'approach', message: COACH_APPROACH_MESSAGE };
+      await expect(runtime.askCoach(aside)).resolves.toMatchObject({ text: 'Start with the decision you owned.' });
+      expect(responses.mock.calls.filter(([input]) => input.schemaVersion === 'coach-aside-v1')).toHaveLength(2);
+      expect(states).toHaveLength(2);
+      expect(states[1]).toMatchObject({
+        question: turn.question.text,
+        coachText: 'Focus on what the entire team did.',
+        employerClaims: [], frameworkClaims: [], stagePrepClaims: [],
+      });
+      await runtime.askCoach({ ...aside, requestId: 'chat', message: 'How much context should I give?' });
+      expect(states).toHaveLength(2);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the valid question on Decision timeout without asking the Interviewer again', async () => {
+    const { fetcher, decisionFor } = qualityDecision();
+    fetcher.mockRejectedValueOnce(new DOMException('Timed out', 'TimeoutError'));
+    const responses = vi.fn(createFixtureResponsesAdapter().create);
+    const { runtime, root } = await setupRuntime({ responses: { create: responses }, decisionFor });
+    try {
+      const activities = createActivityRecorder({ kind: 'prepare', interviewId: 'decision-timeout' });
+      const prepared = await runtime.prepare(request('decision-timeout', 1), activities);
+      expect(prepared.questions).toHaveLength(1);
+      expect(responses).toHaveBeenCalledTimes(1);
+      expect(activities.snapshot()).toContainEqual(expect.objectContaining({
+        name: 'decision-api', status: 'failed',
+        meta: expect.objectContaining({ decisionErrorCode: 'timeout' }),
+      }));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not spend another correction when the spoken question used the retry', async () => {
+    const { fetcher, decisionFor } = qualityDecision({ stage_realism: 'contrived' });
+    const fixture = createFixtureResponsesAdapter();
+    const responses = vi.fn<ResponsesAdapter['create']>(async (input) => {
+      const reply = await fixture.create(input);
+      if (input.instructions.includes('Correct this issue:')) return reply;
+      const output = JSON.parse(reply.outputText);
+      output.questions[0].text = 'A question without punctuation';
+      return { ...reply, outputText: JSON.stringify(output) };
+    });
+    const { runtime, root } = await setupRuntime({ responses: { create: responses }, decisionFor });
+    try {
+      await expect(runtime.prepare(request('shared-correction', 1))).resolves.toMatchObject({
+        questions: [expect.objectContaining({ text: expect.stringMatching(/[.?]$/) })],
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(responses).toHaveBeenCalledTimes(2);
+      expect(responses.mock.calls[1][0].instructions).not.toContain('stage_realism: contrived');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('checks a probe and observe feedback but leaves final review alone', async () => {
+    const { states, decisionFor } = qualityDecision({
+      single_focus: 'overloaded',
+      actionable_coaching: 'generic_or_scripted',
+    });
+    const responses = vi.fn(createFixtureResponsesAdapter().create);
+    const { runtime, root } = await setupRuntime({ responses: { create: responses }, decisionFor });
+    try {
+      const prepared = await runtime.prepare(request('probe-observe-gate', 1));
+      const turn = submittedTurn(prepared, 0, 'observed', 'answer-version');
+      const submitted = await runtime.submitTurn(turn);
+      expect(submitted).toMatchObject({ status: 'completed', followUp: expect.objectContaining({ text: expect.any(String) }) });
+      await expect(runtime.coachFeedback(turn)).resolves.toMatchObject({ status: 'ready' });
+      const operations = responses.mock.calls.map(([input]) => input);
+      expect(operations.filter(({ operation }) => operation === 'proposeProbe')).toHaveLength(2);
+      expect(operations.filter(({ operation }) => operation === 'observe')).toHaveLength(2);
+      expect(states.slice(1)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ questions: [expect.objectContaining({ text: submitted.followUp?.text })] }),
+        expect.objectContaining({ question: turn.question.text, coachText: expect.any(String) }),
+      ]));
+      expect(states).toHaveLength(3);
+      await expect(runtime.review(turn)).resolves.not.toBeNull();
+      expect(states).toHaveLength(3);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('prewarms setup research, reuses it for prepare, and invalidates by fingerprint or clear', async () => {
     const root = path.resolve('desktop', `.test-setup-research-cache-${randomUUID()}`);
     const store = new AgentAssetStore(defaultRoot, path.join(root, 'profile'));

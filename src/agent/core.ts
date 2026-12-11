@@ -34,6 +34,7 @@ import type {
   ResearchInput,
   ResearchResult,
   RoleBrief,
+  ResponsesRequest,
   RubricAnchor,
   SourceExcerpt,
   SubmittedTurn,
@@ -102,7 +103,11 @@ interface NormalizedResearchInput {
   privateExcerpts: PrivateExcerpt[];
 }
 
-export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): InterviewAgent {
+export function createAgent(
+  adapters: AgentAdapters,
+  bundle: AgentBundle,
+  outputCorrection?: ResponsesRequest["outputCorrection"],
+): InterviewAgent {
   const interviewer = {
     research: (input: ResearchInput) => research(input),
     prepare: (input: QuestionPreparationInput) => prepareQuestions(input),
@@ -835,6 +840,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
             role.instructions,
             skill.instructions,
             spokenVoice(operation),
+            outputCorrection?.qualityInstructions,
             styleCorrection,
           ].filter(Boolean).join("\n\n"),
           input: serializedInput,
@@ -848,6 +854,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
           },
           maxOutputTokens: OUTPUT_LIMITS[operation],
           store: false,
+          ...(outputCorrection ? { outputCorrection } : {}),
         });
         if (
           typeof reply?.providerVersion !== "string" ||
@@ -872,7 +879,8 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
         const brief = operation === "prepare" ? asRecord(asRecord(input)?.brief) : null;
         const styleIssue = spokenOutputIssue(operation, value, schemaVersion,
           brief?.suppliedClaims as RoleBrief["suppliedClaims"] | undefined);
-        if (styleIssue && attempt === 0) {
+        if (styleIssue && attempt === 0 && !outputCorrection?.styleUsed && !outputCorrection?.qualityInstructions) {
+          if (outputCorrection) outputCorrection.styleUsed = true;
           styleCorrection = spokenCorrectionIssue(operation, styleIssue);
           continue;
         }
