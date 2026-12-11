@@ -267,6 +267,9 @@ it('shows live Setup research status and sources under the Setup plan', async ()
   });
   await act(async () => container.querySelector<HTMLButtonElement>('.send-button')!.click());
   await waitFor(() => container.textContent?.includes('Practice the PM-T loop at Amazon.') === true, 'the Setup plan');
+  const startPractice = () => container.querySelector<HTMLButtonElement>('.setup-start-button');
+  expect(startPractice()).not.toBeNull();
+  expect(startPractice()!.disabled).toBe(false);
 
   await act(async () => pushResearch({ conversationId: 'other', status: 'failed', readUrls: [], unreadableUrls: [] }));
   expect(container.querySelector('.setup-research')).toBeNull();
@@ -275,6 +278,7 @@ it('shows live Setup research status and sources under the Setup plan', async ()
   }));
   const research = () => container.querySelector('.setup-research')?.textContent ?? '';
   await waitFor(() => research().includes('Researching role\u2026'), 'the running research status');
+  expect(startPractice()).toBeNull();
   expect(research()).toContain('Read: atoz.amazon.work/pmt-prep');
   expect(research()).toContain('Cannot read: amazon.jobs/en/jobs/123');
   await act(async () => pushResearch({
@@ -284,4 +288,17 @@ it('shows live Setup research status and sources under the Setup plan', async ()
     unreadableUrls: ['amazon.jobs/en/jobs/123'],
   }));
   await waitFor(() => research().includes('Research captured 1 source.'), 'the completed research status');
+  expect(startPractice()).not.toBeNull();
+  expect(startPractice()!.disabled).toBe(false);
+  await act(async () => pushResearch({
+    conversationId, status: 'running', readUrls: [], unreadableUrls: [],
+  }));
+  await waitFor(() => research().includes('Researching role\u2026'), 'the restarted research status');
+  expect(startPractice()).toBeNull();
+  await act(async () => pushResearch({
+    conversationId, status: 'failed', readUrls: [], unreadableUrls: [],
+  }));
+  await waitFor(() => research().includes('Research failed.'), 'the failed research status');
+  expect(startPractice()).not.toBeNull();
+  expect(startPractice()!.disabled).toBe(false);
 });

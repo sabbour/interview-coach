@@ -1678,7 +1678,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
         '- On the first turn, or when `packetFindings` changes, use those host-verified file findings.',
       );
       expect(setupPrompt).toContain(
-        'In a `plan` message, confirm only the company, role, and interview stage. Tell the user to start practice or change the stage.',
+        'A plan message must contain one concise sentence confirming only the company, role, and interview stage.',
       );
       expect(setupPrompt).toContain(
         '- Fetch only URLs supplied by the user or returned by web_search; do not invent or seed URLs.',

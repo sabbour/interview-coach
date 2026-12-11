@@ -763,9 +763,6 @@ function registerIpcHandlers() {
         });
         const research = setupResearchFor(conversationId);
         const run = Symbol();
-        research.run = run;
-        research.status = 'running';
-        sendSetupResearch(conversationId);
         const researchAdapters = copilotSdkRuntime.createAgentAdapters({
           endpoint: request.endpoint,
           deployment: request.deployment,
@@ -794,6 +791,9 @@ function registerIpcHandlers() {
           research.status = status;
           sendSetupResearch(conversationId);
         };
+        research.run = run;
+        research.status = 'running';
+        sendSetupResearch(conversationId);
         void agentRuntime.prewarmSetupResearch(researchRequest, researchAdapters, prefetchActivities, setupSignal)
           .then(() => settle('completed'), () => settle('failed'));
       }

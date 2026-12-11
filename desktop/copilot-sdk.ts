@@ -3208,7 +3208,7 @@ export class CopilotSdkRuntime {
       '- A `question` reply must set `role` to `""` and `interviewType` to `""`.',
       '- A `plan` reply must set non-empty `role` (up to 200 characters) and `interviewType` (up to 80 characters).',
       '- A `plan` reply must also set `choices` to `[]` and `optional` to `false`.',
-      '- In a `plan` message, confirm only the company, role, and interview stage. Tell the user to start practice or change the stage.',
+      '- A plan message must contain one concise sentence confirming only the company, role, and interview stage.',
       '- Set `company` to the target company when the user or a packet names it.',
       '- Never reveal future questions, scenarios, rubric areas, competencies, or focus topics.',
       '- Write a short reply in plain English. Skip praise, filler, and needless caveats.',

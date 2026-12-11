@@ -458,6 +458,7 @@ function App() {
   const [activitySteps, setActivitySteps] = useState<ActivityStep[]>([]);
   const [researchBrowserStatus, setResearchBrowserStatus] = useState<ResearchBrowserStatus | null>(null);
   const [setupResearch, setSetupResearch] = useState<SetupResearchUpdate | null>(null);
+  const setupResearchStatusRef = useRef<SetupResearchUpdate['status'] | null>(null);
   const setupChatGeneration = useRef(0);
   const setupConversationIdRef = useRef<string>(crypto.randomUUID());
   const setupChatPendingRef = useRef(false);
@@ -2340,9 +2341,12 @@ function App() {
     const transcript = setupTranscriptRef.current;
     const pending = setupPending || setupChatPending;
     const pendingStarted = pending && !setupPendingWasRef.current;
+    const researchSettled = setupResearchStatusRef.current === 'running'
+      && (setupResearch?.status === 'completed' || setupResearch?.status === 'failed');
+    setupResearchStatusRef.current = setupResearch?.status ?? null;
     setupPendingWasRef.current = pending;
     if (!transcript) return;
-    if (setupScrollNearBottomRef.current && (pendingStarted || setupMessages.length > 0)) {
+    if (researchSettled || (setupScrollNearBottomRef.current && (pendingStarted || setupMessages.length > 0))) {
       transcript.scrollTop = transcript.scrollHeight;
       setupScrollNearBottomRef.current = true;
     }
@@ -2364,6 +2368,7 @@ function App() {
     setupMessages,
     setupPending,
     setupChatPending,
+    setupResearch,
     activityTraceRevision(setupActivitySteps),
     activityTraceRevision(prepareActivitySteps),
   ]);
@@ -4300,7 +4305,7 @@ function App() {
         </div>
       );
     }
-    if (setupReply?.kind === 'plan') {
+    if (setupReply?.kind === 'plan' && setupResearch?.status !== 'running') {
       return (
         <div className="setup-plan">
           <button
