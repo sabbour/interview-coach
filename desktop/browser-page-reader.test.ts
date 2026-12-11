@@ -326,6 +326,15 @@ describe('isolated research browser', () => {
     expect(closePage).toHaveBeenCalledOnce();
     expect(childViews.size).toBe(1);
   });
+
+  it('counts queue wait inside each read deadline', async () => {
+    const signal = new AbortController().signal;
+    const first = reader(new URL(startUrl), { maxLength: 100, deadlineMs: 200, signal });
+    const second = reader(new URL('https://public.example/second'), { maxLength: 100, deadlineMs: 100, signal });
+    await expect(first).rejects.toMatchObject({ code: 'timeout' });
+    await expect(second).rejects.toMatchObject({ code: 'timeout' });
+    expect(loadedPage).toHaveBeenCalledOnce();
+  });
 });
 
 describe('research browser panel lifecycle', () => {

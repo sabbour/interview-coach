@@ -772,6 +772,7 @@ function registerIpcHandlers() {
           conversationId,
           exploredSources: researchRequest.exploredSources,
           onSource: (url, read) => {
+            if (research.status !== 'running') return;
             if (read) {
               research.read.add(url);
               research.unreadable.delete(url);

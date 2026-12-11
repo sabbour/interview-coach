@@ -26,6 +26,7 @@ import {
   searchFoundryPublicWeb,
   uniquePacketNames,
 } from './copilot-sdk';
+import { PublicFetchError } from './web-fetch';
 
 const amazonCompany = 'Amazon Web Services';
 const amazonRole = 'Principal Technical Product Manager Agentic AI';
@@ -947,6 +948,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
         errorCode: 'unsupported_content_encoding',
         url: 'https://example.com/role',
       }) }, 'Unsupported compression', 'unsupported_content_encoding'],
+      ['web_fetch', { message: 'invalid_content_encoding' }, 'Invalid compressed file', 'invalid_content_encoding'],
+      ['web_fetch', { message: 'empty_page' }, 'No readable page text', 'empty_page'],
+      ['web_fetch', { message: 'cancelled' }, 'Page read cancelled', 'cancelled'],
+      ['web_fetch', { message: 'browser_unavailable' }, 'Research browser unavailable', 'browser_unavailable'],
       ['web_fetch', { message: 'pdf_unreadable' }, 'Unreadable PDF', 'pdf_unreadable'],
       ['web_fetch', { message: 'redirect_limit' }, 'Too many redirects', 'redirect_limit'],
       ['web_fetch', { message: 'redirect_invalid' }, 'Invalid redirect', 'redirect_invalid'],
@@ -1202,11 +1207,20 @@ describe('Copilot SDK helpers and transport invariants', () => {
     const userDataPath = path.resolve('desktop', `.test-explored-research-${randomUUID()}`);
     const exploredUrl = 'https://atoz.amazon.work/pmt-prep';
     const jobUrl = 'https://amazon.jobs/en/jobs/123';
+    const failedReads = {
+      'https://amazon.jobs/en/jobs/cancelled': 'cancelled',
+      'https://amazon.jobs/en/jobs/closed': 'browser_unavailable',
+      'https://amazon.jobs/en/jobs/missing': 'http_404',
+    } as const;
     const prep = 'Bar raisers ask about customer obsession.';
-    const readBrowserPage = vi.fn<import('./web-fetch').BrowserPageReader>(async (url) => ({
-      kind: 'page', url: url.href, contentType: 'text/html', title: 'Job', text: 'Job details.',
-      truncated: false, redirects: 0,
-    }));
+    const readBrowserPage = vi.fn<import('./web-fetch').BrowserPageReader>(async (url) => {
+      const code = failedReads[url.href as keyof typeof failedReads];
+      if (code) throw new PublicFetchError(code);
+      return {
+        kind: 'page', url: url.href, contentType: 'text/html', title: 'Job', text: 'Job details.',
+        truncated: false, redirects: 0,
+      };
+    });
     const getBrowser = vi.fn(() => ({ read: readBrowserPage, interact: vi.fn() }));
     const runtime = new CopilotSdkRuntime({ userDataPath, getBrowser });
     const onSource = vi.fn();
@@ -1227,6 +1241,9 @@ describe('Copilot SDK helpers and transport invariants', () => {
           const tool = (name: string) => config.tools!.definitions!.find((item) => item.name === name)!;
           const invoke = { sessionId: 'research', toolCallId: 'call', signal: new AbortController().signal } as never;
           expect(await tool('web_fetch').handler!({ url: jobUrl }, invoke)).toMatchObject({ resultType: 'success' });
+          for (const url of Object.keys(failedReads)) {
+            expect(await tool('web_fetch').handler!({ url }, invoke)).toMatchObject({ resultType: 'failure' });
+          }
           submitResult = await tool('submit_role_brief').handler!({
             roleScope: 'PM-T', seniority: 'L6', competencies: [],
             employerClaims: [{ id: 'prep', sourceId: 'link-1', text: prep, quote: prep }],
@@ -1247,7 +1264,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
         publicContext: { company: 'Amazon', role: 'PM-T' },
         interviewType: 'Loop',
         privateExcerpts: [],
-        publicLinks: [exploredUrl, jobUrl],
+        publicLinks: [exploredUrl, jobUrl, ...Object.keys(failedReads)],
         evidenceRevision: 'evidence-1',
         outputSchema: JSON.parse(await fs.readFile(path.join('agent-assets', 'schemas', 'research.output.schema.json'), 'utf8')),
       } as never, {
@@ -1261,7 +1278,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(prompt?.publicLinks[0]).toMatchObject({ sourceId: 'link-1', url: exploredUrl, text: prep });
       expect(prompt?.publicLinks[1]).not.toHaveProperty('text');
       expect(getBrowser).toHaveBeenCalledWith('research', 'conv-1');
-      expect(onSource).toHaveBeenCalledWith(jobUrl, true);
+      expect(onSource.mock.calls).toEqual([
+        [jobUrl, true],
+        ['https://amazon.jobs/en/jobs/missing', false],
+      ]);
       expect(submitResult).toMatchObject({ resultType: 'success' });
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });

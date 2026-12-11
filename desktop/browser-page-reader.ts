@@ -255,7 +255,10 @@ export class EmbeddedResearchBrowser {
     const scope = Symbol();
     this.setupScope = scope;
     if (this.active && this.active.scope !== scope) this.dispose();
-    const read: BrowserPageReader = (url, options) => this.enqueue(() => this.runRead(url, options, signal, scope));
+    const read: BrowserPageReader = (url, options) => {
+      const queuedAt = Date.now();
+      return this.enqueue(() => this.runRead(url, options, signal, queuedAt, scope));
+    };
     const reader = {
       read,
       interact: (action: BrowserAction, maxLength: number, caller?: AbortSignal) =>
@@ -290,7 +293,8 @@ export class EmbeddedResearchBrowser {
 
   read: BrowserPageReader = (url, options) => {
     const setupSignal = this.setup.signal;
-    return this.enqueue(() => this.runRead(url, options, setupSignal));
+    const queuedAt = Date.now();
+    return this.enqueue(() => this.runRead(url, options, setupSignal, queuedAt));
   };
 
   private enqueue<T>(run: () => Promise<T>) {
@@ -300,17 +304,18 @@ export class EmbeddedResearchBrowser {
   }
 
   private async runRead(
-    url: URL, options: Parameters<BrowserPageReader>[1], setupSignal: AbortSignal, scope?: symbol,
+    url: URL, options: Parameters<BrowserPageReader>[1], setupSignal: AbortSignal, queuedAt: number, scope?: symbol,
   ): Promise<BrowserResult> {
     if (this.owner.isDestroyed() || setupSignal.aborted) throw new PublicFetchError('browser_unavailable');
     if (options.signal.aborted) throw abortError(options.signal);
     this.assertSetupScope(scope);
+    // The deadline starts when the read is queued, so queued reads cannot add up past one deadline.
+    const deadline = (options.deadlineMs && options.deadlineMs > 0 ? options.deadlineMs : 12_000)
+      - (Date.now() - queuedAt);
+    if (deadline <= 0) throw new PublicFetchError('timeout');
     url = normalizePublicWebUrl(url.href);
     this.dispose();
 
-    const deadline = options.deadlineMs && options.deadlineMs > 0
-      ? options.deadlineMs
-      : 12_000;
     const deadlineController = new AbortController();
     const controller = new AbortController();
     let active: ActiveRead | null = null;

@@ -1269,7 +1269,8 @@ function createWebFetchContext(
     },
     onFailure: (url, code: PublicFetchErrorCode) => {
       if (code === 'browser_action_limit') return;
-      hooks.onFailure?.(url);
+      // A cancelled read or a closed browser says nothing about the page.
+      if (code !== 'cancelled' && code !== 'browser_unavailable') hooks.onFailure?.(url);
       addWarning(tracker, {
         code: 'source_unavailable',
         message: code === 'http_403'
