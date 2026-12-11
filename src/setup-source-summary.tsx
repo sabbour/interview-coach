@@ -55,10 +55,10 @@ export function SetupSourceSummaryRows({ sources, packets }: {
         <span className="setup-source setup-source--packet" key={index}>
           Packet: {packet.name}
           {packet.status
-            ? ` — ${statusLabels[packet.status]}${packet.reason ? `: ${packet.reason}` : ''}`
+            ? `: ${statusLabels[packet.status]}${packet.reason ? `: ${packet.reason}` : ''}`
             : packet.omission
-            ? ` — omitted (${omissionLabels[packet.omission]})`
-            : ` — ${packet.includedChars.toLocaleString()} characters used${packet.omittedChars
+            ? `: omitted (${omissionLabels[packet.omission]})`
+            : `: ${packet.includedChars.toLocaleString()} characters used${packet.omittedChars
               ? `, ${packet.omittedChars.toLocaleString()} omitted` : ''}${packet.extractionTruncated
               ? '; file extraction reached its limit' : ''}`}
         </span>

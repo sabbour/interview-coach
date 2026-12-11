@@ -407,6 +407,7 @@ export type InterviewCoachAPI = {
     onActivity: (listener: (step: ActivityStep) => void) => () => void;
   };
   researchBrowser: {
+    setSetupActive: (active: boolean) => Promise<void>;
     setBounds: (request: ResearchBrowserBoundsRequest) => Promise<{ active: true }>;
     close: (request: ResearchBrowserCloseRequest) => Promise<{ closed: true }>;
     onStatus: (listener: (status: ResearchBrowserStatus) => void) => () => void;

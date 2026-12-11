@@ -160,19 +160,24 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+type SetupBrowserTestControls = {
+  emit: (status: ResearchBrowserStatus) => Promise<void>;
+  container: Element;
+};
+
 async function startCall({
   feedback = null as string | null, holdTurn = false, rejectTurns = 0, failFirstProbe = false,
   feedbackOnce = false, noFollowUp = false,
   savedAttempt = null as attempts.SavedAttempt | null,
   prefetch = undefined as InterviewCoachAPI['interview']['prefetch'] | undefined,
   openCapture = undefined as InterviewCoachAPI['speech']['openCapture'] | undefined,
-  beforeStart = undefined as ((browser: {
-    emit: (status: ResearchBrowserStatus) => void;
-    container: Element;
-  }) => Promise<void>) | undefined,
+  beforePrepareReply = undefined as (() => Promise<void>) | undefined,
+  beforeStart = undefined as ((browser: SetupBrowserTestControls) => Promise<void>) | undefined,
+  duringPrepare = undefined as ((browser: SetupBrowserTestControls) => Promise<void>) | undefined,
 } = {}) {
   let browserListener: ((status: ResearchBrowserStatus) => void) | null = null;
   const researchBrowser = {
+    setSetupActive: vi.fn(async (_active: boolean) => {}),
     onStatus: vi.fn((listener: (status: ResearchBrowserStatus) => void) => {
       browserListener = listener;
       return () => { browserListener = null; };
@@ -203,17 +208,20 @@ async function startCall({
   }));
   let activityListener: ((step: ActivityStep) => void) | null = null;
   FakeAudio.textForSize = (size) => synthesized[size - 1] ?? '';
-  const prepare = vi.fn(async (request: PrepareRequest): Promise<PrepareReply> => ({
-    interviewId: request.interviewId,
-    ...REVISIONS,
-    questions: request.restore?.questions ?? [PRACTICE_QUESTION],
-    sourceCount: 0,
-    sourceStatus: 'general_only',
-    warnings: [],
-    backend: 'fixture',
-    roleBrief: ROLE_BRIEF,
-    activities: [],
-  }));
+  const prepare = vi.fn(async (request: PrepareRequest): Promise<PrepareReply> => {
+    await beforePrepareReply?.();
+    return {
+      interviewId: request.interviewId,
+      ...REVISIONS,
+      questions: request.restore?.questions ?? [PRACTICE_QUESTION],
+      sourceCount: 0,
+      sourceStatus: 'general_only',
+      warnings: [],
+      backend: 'fixture',
+      roleBrief: ROLE_BRIEF,
+      activities: [],
+    };
+  });
 
   window.interviewCoach = {
     agent: {
@@ -289,11 +297,13 @@ async function startCall({
     await waitFor(() => Boolean(resume()), 'Resume saved interview');
     await act(async () => resume()!.click());
   } else {
-    await beforeStart?.({
-      emit: (status) => act(() => browserListener?.(status)),
+    const browser = {
+      emit: async (status) => { await act(async () => browserListener?.(status)); },
       container,
-    });
+    } satisfies SetupBrowserTestControls;
+    await beforeStart?.(browser);
     await act(async () => container.querySelector<HTMLButtonElement>('.sample-button')!.click());
+    await duringPrepare?.(browser);
   }
 
   const questionTitle = () => container.querySelector('#question-title')?.textContent?.trim();
@@ -944,7 +954,7 @@ it('reads an approach the candidate already heard without asking Coach again', a
   expect(call.coachRequests).toHaveLength(1);
 });
 
-it('removes the Setup research browser when practice starts and keeps it out of Interview', async () => {
+it('keeps the research browser open during preparation and removes it on call entry', async () => {
   const page: ResearchBrowserStatus = {
     readId: 'read-1',
     state: 'complete',
@@ -952,19 +962,30 @@ it('removes the Setup research browser when practice starts and keeps it out of 
     title: 'Software Development Engineer',
     progress: null,
   };
-  let panelInSetup = false;
+  const prepareStarted = deferred<void>();
+  const finishPrepare = deferred<void>();
   const call = await startCall({
-    beforeStart: async ({ emit, container }) => {
+    beforePrepareReply: () => {
+      prepareStarted.resolve();
+      return finishPrepare.promise;
+    },
+    beforeStart: async ({ emit }) => {
       await emit({ ...page, state: 'loading', progress: 'indeterminate' });
       await emit(page);
-      panelInSetup = container.querySelector('.setup-screen .research-browser')?.textContent
-        ?.includes('Software Development Engineer') ?? false;
+    },
+    duringPrepare: async ({ emit, container }) => {
+      await prepareStarted.promise;
+      const panelText = () => container.querySelector('.setup-screen .research-browser')?.textContent;
+      expect(panelText()).toContain('Software Development Engineer');
+      await emit({ ...page, readId: 'prepared-source', state: 'loading', title: 'Amazon interview guide' });
+      expect(panelText()).toContain('Amazon interview guide');
+      await act(async () => finishPrepare.resolve());
     },
   });
-  expect(panelInSetup).toBe(true);
   expect(call.container.querySelector('.research-browser')).toBeNull();
+  expect(call.researchBrowser.setSetupActive.mock.calls).toEqual([[true], [false]]);
   expect(call.researchBrowser.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({
-    readId: 'read-1',
+    readId: 'prepared-source',
     visible: false,
   }));
 

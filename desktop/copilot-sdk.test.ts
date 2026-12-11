@@ -18,6 +18,7 @@ import {
   FoundryCopilotRequestHandler,
   CopilotSdkRuntime,
   attachActivityBridge,
+  containsPrivateSearchText,
   convertResponsesJsonToSseStream,
   limitResearchSources,
   parseReasoningSummary,
@@ -27,7 +28,77 @@ import {
   uniquePacketNames,
 } from './copilot-sdk';
 
+const amazonCompany = 'Amazon Web Services';
+const amazonRole = 'Principal Technical Product Manager Agentic AI';
+const amazonQuery = `${amazonCompany} ${amazonRole}`;
+const privateProse = 'I led the confidential migration before the internal launch';
+
 describe('Copilot SDK helpers and transport invariants', () => {
+  it('exempts public phrases and blocks eight private words and sensitive identifiers', () => {
+    const packetText = [`${amazonCompany}, ${amazonRole}`, privateProse, 'private@example.com +1 (425) 555-0123 ORION_123'];
+    const knownPublic = [amazonCompany, amazonRole, 'Hiring manager interview'];
+    expect(containsPrivateSearchText(amazonQuery, packetText)).toBe(true);
+    expect(containsPrivateSearchText(amazonQuery, packetText, knownPublic)).toBe(false);
+    expect(containsPrivateSearchText('I led the confidential migration before the', packetText, knownPublic)).toBe(false);
+    expect(containsPrivateSearchText('led the confidential migration before the internal launch', packetText, knownPublic)).toBe(true);
+    for (const identifier of ['private@example.com', '+1 (425) 555-0123', 'ORION_123']) {
+      expect(containsPrivateSearchText(`${amazonCompany} ${identifier}`, packetText, [...knownPublic, identifier])).toBe(true);
+    }
+  });
+
+  it('lets web_search use public packet metadata without sending private prose', async () => {
+    const userDataPath = path.resolve('desktop', `.test-public-packet-search-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response('{"output":[]}'));
+    const searchResults: unknown[] = [];
+    const client = {
+      createSession: async (config: SessionConfig) => ({
+        on: () => () => {},
+        disconnect: async () => {},
+        sendAndWait: async () => {
+          const tool = (name: string) => config.tools!.find((item) => item.name === name)!;
+          const invoke = (toolCallId: string) => ({
+            sessionId: config.sessionId, toolCallId, signal: new AbortController().signal,
+          }) as never;
+          if (config.sessionId?.startsWith('packet-')) {
+            await tool('submit_packet_findings').handler!({
+              fileId: 'amazon-role', kind: 'target_role', summary: amazonQuery, findings: [
+                { field: 'company', text: amazonCompany, quote: amazonCompany },
+                { field: 'title', text: amazonRole, quote: amazonRole },
+              ],
+            }, invoke('findings'));
+          } else {
+            searchResults.push(await tool('web_search').handler!({ query: amazonQuery }, invoke('public')));
+            searchResults.push(await tool('web_search').handler!({ query: privateProse }, invoke('private')));
+            await tool('submit_setup_reply').handler!({
+              kind: 'plan', message: `Practice for ${amazonRole}.`, role: amazonRole,
+              interviewType: 'Hiring manager interview', choices: [], optional: false,
+            }, invoke('reply'));
+          }
+          return { data: { content: '' } };
+        },
+      }),
+      deleteSession: async () => [],
+    };
+    (runtime as unknown as { ensureClient: () => Promise<unknown> }).ensureClient = async () => client;
+    try {
+      const { sources } = await runtime.runSetupTurn({
+        messages: [{ role: 'user', text: 'Help me prepare.' }],
+        excerpts: [{ id: 'amazon-role', name: 'Role.txt', text: `${amazonQuery}\n${privateProse}` }],
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1', deployment: 'model', apiKey: 'key', fetch,
+      });
+      expect(sources?.packetStatuses).toMatchObject([{ id: 'amazon-role', status: 'analyzed' }]);
+      expect(searchResults).toMatchObject([
+        { resultType: 'success' },
+        { resultType: 'failure', error: 'private_data_query' },
+      ]);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(fetch.mock.calls[0]?.[1]?.body).toContain(amazonQuery);
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
   it('keeps web search out of question preparation and other structured operations', async () => {
     const userDataPath = path.resolve('desktop', `.test-prepare-search-${randomUUID()}`);
     const runtime = new CopilotSdkRuntime({ userDataPath });
@@ -471,7 +542,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
           expect.objectContaining({ sourceId: 'candidate', packetKind: 'candidate_experience', packetField: 'project', text: velocityStory }),
         ]),
       });
-      expect(endSetup).toHaveBeenCalledOnce();
+      expect(endSetup).not.toHaveBeenCalled();
       expect(packetConfigs).toHaveLength(3);
       expect(new Set(packetConfigs.map(({ sessionId }) => sessionId)).size).toBe(3);
       expect(workdirs.size).toBe(3);
@@ -511,34 +582,53 @@ describe('Copilot SDK helpers and transport invariants', () => {
         }[],
         options: never,
         deadlineAt?: number,
-      ) => Promise<{ id: string; status: string }[]>;
+      ) => Promise<{ id: string; status: string; reason: string }[]>;
     };
     const client = {
-      createSession: vi.fn(async (config: SessionConfig) => ({
-        on: () => () => {},
-        disconnect: vi.fn(async () => {}),
-        sendAndWait: async ({ prompt }: { prompt: string }) => {
-          const { candidateFile } = JSON.parse(prompt) as {
-            candidateFile: { fileId: string };
-          };
-          if (candidateFile.fileId === 'packet-2') throw new Error('Worker failed.');
-          const source = `Text from ${candidateFile.fileId}.`;
-          await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
-            fileId: candidateFile.fileId,
-            summary: source,
-            kind: 'candidate_experience',
-            findings: [{ field: 'project', text: source, quote: source }],
-          }, {} as never);
-          return { data: { content: '' } };
-        },
-      })),
+      createSession: vi.fn(async (config: SessionConfig) => {
+        const listeners = new Set<(event: SessionEvent) => void>();
+        const emit = (event: unknown) => listeners.forEach((listen) => listen(event as SessionEvent));
+        return {
+          on: (listen: (event: SessionEvent) => void) => {
+            listeners.add(listen);
+            return () => listeners.delete(listen);
+          },
+          disconnect: vi.fn(async () => {}),
+          sendAndWait: async ({ prompt }: { prompt: string }) => {
+            const { candidateFile } = JSON.parse(prompt);
+            expect(path.isAbsolute(candidateFile.path)).toBe(true);
+            expect(path.dirname(candidateFile.path)).toBe(config.workingDirectory);
+            expect(candidateFile).not.toHaveProperty('name');
+            expect(config.systemMessage?.content).toContain('exact absolute `candidateFile.path`');
+            expect(config.systemMessage?.content).toContain('400 or less, omit `view_range`');
+            if (candidateFile.fileId === 'packet-2') {
+              expect(candidateFile).toMatchObject({ displayName: 'Two.md', totalLines: 400 });
+              emit({ type: 'tool.execution_start', data: {
+                toolCallId: 'read', toolName: 'view', arguments: { path: candidateFile.path },
+              } });
+              emit({ type: 'tool.execution_complete', data: {
+                toolCallId: 'read', success: false, error: { message: `Could not open private path: ${candidateFile.path}` },
+              } });
+              return { data: { content: '' } };
+            }
+            const source = `Text from ${candidateFile.fileId}.`;
+            await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
+              fileId: candidateFile.fileId,
+              summary: source,
+              kind: 'candidate_experience',
+              findings: [{ field: 'project', text: source, quote: source }],
+            }, {} as never);
+            return { data: { content: '' } };
+          },
+        };
+      }),
       deleteSession: vi.fn(async () => []),
     };
     internals.ensureClient = async () => client;
     try {
       const results = await internals.analyzePacketFiles([
         { id: 'packet-1', name: 'One.md', text: 'Text from packet-1.' },
-        { id: 'packet-2', name: 'Two.md', text: 'Text from packet-2.' },
+        { id: 'packet-2', name: 'Two.md', text: 'Unreadable line\r\n'.repeat(400) },
         {
           id: 'packet-3',
           name: 'Three.md',
@@ -556,6 +646,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
         ['packet-2', 'failed'],
         ['packet-3', 'partial'],
       ]);
+      expect(results[1]?.reason).toBe('Could not read the file.');
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }
@@ -1198,7 +1289,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
         const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
         for (const [toolCallId, query] of [
           ['search-1', 'Amazon Software Development Engineer interview loop'],
-          ['search-2', 'led the payments migration project interview'],
+          ['search-2', 'Candidate led the payments migration project at Contoso'],
         ]) {
           for (const listener of listeners) {
             listener({

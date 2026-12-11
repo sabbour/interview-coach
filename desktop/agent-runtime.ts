@@ -681,9 +681,11 @@ export class AgentRuntime {
     request: PrepareRequest,
     adapters: AgentAdapters,
     activities?: ActivityRecorder,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (!request.setupConversationId || !request.publicContext.role.trim()) return;
     const bundle = await this.assets.pin(await this.assets.loadCurrent());
+    if (signal?.aborted) return;
     await this.researchForRequest(request, adapters, createAgent(adapters, bundle), bundle.revision, activities);
   }
 

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { connect, createServer, type Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { BrowserWindow, WebContents, WebContentsView } from 'electron';
+import type { BrowserWindow, WebContentsView } from 'electron';
 import {
   abortError, checkWebRedirect, checkWebResponse, headerValue, MAX_WEB_REDIRECTS,
   normalizePublicWebUrl, PublicFetchError, raceWithSignal, resolvePublicAddress, webContentType,
@@ -36,6 +36,7 @@ export type ResearchBrowserBounds = {
 
 type ActiveRead = {
   id: string;
+  scope?: symbol;
   view: WebContentsView;
   session: Electron.Session;
   controller: AbortController;
@@ -43,6 +44,7 @@ type ActiveRead = {
   reject: (error: unknown) => void;
   settled: boolean;
   loaded: boolean;
+  navigation: number;
   contentType: string;
   redirects: number;
   requestedUrl: string;
@@ -173,6 +175,7 @@ export class EmbeddedResearchBrowser {
   private active: ActiveRead | null = null;
   // Aborted when practice starts so pending DNS, proxy, and navigation work stops.
   private setup = new AbortController();
+  private setupScope: symbol | undefined;
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -217,12 +220,32 @@ export class EmbeddedResearchBrowser {
 
   // Setup owns the browser. Start practice cancels pending reads and removes the view.
   endSetup() {
+    this.setupScope = undefined;
     this.setup.abort(new PublicFetchError('browser_unavailable'));
     this.dispose();
   }
 
   beginSetup() {
+    this.setupScope = undefined;
     if (this.setup.signal.aborted) this.setup = new AbortController();
+  }
+
+  get setupSignal() {
+    return this.setup.signal;
+  }
+
+  forSetup() {
+    const signal = this.setupSignal;
+    if (signal.aborted) return undefined;
+    const scope = Symbol();
+    this.setupScope = scope;
+    if (this.active && this.active.scope !== scope) this.dispose();
+    const read: BrowserPageReader = (url, options) => this.enqueue(() => this.runRead(url, options, signal, scope));
+    return {
+      read,
+      interact: (action: BrowserAction, maxLength: number, caller?: AbortSignal) =>
+        this.interact(action, maxLength, caller, scope),
+    };
   }
 
   private dispose() {
@@ -259,9 +282,12 @@ export class EmbeddedResearchBrowser {
     return next;
   }
 
-  private async runRead(url: URL, options: Parameters<BrowserPageReader>[1], setupSignal: AbortSignal): Promise<BrowserResult> {
+  private async runRead(
+    url: URL, options: Parameters<BrowserPageReader>[1], setupSignal: AbortSignal, scope?: symbol,
+  ): Promise<BrowserResult> {
     if (this.owner.isDestroyed() || setupSignal.aborted) throw new PublicFetchError('browser_unavailable');
     if (options.signal.aborted) throw abortError(options.signal);
+    this.assertSetupScope(scope);
     url = normalizePublicWebUrl(url.href);
     this.dispose();
 
@@ -297,11 +323,21 @@ export class EmbeddedResearchBrowser {
     ]);
     const lifetimeSignal = AbortSignal.any([controller.signal, setupSignal]);
     const proxy = await publicEgressProxy(lifetimeSignal);
+    if (scope && scope !== this.setupScope) {
+      proxy.close();
+      clearTimeout(deadlineTimer);
+      throw new PublicFetchError('browser_unavailable');
+    }
     if (!proxy.address || typeof proxy.address === 'string') {
       proxy.close();
       throw new PublicFetchError('fetch_failed');
     }
     const { session, WebContentsView } = await import('electron');
+    if (scope && scope !== this.setupScope) {
+      proxy.close();
+      clearTimeout(deadlineTimer);
+      throw new PublicFetchError('browser_unavailable');
+    }
     const readId = randomUUID();
     const ses = session.fromPartition(`research-${readId}`, { cache: false });
     try {
@@ -313,6 +349,7 @@ export class EmbeddedResearchBrowser {
       await resolvePublicAddress(url, runtimeSignal);
       if (this.owner.isDestroyed()) throw new PublicFetchError('browser_unavailable');
       if (runtimeSignal.aborted) throw abortError(runtimeSignal);
+      this.assertSetupScope(scope);
     } catch (error) {
       proxy.close();
       clearTimeout(deadlineTimer);
@@ -337,6 +374,7 @@ export class EmbeddedResearchBrowser {
     });
     active = {
       id: readId,
+      scope,
       view,
       session: ses,
       controller,
@@ -344,6 +382,7 @@ export class EmbeddedResearchBrowser {
       reject,
       settled: false,
       loaded: false,
+      navigation: 0,
       contentType: '',
       redirects: -1,
       requestedUrl: url.href,
@@ -409,6 +448,9 @@ export class EmbeddedResearchBrowser {
       if (!isMainFrame || isSameDocument) return;
       active.navigationError = undefined;
       active.redirects = -1;
+      active.navigation += 1;
+      active.loaded = false;
+      active.lastSnapshot = null;
     });
     ses.webRequest.onBeforeRequest((request, callback) => {
       if (lifetimeSignal.aborted || blockedResources.has(request.resourceType)
@@ -515,13 +557,16 @@ export class EmbeddedResearchBrowser {
       active.title = title.trim().slice(0, 300);
       this.status(active);
     });
-    contents.on('did-finish-load', () => {
+    const markLoaded = () => {
+      if (active.loaded) return;
       active.loaded = true;
       if (!active.settled) this.status(active, 'reading');
       else if (active.pageUrl && !active.navigationError) this.status(active, 'complete');
-    });
+    };
+    contents.on('dom-ready', markLoaded);
+    contents.on('did-finish-load', markLoaded);
 
-    void this.poll(active, contents, options.maxLength);
+    void this.poll(active, options.maxLength);
     void contents.loadURL(url.href).catch(rejectNavigation);
     return result;
   }
@@ -544,9 +589,22 @@ export class EmbeddedResearchBrowser {
     });
   }
 
-  private async readDom(contents: WebContents, maxLength: number, action?: BrowserAction) {
-    return contents.executeJavaScriptInIsolatedWorld(1001, [{
-      code: `(() => {
+  private async readDom(active: ActiveRead, maxLength: number, action?: BrowserAction): Promise<Snapshot | boolean | undefined> {
+    const navigation = active.navigation;
+    const pageUrl = active.pageUrl;
+    const debug = active.view.webContents.debugger;
+    // Electron's isolated-world helper waits for loading to stop, even after dom-ready.
+    if (!debug.isAttached()) debug.attach();
+    const { frameTree } = await debug.sendCommand('Page.getFrameTree');
+    const { executionContextId } = await debug.sendCommand('Page.createIsolatedWorld', {
+      frameId: frameTree.frame.id, worldName: 'interview-coach-research',
+    });
+    if (active.navigation !== navigation || !active.loaded) return;
+    const { result, exceptionDetails } = await debug.sendCommand('Runtime.evaluate', {
+      contextId: executionContextId,
+      returnByValue: true,
+      expression: `(() => {
+        if (location.href !== ${JSON.stringify(pageUrl)}) return;
         const action = ${JSON.stringify(action ?? { kind: 'snapshot' })};
         if (action.kind === 'scroll') {
           const distance = Math.round(innerHeight * 0.8) * (action.direction === 'up' ? -1 : 1);
@@ -599,30 +657,34 @@ export class EmbeddedResearchBrowser {
           url: location.href, truncated: text.length > ${maxLength},
           refs: controls.map(({ ref, label }) => ({ ref, label })) };
       })()`,
-    }]) as Promise<Snapshot | boolean | undefined>;
+    });
+    if (exceptionDetails) throw new PublicFetchError('fetch_failed');
+    return result?.value;
   }
 
-  interact(action: BrowserAction, maxLength: number, signal?: AbortSignal): Promise<PublicPageResult> {
+  interact(action: BrowserAction, maxLength: number, signal?: AbortSignal, scope?: symbol): Promise<PublicPageResult> {
     const active = this.active;
-    if (!active) return Promise.reject(new PublicFetchError('browser_unavailable'));
+    if (!active || active.scope !== scope || (scope && scope !== this.setupScope)) {
+      return Promise.reject(new PublicFetchError('browser_unavailable'));
+    }
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(new PublicFetchError('timeout')), 10_000);
     const wait = AbortSignal.any([deadline.signal, active.controller.signal, ...(signal ? [signal] : [])]);
     return raceWithSignal(this.enqueue<PublicPageResult>(async () => {
-      if (this.active !== active || this.owner.isDestroyed()) {
+      if (this.active !== active || this.owner.isDestroyed() || (scope && scope !== this.setupScope)) {
         throw new PublicFetchError('browser_unavailable');
       }
-      const contents = active.view.webContents;
       const capture = async () => {
-        if (contents.isLoadingMainFrame()) return;
+        if (!active.loaded) return;
         if (!active.pageUrl) throw new PublicFetchError('browser_unavailable');
         const url = active.pageUrl;
-        const snapshot = await raceWithSignal(this.readDom(contents, maxLength, { kind: 'snapshot' }), wait).catch((error) => {
-          if (active.pageUrl !== url || contents.isLoadingMainFrame()) return;
+        const navigation = active.navigation;
+        const snapshot = await raceWithSignal(this.readDom(active, maxLength, { kind: 'snapshot' }), wait).catch((error) => {
+          if (active.pageUrl !== url || active.navigation !== navigation) return;
           throw error;
         });
         if (!snapshot || typeof snapshot !== 'object' || snapshot.url !== active.pageUrl
-          || contents.isLoadingMainFrame()) return;
+          || active.navigation !== navigation || !active.loaded) return;
         return snapshot;
       };
       try {
@@ -631,7 +693,7 @@ export class EmbeddedResearchBrowser {
         while (!(snapshot = await capture())) await delay(150, undefined, { signal: wait });
         if (action.kind !== 'snapshot') {
           active.navigationError = undefined;
-          if (!await raceWithSignal(this.readDom(contents, maxLength, action), wait)) {
+          if (!await raceWithSignal(this.readDom(active, maxLength, action), wait)) {
             throw new PublicFetchError('invalid_arguments');
           }
           const before = JSON.stringify(snapshot);
@@ -663,23 +725,25 @@ export class EmbeddedResearchBrowser {
     }), wait).finally(() => clearTimeout(timer));
   }
 
+  private assertSetupScope(scope?: symbol) {
+    if (scope && scope !== this.setupScope) throw new PublicFetchError('browser_unavailable');
+  }
+
   private async poll(
     active: ActiveRead,
-    contents: WebContents,
     maxLength: number,
   ) {
     let previousText = '';
+    let previousPage = '';
+    let previousNavigation = -1;
     let stable = 0;
     while (!active.settled && !active.controller.signal.aborted) {
       await delay(250).catch(() => undefined);
-      if (active.settled || !active.loaded || contents.isLoadingMainFrame()) {
-        previousText = '';
-        stable = 0;
-        continue;
-      }
+      if (active.settled || !active.loaded) continue;
+      const navigation = active.navigation;
       try {
-        const snapshot = await this.readDom(contents, maxLength);
-        if (active.settled || !active.loaded || contents.isLoadingMainFrame()) continue;
+        const snapshot = await this.readDom(active, maxLength);
+        if (active.settled || !active.loaded || active.navigation !== navigation) continue;
         if (!snapshot || typeof snapshot !== 'object' || snapshot.url !== active.pageUrl) continue;
         active.title = snapshot.title;
         active.lastSnapshot = snapshot;
@@ -689,8 +753,11 @@ export class EmbeddedResearchBrowser {
           stable = 0;
           continue;
         }
-        stable = snapshot.text === previousText ? stable + 1 : 0;
+        stable = snapshot.text === previousText && snapshot.url === previousPage
+          && navigation === previousNavigation ? stable + 1 : 0;
         previousText = snapshot.text;
+        previousPage = snapshot.url;
+        previousNavigation = navigation;
         if (stable >= 2) {
           this.complete(active, {
             kind: 'page',
@@ -702,6 +769,7 @@ export class EmbeddedResearchBrowser {
           return;
         }
       } catch (error) {
+        if (active.navigation !== navigation) continue;
         this.fail(active, error);
         return;
       }

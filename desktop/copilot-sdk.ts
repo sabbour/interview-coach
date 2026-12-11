@@ -1003,6 +1003,15 @@ function packetPromptFindings(analyses: readonly PacketAnalysis[]) {
   }));
 }
 
+function publicPacketMetadata(analyses: readonly PacketAnalysis[]) {
+  return analyses.flatMap(({ kind, findings }) =>
+    kind === 'target_role' || kind === 'company_context' || kind === 'stage_prep'
+      ? (findings ?? []).filter(({ packetField }) =>
+          ['company', 'title', 'level', 'stage', 'interviewer_role', 'focus_area'].includes(packetField))
+        .map(({ text }) => text)
+      : []);
+}
+
 function packetFileName(packet: PacketItem, index: number) {
   const safeName = (packet.name || packet.id)
     .replace(/[^\w.-]+/g, '_')
@@ -1012,7 +1021,7 @@ function packetFileName(packet: PacketItem, index: number) {
 }
 
 // Bump when the packet worker prompt or findings contract changes.
-const PACKET_ANALYSIS_REVISION = 'packet-worker-v2';
+const PACKET_ANALYSIS_REVISION = 'packet-worker-v3';
 
 function packetAnalysisKey(
   packet: PacketItem,
@@ -1048,6 +1057,7 @@ type WebSearchTracker = {
   typedFailures: Array<{ query: string; toolCallId?: string; cause: SearchFailureCause }>;
   haltedCause?: SearchFailureCause;
   privateTexts?: readonly string[];
+  publicTexts?: readonly string[];
 };
 
 const SAFE_PROVIDER_CODES = new Set([
@@ -1163,22 +1173,41 @@ function searchFailureCause(error: unknown, callerSignal?: AbortSignal): SearchF
   return { kind: 'transport', code: 'transport_error', retryable: true };
 }
 
-function containsPrivateSearchText(query: string, privateTexts: readonly string[]) {
-  const normalizedQuery = ` ${query.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
+export function containsPrivateSearchText(
+  query: string, privateTexts: readonly string[], publicTexts: readonly string[] = [],
+) {
+  const normalize = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const queryText = normalize(query);
+  const normalizedQuery = ` ${queryText} `;
+  const queryWords = queryText.split(' ');
+  const publicWords = queryWords.map(() => false);
+  const metadata = publicTexts.map(normalize).filter(Boolean);
+  for (const value of metadata) {
+    const words = value.split(' ');
+    for (let index = 0; index <= queryWords.length - words.length; index += 1) {
+      if (words.every((word, offset) => word === queryWords[index + offset])) {
+        publicWords.fill(true, index, index + words.length);
+      }
+    }
+  }
+  const phraseLength = 8;
+  const privatePhrases: string[] = [];
+  for (let index = 0; index <= queryWords.length - phraseLength; index += 1) {
+    if (publicWords.slice(index, index + phraseLength).every(Boolean)) continue;
+    const phrase = ` ${queryWords.slice(index, index + phraseLength).join(' ')} `;
+    if (!metadata.some((value) => ` ${value} `.includes(phrase))) privatePhrases.push(phrase);
+  }
   for (const value of privateTexts) {
     const rawValue = value.slice(0, 24_000);
     for (const match of rawValue.matchAll(
       /(?:[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.[\p{L}]{2,}|(?:\+?\d[\d ()-]{7,}\d)|\b(?=[A-Z0-9_-]*[0-9_])[A-Z][A-Z0-9_-]{4,}\b)/gu,
     )) {
-      const sensitive = match[0].toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+      const sensitive = normalize(match[0]);
       if (sensitive && normalizedQuery.includes(` ${sensitive} `)) return true;
     }
-    const words = value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim().split(/\s+/).filter(Boolean);
-    const phraseLength = words.length < 5 ? Math.min(words.length, 4) : 5;
-    if (phraseLength < 2) continue;
-    for (let index = 0; index <= words.length - phraseLength; index += 1) {
-      const phrase = ` ${words.slice(index, index + phraseLength).join(' ')} `;
-      if (normalizedQuery.includes(phrase)) return true;
+    if (privatePhrases.length) {
+      const normalizedPrivate = ` ${normalize(value)} `;
+      if (privatePhrases.some((phrase) => normalizedPrivate.includes(phrase))) return true;
     }
   }
   return false;
@@ -1441,7 +1470,7 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
           'Public web search stopped because Foundry configuration rejected it. Report the remaining gaps.',
         );
       }
-      if (containsPrivateSearchText(query, tracker.privateTexts ?? [])) {
+      if (containsPrivateSearchText(query, tracker.privateTexts ?? [], tracker.publicTexts)) {
         return fail(
           query,
           { kind: 'query', code: 'private_data_query', retryable: true },
@@ -2434,7 +2463,7 @@ export type CopilotSdkRuntimeOptions = {
   resourcesPath?: string;
   setupFailureLog?: (entry: FoundrySetupFailure) => void;
   readBrowserPage?: import('./web-fetch').BrowserPageReader;
-  getBrowser?: (operation: 'setup' | 'research') => Pick<EmbeddedResearchBrowser, 'read' | 'interact' | 'endSetup'> | undefined;
+  getBrowser?: (operation: 'setup' | 'research') => Pick<EmbeddedResearchBrowser, 'read' | 'interact'> | undefined;
 };
 
 export type CopilotSetupTurnInput = {
@@ -2778,7 +2807,7 @@ export class CopilotSdkRuntime {
     const client = await this.ensureClient();
     const sessionId = `packet-${randomUUID()}`;
     const packetDirectory = await this.materializePackets(sessionId, [packet]);
-    const filePath = path.join(packetDirectory, packetFileName(packet, 0));
+    const filePath = path.resolve(packetDirectory, packetFileName(packet, 0));
     const sessionCtx: SessionTransportContext = {
       operation: 'research',
       endpoint: options.endpoint,
@@ -2792,6 +2821,8 @@ export class CopilotSdkRuntime {
     let submitted: PacketAnalysis | undefined;
     let submitFailures = 0;
     let session: CopilotSession | undefined;
+    let unsubscribeRead = () => {};
+    let readFailed = false;
 
     const accept = (candidate: unknown) => {
       if (!isRecord(candidate)
@@ -2871,8 +2902,8 @@ export class CopilotSdkRuntime {
         systemPrompt: [
           'Analyze only the one staged candidate file supplied in candidateFile.',
           'Choose exactly one kind based on the main purpose of this file. Do not infer missing facts.',
-          'Use view, rg, or glob to inspect the file. For a small file, read it whole.',
-          'For a large file, retrieve bounded sections around relevant facts. Do not paste the file into a prompt.',
+          'First call `view` with `path` set to the exact absolute `candidateFile.path`. Do not use the display name as the path.',
+          'If `candidateFile.totalLines` is 400 or less, omit `view_range`. For longer files, use `view_range` to read relevant sections.',
           'Use stage_prep for instructions or notes about a specific interview round, target_role for the job the candidate wants, candidate_experience for work the candidate did, and company_context for background on the product or team.',
           `Extract one finding per fact. Use these fields for the selected kind: ${JSON.stringify(PACKET_FIELDS)}.`,
           'For stage, title, level, and focus_area, put the actual name or label in text. Keep all quotes short. Do not make up questions or cases.',
@@ -2895,17 +2926,31 @@ export class CopilotSdkRuntime {
         new Map([[packetFileName(packet, 0), packet.name]]),
         true,
       ).dispose;
+      const readCalls = new Set<string>();
+      unsubscribeRead = session.on((event) => {
+        if (event.type === 'tool.execution_start' && event.data.toolName === 'view') {
+          readCalls.add(event.data.toolCallId);
+        } else if (event.type === 'tool.execution_complete' && readCalls.delete(event.data.toolCallId)) {
+          readFailed = !event.data.success || Boolean(event.data.error);
+        }
+      });
       const event = await session.sendAndWait({
         prompt: JSON.stringify({
           candidateFile: {
             fileId: packet.id,
-            name: packet.name,
+            displayName: packet.name,
             path: filePath,
+            totalLines: packet.text.replace(/(?:\r\n|[\r\n])$/, '').split(/\r\n|[\r\n]/).length,
             totalChars: packet.text.length,
             extractionStatus: packet.extractionStatus ?? 'complete',
           },
         }),
-      }, remainingWorkerMs());
+      }, remainingWorkerMs()).catch((error) => {
+        if (!readFailed) throw error;
+      });
+      if (readFailed) {
+        return { id: packet.id, name: packet.name, status: 'failed', reason: 'Could not read the file.' };
+      }
       if (sessionCtx.terminalError) throw sessionCtx.terminalError;
       if (!submitted) {
         const fallback = event?.data?.content?.trim();
@@ -2931,6 +2976,7 @@ export class CopilotSdkRuntime {
       }
       throw error;
     } finally {
+      unsubscribeRead();
       bridge.dispose();
       this.requestHandler.unregisterSession(sessionId);
       if (session) await session.disconnect().catch(() => {});
@@ -3197,12 +3243,13 @@ export class CopilotSdkRuntime {
   }
 
   async runSetupTurn(input: CopilotSetupTurnInput): Promise<CopilotSetupTurnOutput> {
+    const browser = this.options.getBrowser?.('setup');
     const convKey = input.conversationId?.trim();
-    if (!convKey) return this.executeSetupTurn(input);
+    if (!convKey) return this.executeSetupTurn(input, browser);
     const epoch = this.setupEpochs.get(convKey) ?? 0;
     this.setupEpochs.set(convKey, epoch);
     const previous = this.setupLocks.get(convKey) ?? Promise.resolve();
-    const current = previous.catch(() => {}).then(() => this.executeSetupTurn(input, epoch));
+    const current = previous.catch(() => {}).then(() => this.executeSetupTurn(input, browser, epoch));
     const tracked = current.then(() => {}, () => {});
     this.setupLocks.set(convKey, tracked);
     try {
@@ -3223,6 +3270,7 @@ export class CopilotSdkRuntime {
 
   private async executeSetupTurn(
     input: CopilotSetupTurnInput,
+    browser: ReturnType<NonNullable<CopilotSdkRuntimeOptions['getBrowser']>>,
     setupEpoch?: number,
   ): Promise<CopilotSetupTurnOutput> {
     const conversationId = input.conversationId?.trim() || undefined;
@@ -3440,7 +3488,6 @@ export class CopilotSdkRuntime {
     };
     this.requestHandler.registerSession(sessionId, sessionCtx);
 
-    const browser = this.options.getBrowser?.('setup');
     const turnState: SetupTurnHookState = {
       packets,
       searchTracker: {
@@ -3459,6 +3506,7 @@ export class CopilotSdkRuntime {
         sourceProvenanceByUrl: new Map(),
         userSuppliedUrls: new Set(candidateSourceUrls.keys()),
         privateTexts: [...privateTexts],
+        publicTexts: [input.company ?? '', ...publicPacketMetadata(packetAnalyses)],
         warnings: [],
         typedFailures: [],
       },
@@ -3681,6 +3729,7 @@ export class CopilotSdkRuntime {
     request: ToolResearchRequest,
     options: CopilotAdapterOptions,
     deadlineMs = OPERATION_DEADLINES.research,
+    browser = this.options.getBrowser?.('research') ?? null,
   ) {
     normalizeFoundryEndpoint(options.endpoint);
     if (!options.deployment.trim() || options.deployment.length > 128) {
@@ -3710,13 +3759,12 @@ export class CopilotSdkRuntime {
       .map(sanitizeHttpsUrl)
       .filter((url): url is string => Boolean(url))
       .map(sanitizeUrlForPrompt);
-    const browser = this.options.getBrowser?.('research');
     const searchTracker: WebSearchTracker = {
       endpoint: options.endpoint,
       deployment: options.deployment,
       apiKey: options.apiKey,
       fetch: options.fetch,
-      browser,
+      browser: browser ?? undefined,
       readBrowserPage: browser?.read ?? this.options.readBrowserPage,
       // Each returned excerpt must fit the public evidence budget even after a full turn of actions.
       browserTextLimit: browser ? Math.floor(MAX_TOTAL_CHARACTERS / MAX_BROWSER_ACTIONS) : undefined,
@@ -3729,6 +3777,8 @@ export class CopilotSdkRuntime {
       sourceProvenanceByUrl: new Map(),
       userSuppliedUrls: new Set(promptPublicLinks.map(publicWebUrlKey).filter((key) => key !== null)),
       privateTexts: request.privateExcerpts.map(({ text }) => text),
+      publicTexts: [request.publicContext.company, request.publicContext.role, request.interviewType ?? '',
+        ...publicPacketMetadata(packetAnalyses)],
       warnings: [],
       typedFailures: [],
     };
@@ -3932,7 +3982,6 @@ export class CopilotSdkRuntime {
       this.logFailure('research', sessionCtx.lastPayload ? 'output' : 'request', 'request_failed', failure, sessionCtx, []);
       throw failure;
     } finally {
-      browser?.endSetup();
       bridge.dispose(bridgeErrorCode);
       this.requestHandler.unregisterSession(sessionId);
       if (session) await session.disconnect().catch(() => {});
@@ -4253,6 +4302,7 @@ export class CopilotSdkRuntime {
   }
 
   createAgentAdapters(options: CopilotAdapterOptions): AgentAdapters {
+    const browser = this.options.getBrowser?.('research') ?? null;
     const stableOptions: CopilotAdapterOptions = {
       ...options,
       ...(options.searchContext
@@ -4264,7 +4314,7 @@ export class CopilotSdkRuntime {
     const researchWithTools: ToolResearchAdapter = {
       research: (request) => this.retryProviderOperation(
         'research',
-        (deadlineMs) => this.runResearchWithTools(request, stableOptions, deadlineMs),
+        (deadlineMs) => this.runResearchWithTools(request, stableOptions, deadlineMs, browser),
       ),
     };
     const responses: AgentAdapters['responses'] = {

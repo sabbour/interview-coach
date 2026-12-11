@@ -28,9 +28,9 @@ describe('Setup source summary', () => {
       { name: 'Copy.txt', includedChars: 0, omittedChars: 120, omission: 'duplicate' },
       { name: 'Extra.txt', includedChars: 0, omittedChars: 30, omission: 'packet_limit' },
     ]} />);
-    expect(markup).toContain('Resume.txt — 100 characters used, 20 omitted; file extraction reached its limit');
-    expect(markup).toContain('Copy.txt — omitted (duplicate file)');
-    expect(markup).toContain('Extra.txt — omitted (10-packet limit)');
+    expect(markup).toContain('Resume.txt: 100 characters used, 20 omitted; file extraction reached its limit');
+    expect(markup).toContain('Copy.txt: omitted (duplicate file)');
+    expect(markup).toContain('Extra.txt: omitted (10-packet limit)');
   });
   it('ends every packet row with one final status and no queue narration', () => {
     const reading = ['Resume.txt', 'Role.txt', 'Notes.txt', 'Lost.txt'].map((name, index) => ({
@@ -39,12 +39,12 @@ describe('Setup source summary', () => {
     const markup = renderToStaticMarkup(<SetupSourceSummaryRows packets={finalizePacketSources(reading, [
       { id: 'packet-1', name: 'Resume.txt', status: 'analyzed', reason: '' },
       { id: 'packet-2', name: 'Role.txt', status: 'analyzed', reason: '' },
-      { id: 'packet-3', name: 'Notes.txt', status: 'timed_out', reason: 'Packet analysis timed out.' },
+      { id: 'packet-3', name: 'Notes.txt', status: 'failed', reason: 'Could not read the file.' },
     ])} />);
-    expect(markup).toContain('Resume.txt — analyzed');
-    expect(markup).toContain('Role.txt — analyzed');
-    expect(markup).toContain('Notes.txt — timed out: Packet analysis timed out.');
-    expect(markup).toContain('Lost.txt — failed');
+    expect(markup).toContain('Resume.txt: analyzed');
+    expect(markup).toContain('Role.txt: analyzed');
+    expect(markup).toContain('Notes.txt: failed: Could not read the file.');
+    expect(markup).toContain('Lost.txt: failed');
     expect(markup).not.toMatch(/queued|reading|packet worker/i);
   });
 });

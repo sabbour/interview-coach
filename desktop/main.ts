@@ -519,6 +519,12 @@ function registerIpcHandlers() {
     assertWindowStateReply(reply);
     return reply;
   });
+  ipcMain.handle('researchBrowser.setupActive', (event, active: unknown) => {
+    requireTrustedFrame(event);
+    if (typeof active !== 'boolean') throw new TypeError('Invalid Setup state.');
+    if (active) researchBrowser?.beginSetup();
+    else researchBrowser?.endSetup();
+  });
   ipcMain.handle('researchBrowser.bounds', (event, request: unknown) => {
     requireTrustedFrame(event);
     assertResearchBrowserBoundsRequest(request);
@@ -583,7 +589,10 @@ function registerIpcHandlers() {
   ipcMain.handle('interview:clear-setup', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertClearSetupRequest(request);
-    researchBrowser?.endSetup();
+    if (researchBrowser && !researchBrowser.setupSignal.aborted) {
+      researchBrowser.endSetup();
+      researchBrowser.beginSetup();
+    }
     await agentRuntimeReady;
     agentRuntime.clearSetupResearch(request.conversationId);
     await copilotSdkRuntime?.clearSetupConversation(request.conversationId);
@@ -595,12 +604,13 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.setup', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSetupRequest(request);
-    researchBrowser?.beginSetup();
+    const setupSignal = researchBrowser?.setupSignal;
     await agentRuntimeReady;
     let activities: ReturnType<typeof createActivityRecorder> | undefined;
     try {
       const apiKey = smokeMode ? 'fixture-key'
         : requireConnectionKey(await connectionKeys.resolve('foundry', request.endpoint));
+      if (setupSignal?.aborted) throw new Error('Setup closed.');
       const userTurnCount = request.messages.filter((message) => message.role === 'user').length;
       activities = createActivities({
         kind: 'setup',
@@ -660,7 +670,8 @@ function registerIpcHandlers() {
         fetch: smokeFetch,
       });
       assertSetupReply(reply);
-      if (request.conversationId && reply.kind === 'plan' && reply.role.trim()) {
+      if (!smokeMode && !setupSignal?.aborted
+        && request.conversationId && reply.kind === 'plan' && reply.role.trim()) {
         const userText = request.messages
           .filter(({ role }) => role === 'user')
           .map(({ text }) => text)
@@ -692,24 +703,23 @@ function registerIpcHandlers() {
             responsesDeployment: request.deployment,
           },
         };
-        const researchAdapters = smokeMode
-          ? undefined
-          : copilotSdkRuntime?.createAgentAdapters({
-              endpoint: request.endpoint,
-              deployment: request.deployment,
-              apiKey,
-              activities,
-              privateExcerpts,
-              searchContext: {
-                company: researchRequest.publicContext.company,
-                role: researchRequest.publicContext.role,
-                interviewType: researchRequest.interviewType,
-              },
-            });
-        if (researchAdapters) {
-          await agentRuntime.prewarmSetupResearch(researchRequest, researchAdapters, activities)
-            .catch(() => {});
-        }
+        const prefetchActivities = createActivityRecorder({
+          kind: 'prefetch', interviewId: request.conversationId, sequence: userTurnCount,
+        });
+        const researchAdapters = copilotSdkRuntime.createAgentAdapters({
+          endpoint: request.endpoint,
+          deployment: request.deployment,
+          apiKey,
+          activities: prefetchActivities,
+          privateExcerpts,
+          searchContext: {
+            company: researchRequest.publicContext.company,
+            role: researchRequest.publicContext.role,
+            interviewType: researchRequest.interviewType,
+          },
+        });
+        void agentRuntime.prewarmSetupResearch(researchRequest, researchAdapters, prefetchActivities, setupSignal)
+          .catch(() => {});
       }
       const result = {
         ...reply,
@@ -730,7 +740,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.prepare', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertPrepareRequest(request);
-    researchBrowser?.endSetup();
+    const setupSignal = researchBrowser?.setupSignal.aborted ? undefined : researchBrowser?.setupSignal;
     await agentRuntimeReady;
     const activities = createActivities({ kind: 'prepare', interviewId: request.interviewId });
     let captured: ActiveConnectionSecrets;
@@ -743,13 +753,14 @@ function registerIpcHandlers() {
         throw new Error('Foundry endpoint, deployment, and key are required for tailored interviews.');
       }
       captured = await captureInterviewSecrets(request.providerSettings, connectionKeys);
+      if (setupSignal?.aborted) throw new Error('Setup closed.');
       activeConnectionSecrets.set(request.interviewId, captured);
       const reply = await agentRuntime.prepare(request, activities);
       assertPrepareReply(reply, request);
       if (request.setupConversationId) {
         agentRuntime.clearSetupResearch(request.setupConversationId);
       }
-      if (!request.restore) {
+      if (!request.restore && !setupSignal?.aborted) {
         await copilotSdkRuntime?.clearSetupConversations();
       }
       return reply;
@@ -2651,9 +2662,7 @@ async function initializeAgentRuntime() {
     packaged: app.isPackaged,
     resourcesPath: process.resourcesPath,
     setupFailureLog,
-    getBrowser: (operation) => operation === 'setup'
-      ? researchBrowser ?? undefined
-      : mainWindow && !mainWindow.isDestroyed() ? new EmbeddedResearchBrowser(mainWindow, null) : undefined,
+    getBrowser: () => researchBrowser?.forSetup(),
   });
   if ((smokeMode && !verificationScreenshotsMode) || foundrySmokeMode) {
     await copilotSdkRuntime.warmup();

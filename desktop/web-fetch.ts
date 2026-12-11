@@ -7,7 +7,7 @@ import { defineTool, type Tool, type ToolResultObject } from '@github/copilot-sd
 import { extractPdfDocumentText, PdfExtractTimeoutError, type PdfTaskOpener } from './packet-extractor';
 
 export const WEB_FETCH_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Edg/156.0.4314.58 InterviewCoachResearch/0.1.0';
-export const WEB_FETCH_ACCEPT = 'text/html, application/xhtml+xml, text/plain, text/markdown;q=0.9, application/pdf;q=0.8';
+export const WEB_FETCH_ACCEPT = 'text/html, application/xhtml+xml, text/plain, text/markdown;q=0.9, application/json;q=0.9, application/xml;q=0.9, application/pdf;q=0.8';
 export const WEB_FETCH_TIMEOUT_MS = 12_000;
 export const WEB_FETCH_MAX_BODY_BYTES = 1_000_000;
 export const WEB_FETCH_MAX_PDF_BYTES = 5_000_000;
@@ -563,7 +563,10 @@ export async function fetchPublicWebPage(
       checkWebResponse(url, response.statusCode, redirects);
       const contentType = webContentType(response.headers);
       const isPdf = PDF_CONTENT_TYPES.has(contentType);
-      if (!isPdf && (!contentType.startsWith('text/') || contentType === 'text/html')) {
+      const isText = (contentType.startsWith('text/') && contentType !== 'text/html')
+        || contentType === 'application/json' || contentType === 'application/xml'
+        || /^[^/\s]+\/[^/\s]+\+(?:json|xml)$/.test(contentType);
+      if (!isPdf && !isText) {
         throw new PublicFetchError('unsupported_content_type');
       }
       const body = await decodeBody(response, isPdf

@@ -108,11 +108,31 @@ describe('app-owned public web fetch', () => {
     })).resolves.toMatchObject({
       url: 'https://example.test/final', retrievalMethod: 'browser', text: 'Rendered', truncated: true,
     });
+
     expect(readBrowserPage).toHaveBeenCalledOnce();
     expect(request).not.toHaveBeenCalled();
     await expect(fetchPublicWebPage('https://example.test/root', {}, { request }))
       .rejects.toMatchObject({ code: 'browser_unavailable' });
     expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['application/json; charset=utf-8', '{"jobs":["Principal Technical Product Manager"]}'],
+    ['application/problem+json', '{"title":"Jobs feed"}'],
+    ['application/xml', '<jobs>Product manager</jobs>'],
+    ['application/atom+xml', '<feed>Product manager</feed>'],
+    ['text/plain', 'Product manager'],
+  ])('reads bounded %s with public provenance', async (contentType, body) => {
+    const url = 'https://www.amazon.jobs/en/search.json?base_query=product+manager';
+    const request = vi.fn(async () => response(200, {
+      'content-type': contentType, 'content-encoding': 'gzip',
+    }, [gzipSync(body)]));
+    await expect(fetchPublicWebPage(url, { maxLength: 10 }, dependencies(request))).resolves.toMatchObject({
+      requestedUrl: url, url, contentType: contentType.split(';')[0], retrievalMethod: 'direct',
+      text: body.slice(0, 10), truncated: true,
+    });
+    await expect(fetchPublicWebPage(url, {}, dependencies(request, undefined, { maxBodyBytes: 8 })))
+      .rejects.toMatchObject({ code: 'body_too_large' });
   });
 
   it('returns a distinct timeout code when a request does not complete', async () => {

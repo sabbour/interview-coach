@@ -680,9 +680,11 @@ function App() {
     });
   }, []);
 
+  const isSetupScreen = screen === 'setup';
   useEffect(() => {
-    if (screen !== 'setup') setResearchBrowserStatus(null);
-  }, [screen]);
+    if (!isSetupScreen) setResearchBrowserStatus(null);
+    void window.interviewCoach?.researchBrowser?.setSetupActive?.(isSetupScreen).catch(() => {});
+  }, [isSetupScreen]);
 
   useEffect(() => {
     setSetupCommandIndex(0);
@@ -988,8 +990,6 @@ function App() {
     if (!window.interviewCoach) throw new Error('Desktop bridge is unavailable.');
     const urls = urlsFromText(brief);
     const { excerpts: packetExcerpts } = await buildPacketExcerpts(selectedPacket);
-    // The research browser belongs to Setup. Main closes its view when prepare starts.
-    setResearchBrowserStatus(null);
     return window.interviewCoach.interview.prepare({
       interviewId,
       publicContext: {
@@ -2885,16 +2885,12 @@ function App() {
     setDismissedSetupCommandQuery('');
     setupScrollNearBottomRef.current = true;
 
-    await captureCancellation.catch(() => {});
-    if (window.interviewCoach) {
-      try {
-        await window.interviewCoach.interview.clearSetup({ conversationId });
-      } catch {
-        if (isCurrentClear()) {
-          setSetupMessage('The previous setup did not close. You can start a new setup.');
-        }
+    const clear = window.interviewCoach?.interview.clearSetup({ conversationId }).catch(() => {
+      if (isCurrentClear()) {
+        setSetupMessage('The previous setup did not close. You can start a new setup.');
       }
-    }
+    });
+    await Promise.all([captureCancellation.catch(() => {}), clear]);
   };
 
   const clearSetupDraft = () => {

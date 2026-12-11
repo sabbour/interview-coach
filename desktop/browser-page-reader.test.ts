@@ -31,6 +31,7 @@ let statuses: ResearchBrowserStatus[] = [];
 let onStatus: (status: ResearchBrowserStatus) => void = () => {};
 const closePage = vi.fn();
 const snapshot = vi.fn();
+const isLoadingMainFrame = vi.fn(() => false);
 const loadedPage = vi.fn();
 const setProxy = vi.fn();
 let proxyDelay = 0;
@@ -66,8 +67,19 @@ vi.mock('electron', () => ({
       setWindowOpenHandler: (handler: typeof openWindow) => { openWindow = handler; },
       setAudioMuted() {}, setWebRTCIPHandlingPolicy() {},
       getTitle: () => '',
-      executeJavaScriptInIsolatedWorld: snapshot,
-      isLoadingMainFrame: () => false,
+      isLoadingMainFrame,
+      debugger: {
+        isAttached: () => true,
+        sendCommand: async (method: string, params: { expression?: string; contextId?: number } = {}) => {
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+          if (method === 'Page.createIsolatedWorld') return { executionContextId: 1001 };
+          if (method === 'Runtime.evaluate') {
+            expect(params.contextId).toBe(1001);
+            return { result: { value: await snapshot(params.expression) } };
+          }
+          throw new Error(`Unexpected debugger command: ${method}`);
+        },
+      },
       isDestroyed: () => false,
       close: (options: unknown) => {
         closePage(options);
@@ -116,6 +128,7 @@ beforeEach(() => {
   viewVisible.mockClear();
   childViews.clear();
   snapshot.mockReset();
+  isLoadingMainFrame.mockReturnValue(false);
   onLoad = () => {};
   proxyDelay = 0;
   const owner = new ElectronBrowserWindow({} as never);
@@ -147,10 +160,32 @@ describe('isolated research browser', () => {
     expect(childViews.size).toBe(1);
   });
 
+  it('reads an Amazon Jobs page after DOM ready without waiting for its trackers', async () => {
+    const url = 'https://www.amazon.jobs/en/jobs/123/principal-technical-product-manager';
+    const text = 'Principal Technical Product Manager, Agentic AI';
+    isLoadingMainFrame.mockReturnValue(true);
+    onLoad = async (page) => {
+      await request(url);
+      response(200, { 'content-type': ['text/html'] }, url);
+      page.emit('dom-ready');
+      await request('https://metrics.example/pixel', 'image');
+    };
+    snapshot.mockResolvedValue({ url, text, title: 'Amazon Jobs', truncated: false });
+    await expect(fetchPublicWebPage(url, {}, { readBrowserPage: reader, timeoutMs: 1_500 }))
+      .resolves.toMatchObject({ text, retrievalMethod: 'browser' });
+    expect(statuses.at(-1)).toMatchObject({ state: 'complete' });
+    await expect(host.interact({ kind: 'snapshot' }, 100)).resolves.toMatchObject({ text });
+    host.endSetup();
+  });
+
   it.each([
     [200, { 'Content-Type': ['application/pdf'] }, { kind: 'file', url: startUrl }],
     [200, { 'Content-Type': ['text/plain'], 'Content-Disposition': ['attachment; filename=notes.txt'] },
       { kind: 'file', url: startUrl }],
+    [200, { 'Content-Type': ['application/json; charset=utf-8'] },
+      { kind: 'file', url: startUrl, contentType: 'application/json' }],
+    [200, { 'Content-Type': ['application/atom+xml'] },
+      { kind: 'file', url: startUrl, contentType: 'application/atom+xml' }],
     [403, { 'Content-Type': ['application/pdf'] }, { code: 'http_403' }],
   ] as const)('uses main-frame headers (HTTP %s) before opening a file or reading text', async (status, headers, expected) => {
     onLoad = async () => {
@@ -366,8 +401,7 @@ describe('research browser panel lifecycle', () => {
     const nextUrl = 'https://careers.example/role';
     onLoad = loadPage;
     let page = { url: startUrl, text: 'Open role', refs: [{ ref: 'first-1', label: 'Read more' }] };
-    snapshot.mockImplementation(async (world: number, [{ code }]: { code: string }[]) => {
-      expect(world).toBe(1001);
+    snapshot.mockImplementation(async (code: string) => {
       const action = JSON.parse(code.match(/const action = (.+);/)![1]);
       if (action.kind === 'click' && action.target === 'first-1') {
         page = { ...page, text: 'First expanded detail.', refs: [{ ref: 'first-2', label: 'View role' }] };
@@ -471,5 +505,46 @@ describe('research browser panel lifecycle', () => {
     snapshot.mockResolvedValue({ url: startUrl, text: 'Next setup', title: 'Next', truncated: false });
     await expect(fetchPublicWebPage(startUrl, {}, { readBrowserPage: reader }))
       .resolves.toMatchObject({ text: 'Next setup' });
+  });
+
+  it('does not let an old tool session interact with a different session or reopen after Clear Setup', async () => {
+    onLoad = loadPage;
+    snapshot.mockResolvedValue({ url: startUrl, text: 'Role details', title: 'Title', truncated: false });
+    const setup = host.forSetup()!;
+    const research = host.forSetup()!;
+    await fetchPublicWebPage(startUrl, {}, { readBrowserPage: research.read });
+    await expect(setup.interact({ kind: 'snapshot' }, 100)).rejects.toMatchObject({ code: 'browser_unavailable' });
+    await expect(research.interact({ kind: 'snapshot' }, 100)).resolves.toMatchObject({ text: 'Role details' });
+
+    host.endSetup();
+    expect(host.forSetup()).toBeUndefined();
+    host.beginSetup();
+    await expect(fetchPublicWebPage(startUrl, {}, { readBrowserPage: research.read }))
+      .rejects.toMatchObject({ code: 'browser_unavailable' });
+    expect(loadedPage).toHaveBeenCalledOnce();
+  });
+
+  it('does not let a stale scoped read replace a newer browser scope', async () => {
+    proxyDelay = 50;
+    const stale = host.forSetup()!;
+    const staleRead = fetchPublicWebPage(startUrl, {}, { readBrowserPage: stale.read });
+    await vi.waitFor(() => expect(setProxy).toHaveBeenCalledOnce());
+
+    onLoad = loadPage;
+    snapshot.mockResolvedValue({
+      url: startUrl,
+      text: 'Current role details',
+      title: 'Current role',
+      truncated: false,
+    });
+    const current = host.forSetup()!;
+    const currentRead = fetchPublicWebPage(startUrl, {}, { readBrowserPage: current.read });
+
+    await expect(staleRead).rejects.toMatchObject({ code: 'browser_unavailable' });
+    await expect(currentRead).resolves.toMatchObject({ text: 'Current role details' });
+    expect(loadedPage).toHaveBeenCalledOnce();
+    expect(childViews.size).toBe(1);
+    await expect(current.interact({ kind: 'snapshot' }, 100))
+      .resolves.toMatchObject({ text: 'Current role details' });
   });
 });

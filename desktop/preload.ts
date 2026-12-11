@@ -120,6 +120,10 @@ const api: InterviewCoachAPI = {
     },
   },
   researchBrowser: {
+    setSetupActive: async (active) => {
+      if (typeof active !== 'boolean') throw new TypeError('Invalid Setup state.');
+      await ipcRenderer.invoke('researchBrowser.setupActive', active);
+    },
     setBounds: async (request) => {
       assertResearchBrowserBoundsRequest(request);
       const reply: unknown = await ipcRenderer.invoke('researchBrowser.bounds', request);
