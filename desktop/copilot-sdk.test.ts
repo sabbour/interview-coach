@@ -5,10 +5,9 @@ import { describe, expect, it, vi } from 'vitest';
 import type {
   CopilotSession,
   PermissionRequest,
-  PermissionRequestResult,
-  SessionConfig,
+  CreateSessionOptions as SessionConfig,
   SessionEvent,
-} from '@github/copilot-sdk';
+} from '@microsoft/copilot-sdk';
 import { AgentAdapterError } from '@agent-core';
 import { createActivityRecorder, runDeciderActivity } from './activity';
 import { isActivitySteps } from './contracts';
@@ -33,6 +32,11 @@ const amazonRole = 'Principal Technical Product Manager Agentic AI';
 const amazonQuery = `${amazonCompany} ${amazonRole}`;
 const privateProse = 'I led the confidential migration before the internal launch';
 
+function toolAllowlist(config: SessionConfig | undefined) {
+  const allowed = config?.tools?.availableTools;
+  return allowed && 'toArray' in allowed ? allowed.toArray() : allowed;
+}
+
 describe('Copilot SDK helpers and transport invariants', () => {
   it('exempts public phrases and blocks eight private words and sensitive identifiers', () => {
     const packetText = [`${amazonCompany}, ${amazonRole}`, privateProse, 'private@example.com +1 (425) 555-0123 ORION_123'];
@@ -56,7 +60,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
         on: () => () => {},
         disconnect: async () => {},
         sendAndWait: async () => {
-          const tool = (name: string) => config.tools!.find((item) => item.name === name)!;
+          expect(config.tools?.programmaticToolCalling).toEqual({ enabled: true });
+          expect(toolAllowlist(config)).toContain('builtin:run_program');
+          expect(toolAllowlist(config)).not.toContain('builtin:web_search');
+          const tool = (name: string) => config.tools!.definitions!.find((item) => item.name === name)!;
           const invoke = (toolCallId: string) => ({
             sessionId: config.sessionId, toolCallId, signal: new AbortController().signal,
           }) as never;
@@ -146,8 +153,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
 
     try {
       const prepared = await run('prepare');
-      const searchTool = prepared?.tools?.find(({ name }) => name === 'web_search');
-      const fetchTool = prepared?.tools?.find(({ name }) => name === 'web_fetch');
+      const searchTool = prepared?.tools?.definitions?.find(({ name }) => name === 'web_search');
+      const fetchTool = prepared?.tools?.definitions?.find(({ name }) => name === 'web_fetch');
       expect(searchTool).toBeUndefined();
       expect(fetchTool).toBeUndefined();
       expect(JSON.stringify(prepared?.systemMessage)).toContain(
@@ -159,15 +166,19 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(JSON.stringify(prepared?.systemMessage)).not.toContain('simple-english');
 
       const probe = await run('proposeProbe');
-      expect(probe?.tools?.some(({ name }) => name === 'web_search')).toBe(false);
-      expect(probe?.tools?.some(({ name }) => name === 'web_fetch')).toBe(false);
+      expect(probe?.tools?.definitions?.some(({ name }) => name === 'web_search')).toBe(false);
+      expect(probe?.tools?.definitions?.some(({ name }) => name === 'web_fetch')).toBe(false);
       expect(JSON.stringify(probe?.systemMessage)).toContain('invoke the `probe` skill once');
       expect(JSON.stringify(probe?.systemMessage)).not.toContain('simple-english');
       const observation = await run('observe');
-      expect(observation?.tools?.some(({ name }) => name === 'web_search')).toBe(false);
-      expect(observation?.tools?.some(({ name }) => name === 'web_fetch')).toBe(false);
+      expect(observation?.tools?.definitions?.some(({ name }) => name === 'web_search')).toBe(false);
+      expect(observation?.tools?.definitions?.some(({ name }) => name === 'web_fetch')).toBe(false);
       expect(JSON.stringify(observation?.systemMessage)).toContain('invoke the `observe` skill once');
       expect(JSON.stringify(observation?.systemMessage)).not.toContain('simple-english');
+      for (const config of [prepared, probe, observation]) {
+        expect(config?.tools?.programmaticToolCalling).toEqual({ enabled: false });
+        expect(toolAllowlist(config)).not.toContain('builtin:run_program');
+      }
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }
@@ -211,7 +222,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       disconnect: vi.fn(async () => {}),
       sendAndWait: vi.fn(async ({ prompt }: { prompt: string }) => {
         promptInput = prompt;
-        const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
+        const search = sessionConfig?.tools?.definitions?.find(({ name }) => name === 'web_search');
         if (!search?.handler) throw new Error('Missing research search tool.');
         const queries = [
           'Target Company Target Role Interview stage careers interview process',
@@ -257,8 +268,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
         fetch,
       } as never)).rejects.toThrow('Foundry returned no completed research output.');
 
-      const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
-      const fetchTool = sessionConfig?.tools?.find(({ name }) => name === 'web_fetch');
+      const search = sessionConfig?.tools?.definitions?.find(({ name }) => name === 'web_search');
+      const fetchTool = sessionConfig?.tools?.definitions?.find(({ name }) => name === 'web_fetch');
       expect(search?.description).toContain('after weak, empty, or failed results');
       expect(fetchTool?.description).toContain('Respect 403 responses');
       expect(fetchTool?.overridesBuiltInTool).toBe(true);
@@ -419,7 +430,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
               expect(await fs.readdir(options.workingDirectory!)).toHaveLength(1);
               workdirs.add(options.workingDirectory!);
               const source = velocityPackets.find(({ id }) => id === input.candidateFile.fileId)!;
-              const submit = options.tools?.find(({ name }) => name === 'submit_packet_findings');
+              const submit = options.tools?.definitions?.find(({ name }) => name === 'submit_packet_findings');
               expect(await submit?.handler?.({
                 fileId: source.id,
                 summary: `Summary for ${source.label}`,
@@ -428,7 +439,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
               }, {} as never)).toMatchObject({ resultType: 'success' });
               return { data: { content: '' } };
             }
-            const tool = (name: string) => options.tools!.find((item) => item.name === name)!;
+            const tool = (name: string) => options.tools!.definitions!.find((item) => item.name === name)!;
             const invoke = (toolCallId: string) => ({
               sessionId: options.sessionId, toolCallId, signal: new AbortController().signal,
             }) as never;
@@ -554,9 +565,9 @@ describe('Copilot SDK helpers and transport invariants', () => {
           expect(prompt).not.toContain(other.text);
         }
       }
-      expect(packetConfigs.every((config) => config.skillDirectories?.length === 0)).toBe(true);
+      expect(packetConfigs.every((config) => config.skills?.directories?.length === 0)).toBe(true);
       expect(packetConfigs.every((config) =>
-        config.tools?.map(({ name }) => name).join(',') === 'submit_packet_findings')).toBe(true);
+        config.tools?.definitions?.map(({ name }) => name).join(',') === 'submit_packet_findings')).toBe(true);
       const findings = researchPrompt?.packetFindings as { fileId: string; kind: string; findings: unknown[] }[];
       expect(findings.map(({ fileId }) => fileId)).toEqual(files.map(({ id }) => id));
       expect(findings.map(({ kind }) => kind)).toEqual(velocityPackets.map(({ kind }) => kind));
@@ -612,7 +623,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
               return { data: { content: '' } };
             }
             const source = `Text from ${candidateFile.fileId}.`;
-            await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
+            await config.tools?.definitions?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
               fileId: candidateFile.fileId,
               summary: source,
               kind: 'candidate_experience',
@@ -703,7 +714,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
         on: () => () => {},
         disconnect: vi.fn(async () => {}),
         sendAndWait: async () => {
-          failure = await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
+          failure = await config.tools?.definitions?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
             fileId: 'packet-1',
             summary: 'Invented fact.',
             kind: 'target_role',
@@ -742,6 +753,36 @@ describe('Copilot SDK helpers and transport invariants', () => {
       { heading: 'Thinking', body: 'Review the source.' },
     ]);
     expect(parseReasoningSummary(' \n\t  ')).toEqual([]);
+  });
+
+  it('records a tool program and its child tool calls without exposing the program', () => {
+    let receive!: (event: SessionEvent) => void;
+    const session = {
+      on: (listener: typeof receive) => { receive = listener; return () => {}; },
+    } as unknown as CopilotSession;
+    const recorder = createActivityRecorder({ kind: 'setup', requestId: 'setup', turnIndex: 0 });
+    const bridge = attachActivityBridge(session, recorder);
+    for (const [toolCallId, toolName, args] of [
+      ['program', 'run_program', { code: 'private program text' }],
+      ['search', 'web_search', { query: 'private query text' }],
+      ['browser', 'browser_click', { target: 'private label' }],
+    ] as const) {
+      receive({
+        type: 'tool.execution_start',
+        id: toolCallId, parentId: null, timestamp: '2026-12-11T00:00:00Z',
+        data: { toolCallId, toolName, arguments: args, programToolCallId: toolCallId === 'program' ? undefined : 'program' },
+      } as SessionEvent);
+    }
+    for (const toolCallId of ['search', 'browser', 'program']) {
+      receive({ type: 'tool.execution_complete', data: { toolCallId, success: true } } as SessionEvent);
+    }
+    const trace = recorder.snapshot();
+    expect(isActivitySteps(trace)).toBe(true);
+    expect(trace.map(({ name, status }) => [name, status])).toEqual([
+      ['run-program', 'completed'], ['web-search', 'completed'], ['browser-interaction', 'completed'],
+    ]);
+    expect(JSON.stringify(trace)).not.toContain('private');
+    bridge.dispose();
   });
 
   it('keeps streamed reasoning sections stable and deduplicates SDK and transport events', () => {
@@ -1075,7 +1116,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
           packetFindings: { fileId: string; findings: unknown[] }[];
         };
         expect(packetFindings).toHaveLength(3);
-        const fetchTool = sessionConfig?.tools?.find(({ name }) => name === 'web_fetch');
+        const fetchTool = sessionConfig?.tools?.definitions?.find(({ name }) => name === 'web_fetch');
         if (!fetchTool?.handler) throw new Error('Missing setup fetch tool.');
         for (const url of [userUrl, 'https://other.example/hcmUI/jobs/350611', packetUrl]) {
           fetchResults.push(await fetchTool.handler({ url }, {
@@ -1086,7 +1127,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
           } as never));
         }
         for (const [name, args] of [['browser_click', { target: 'Read more' }], ['browser_scroll', { direction: 'down' }]] as const) {
-          const tool = sessionConfig?.tools?.find((candidate) => candidate.name === name);
+          const tool = sessionConfig?.tools?.definitions?.find((candidate) => candidate.name === name);
           expect(await tool?.handler?.(args, {} as never)).toMatchObject({ resultType: 'success' });
         }
         return {
@@ -1115,7 +1156,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
               };
               packetText.push(await fs.readFile(candidateFile.path, 'utf8'));
               const source = excerpts.find(({ id }) => id === candidateFile.fileId)!;
-              await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
+              await config.tools?.definitions?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
                 fileId: source.id,
                 summary: source.text,
                 kind: 'candidate_experience',
@@ -1177,8 +1218,13 @@ describe('Copilot SDK helpers and transport invariants', () => {
         disconnect: async () => {},
         sendAndWait: async (message: { prompt: string }) => {
           prompt = JSON.parse(message.prompt);
+          expect(config.tools?.programmaticToolCalling).toEqual({ enabled: true });
+          expect(toolAllowlist(config)).toEqual(expect.arrayContaining([
+            'builtin:run_program', 'custom:web_search', 'custom:web_fetch', 'custom:browser_open',
+          ]));
+          expect(toolAllowlist(config)).not.toContain('builtin:web_fetch');
           expect(getBrowser).not.toHaveBeenCalled();
-          const tool = (name: string) => config.tools!.find((item) => item.name === name)!;
+          const tool = (name: string) => config.tools!.definitions!.find((item) => item.name === name)!;
           const invoke = { sessionId: 'research', toolCallId: 'call', signal: new AbortController().signal } as never;
           expect(await tool('web_fetch').handler!({ url: jobUrl }, invoke)).toMatchObject({ resultType: 'success' });
           submitResult = await tool('submit_role_brief').handler!({
@@ -1270,7 +1316,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       on: () => () => {},
       disconnect: vi.fn(async () => {}),
       sendAndWait: vi.fn(async () => {
-        const tool = (name: string) => sessionConfig?.tools?.find((candidate) => candidate.name === name);
+        const tool = (name: string) => sessionConfig?.tools?.definitions?.find((candidate) => candidate.name === name);
         const invocation = (toolCallId: string) => ({
           sessionId: 'research', toolCallId, signal: new AbortController().signal,
         } as never);
@@ -1355,7 +1401,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       },
       disconnect: vi.fn(async () => {}),
       sendAndWait: vi.fn(async () => {
-        const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
+        const search = sessionConfig?.tools?.definitions?.find(({ name }) => name === 'web_search');
         for (const [toolCallId, query] of [
           ['search-1', 'Amazon Software Development Engineer interview loop'],
           ['search-2', 'Candidate led the payments migration project at Contoso'],
@@ -1386,7 +1432,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
             on: () => () => {},
             disconnect: async () => {},
             sendAndWait: async () => {
-              await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
+              await config.tools?.definitions?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
                 fileId: packet.id,
                 summary: 'Notes',
                 kind: 'candidate_experience',
@@ -1458,7 +1504,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
                 throw new AgentAdapterError('deadline', 'Packet worker timed out.', true);
               }
               const source = files.find(({ id }) => id === candidateFile.fileId)!;
-              await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
+              await config.tools?.definitions?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
                 fileId: source.id,
                 summary: source.text,
                 kind: 'candidate_experience',
@@ -1535,7 +1581,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
           if (attempts === 1) {
             throw new AgentAdapterError('provider_unavailable', 'Temporary provider failure.', true);
           }
-          await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
+          await config.tools?.definitions?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
             fileId: packet.id,
             summary: packet.text,
             kind: 'candidate_experience',
@@ -1706,7 +1752,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       },
       disconnect: vi.fn(async () => {}),
       sendAndWait: vi.fn(async () => {
-        const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
+        const search = sessionConfig?.tools?.definitions?.find(({ name }) => name === 'web_search');
         if (!search?.handler) throw new Error('Missing setup search tool.');
         for (let index = 0; index < queries.length; index += 1) {
           const toolCallId = `search-${index}`;
@@ -1734,7 +1780,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
           signal: new AbortController().signal,
         } as never);
 
-        const submit = sessionConfig?.tools?.find(({ name }) => name === 'submit_setup_reply');
+        const submit = sessionConfig?.tools?.definitions?.find(({ name }) => name === 'submit_setup_reply');
         if (!submit?.handler) throw new Error('Missing setup submission tool.');
         const invalid = {
           kind: 'plan',
@@ -1884,8 +1930,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
       on: () => () => {},
       disconnect: vi.fn(async () => {}),
       sendAndWait: vi.fn(async () => {
-        const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
-        const submit = sessionConfig?.tools?.find(({ name }) => name === 'submit_setup_reply');
+        const search = sessionConfig?.tools?.definitions?.find(({ name }) => name === 'web_search');
+        const submit = sessionConfig?.tools?.definitions?.find(({ name }) => name === 'submit_setup_reply');
         if (!search?.handler || !submit?.handler) throw new Error('Missing Setup tools.');
         searchResults.push(await search.handler({ query: privateQuery }, {
           sessionId: 'setup-private-text',
@@ -2289,14 +2335,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       assetRoot,
     });
     const config = (runtime as unknown as {
-      buildByokSessionConfig: (params: never) => { onPermissionRequest?: (
-        request: PermissionRequest,
-        invocation: { sessionId: string },
-      ) => Promise<PermissionRequestResult>; skillDirectories?: string[]; additionalDirectories?: string[];
-      enableSkills?: boolean; enableConfigDiscovery?: boolean; skipCustomInstructions?: boolean;
-      memory?: { enabled: boolean }; reasoningSummary?: string;
-      streaming?: boolean; availableTools?: { toArray: () => string[] };
-    };
+      buildByokSessionConfig: (params: never) => SessionConfig;
     }).buildByokSessionConfig({
       sessionId: 'permission-test',
       endpoint: 'https://resource.services.ai.azure.com/openai/v1',
@@ -2308,26 +2347,22 @@ describe('Copilot SDK helpers and transport invariants', () => {
       packetDirectory,
       workingDirectory: packetDirectory,
     } as never);
-    expect(config.reasoningSummary).toBe('detailed');
-    expect(config.streaming).toBe(true);
-    expect(config.skillDirectories).toEqual([
+    expect(config.inference?.reasoningSummary).toBe('detailed');
+    expect(config.events?.streaming).toBe(true);
+    expect(config.skills?.directories).toEqual([
       path.join(assetRoot, 'skills'),
     ]);
-    expect(config.additionalDirectories).toEqual([
+    expect(config.filesystem?.additionalDirectories).toEqual([
       packetDirectory,
       path.join(assetRoot, 'skills'),
     ]);
-    expect(new Set(config.additionalDirectories!).size).toBe(config.additionalDirectories!.length);
-    expect(config.enableSkills).toBe(true);
+    expect(config.skills?.enabled).toBe(true);
     expect(config.enableConfigDiscovery).toBe(false);
-    expect(config.skipCustomInstructions).toBe(true);
-    expect(config.memory).toEqual({ enabled: false });
-    expect(config.availableTools!.toArray().some((name) => name.includes('web_search'))).toBe(false);
-    expect(config.availableTools!.toArray()).not.toContain('builtin:web_fetch');
-    expect(config.availableTools!.toArray()).not.toContain('builtin:decider');
-    expect(config.availableTools!.toArray()).not.toContain('custom:decider');
+    expect(config.instructions?.skipCustomInstructions).toBe(true);
+    expect(config.state?.memory).toEqual({ enabled: false });
+    expect(toolAllowlist(config)).toEqual(['builtin:skill', 'builtin:view', 'builtin:rg', 'builtin:glob']);
     const duplicateDirectoryConfig = (runtime as unknown as {
-      buildByokSessionConfig: (params: never) => { additionalDirectories?: string[] };
+      buildByokSessionConfig: (params: never) => SessionConfig;
     }).buildByokSessionConfig({
       sessionId: 'permission-duplicate-test',
       endpoint: 'https://resource.services.ai.azure.com/openai/v1',
@@ -2339,15 +2374,17 @@ describe('Copilot SDK helpers and transport invariants', () => {
       packetDirectory: path.join(assetRoot, 'skills'),
       workingDirectory: path.join(assetRoot, 'skills'),
     } as never);
-    expect(duplicateDirectoryConfig.additionalDirectories).toEqual([
+    expect(duplicateDirectoryConfig.filesystem?.additionalDirectories).toEqual([
       path.join(assetRoot, 'skills'),
     ]);
-    const decide = config.onPermissionRequest!;
-    const invocation = { sessionId: 'permission-test' };
+    const decide = config.permissions!.onRequest!;
+    const invocation = { sessionId: 'permission-test' } as Parameters<typeof decide>[1];
     const result = async (request: PermissionRequest) => decide(request, invocation);
 
     expect(await result({ kind: 'custom-tool', toolName: 'skill', toolDescription: 'Load skill' }))
       .toEqual({ kind: 'approve-once' });
+    expect(await result({ kind: 'custom-tool', toolName: 'run_program', toolDescription: 'Run tool program' }))
+      .toMatchObject({ kind: 'reject' });
     expect(await result({ kind: 'url', url: 'https://example.com:8443/path', intention: 'Fetch page' }))
       .toEqual({ kind: 'approve-once' });
     expect(await result({
@@ -2409,6 +2446,25 @@ describe('Copilot SDK helpers and transport invariants', () => {
     })).toMatchObject({ kind: 'reject' });
   });
 
+  it('approves the program wrapper in opted-in sessions without granting child permissions', async () => {
+    const runtime = new CopilotSdkRuntime({ userDataPath: path.resolve('build', 'test-runtime') });
+    const { permissions } = (runtime as unknown as {
+      buildByokSessionConfig: (params: never) => SessionConfig;
+    }).buildByokSessionConfig({
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      tools: [],
+      enableSkills: false,
+      programmaticToolCalling: true,
+    } as never);
+    const request = permissions!.onRequest!;
+    const invocation = {} as Parameters<typeof request>[1];
+    expect(await request({ kind: 'custom-tool', toolName: 'run_program', toolDescription: 'Run tool program' }, invocation))
+      .toEqual({ kind: 'approve-once' });
+    expect(await request({ kind: 'custom-tool', toolName: 'unlisted_tool', toolDescription: 'Unlisted tool' }, {
+      ...invocation, programToolCallId: 'parent',
+    })).toMatchObject({ kind: 'reject' });
+  });
+
   it('omits unconfigured Decision calls and cleans packet files after session creation fails', async () => {
     const userDataPath = path.join(process.cwd(), 'runtime-test-data');
     const runtime = new CopilotSdkRuntime({ userDataPath });
@@ -2457,7 +2513,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       expect(directories).toHaveLength(1);
       await expect(fs.access(directories[0])).rejects.toThrow();
       expect(client.deleteSession).toHaveBeenCalledTimes(1);
-      expect(sessionConfig?.tools?.some(({ name }) => name === 'decider')).toBe(false);
+      expect(sessionConfig?.tools?.definitions?.some(({ name }) => name === 'decider')).toBe(false);
       expect(JSON.stringify(sessionConfig?.systemMessage)).not.toContain('Call `decider`');
       expect(activities.snapshot().some(({ name }) => name === 'decision-api')).toBe(false);
     } finally {
@@ -2568,7 +2624,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
     const client = {
       createSession: vi.fn(async (config: SessionConfig) => {
         sessionConfig = config;
-        const tool = config.tools?.find(({ name }) => name === 'decider');
+        const tool = config.tools?.definitions?.find(({ name }) => name === 'decider');
         if (!tool?.handler) throw new Error('Decider tool is missing.');
         toolResult = await tool.handler({}, {
           sessionId: 'observe-session',
@@ -2612,7 +2668,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
         },
       } as never)).rejects.toThrow('Stopped after tool call.');
 
-      const tool = sessionConfig?.tools?.find(({ name }) => name === 'decider');
+      const tool = sessionConfig?.tools?.definitions?.find(({ name }) => name === 'decider');
       expect(tool).toMatchObject({
         name: 'decider',
         skipPermission: true,
@@ -2624,9 +2680,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
           additionalProperties: false,
         },
       });
-      const availableTools = Array.isArray(sessionConfig?.availableTools)
-        ? sessionConfig.availableTools
-        : sessionConfig?.availableTools?.toArray();
+      const availableTools = toolAllowlist(sessionConfig);
       expect(availableTools).not.toContain('builtin:decider');
       expect(availableTools).toContain('custom:decider');
       expect(tool?.description).not.toMatch(/Decision-1|model/i);
@@ -2678,9 +2732,9 @@ describe('Copilot SDK helpers and transport invariants', () => {
       ensureClient: () => Promise<unknown>;
       runStructuredOperation: (input: never, options: never) => Promise<unknown>;
     };
-    let sessionConfig: { skillDirectories?: string[]; systemMessage?: unknown } | undefined;
+    let sessionConfig: SessionConfig | undefined;
     const client = {
-      createSession: vi.fn(async (config: { skillDirectories?: string[] }) => {
+      createSession: vi.fn(async (config: SessionConfig) => {
         sessionConfig = config;
         throw new Error('Session creation failed.');
       }),
@@ -2703,10 +2757,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
         deployment: 'test-deployment',
         apiKey: 'test-key',
       } as never)).rejects.toThrow('Session creation failed.');
-      expect(sessionConfig?.skillDirectories).toEqual([
+      expect(sessionConfig?.skills?.directories).toEqual([
         path.join(snapshotRoot, 'skills'),
       ]);
-      expect(sessionConfig?.skillDirectories).not.toContain(path.join(assetRoot, 'skills'));
+      expect(sessionConfig?.skills?.directories).not.toContain(path.join(assetRoot, 'skills'));
       expect(JSON.stringify(sessionConfig?.systemMessage)).toContain('invoke the `observe` skill once');
       expect(JSON.stringify(sessionConfig?.systemMessage)).not.toContain('simple-english');
 
@@ -2725,15 +2779,25 @@ describe('Copilot SDK helpers and transport invariants', () => {
         deployment: 'test-deployment',
         apiKey: 'test-key',
       } as never)).rejects.toThrow('Session creation failed.');
-      expect(sessionConfig?.skillDirectories).toEqual([]);
+      expect(sessionConfig?.skills?.directories).toEqual([]);
       expect(JSON.stringify(sessionConfig?.systemMessage)).not.toContain('invoke the');
+      expect(sessionConfig?.tools?.programmaticToolCalling).toEqual({ enabled: false });
+      expect(toolAllowlist(sessionConfig)).not.toContain('builtin:run_program');
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }
   });
 
-  it('resolves unpacked runtime paths only for packaged builds', () => {
-    expect(resolveCopilotRuntimeCliPath({ packaged: false })).toBeUndefined();
+  it('resolves staged ARM64 and x64 runtimes for source and packaged builds', () => {
+    const resourcesPath = path.resolve('release', 'resources');
+    for (const arch of ['arm64', 'x64']) {
+      expect(resolveCopilotRuntimeCliPath({ platform: 'win32', arch })).toBe(
+        path.resolve('build', 'copilot-cli', `win32-${arch}`, 'copilot.exe'),
+      );
+      expect(resolveCopilotRuntimeCliPath({ packaged: true, resourcesPath, platform: 'win32', arch })).toBe(
+        path.join(resourcesPath, 'copilot-cli', 'copilot.exe'),
+      );
+    }
     expect(() => resolveCopilotRuntimeCliPath({ packaged: true })).toThrow(/resourcesPath/);
   });
 
@@ -2900,7 +2964,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
           lastError: undefined,
           lastProviderError: undefined,
         });
-        const submit = sessionConfig?.tools?.find(({ name }) => name === 'submit_probe');
+        const submit = sessionConfig?.tools?.definitions?.find(({ name }) => name === 'submit_probe');
         if (!submit?.handler) throw new Error('Missing probe submission tool.');
         await submit.handler({ followUp: null }, {
           sessionId,

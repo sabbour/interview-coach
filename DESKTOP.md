@@ -4,6 +4,9 @@
 
 Install dependencies with `npm ci`. Start the development app with `npm run desktop:dev`.
 
+For live Foundry sessions on Windows, stage the Copilot CLI with `npm run desktop:copilot-runtime`.
+The app uses the staged executable in `build\copilot-cli` for source runs.
+
 Run the fixture-backed Electron check with `npm run desktop:smoke`. It needs no API keys or microphone.
 
 Run `npm run desktop:slow-probe-smoke` to verify that a five-second fixture probe does not delay Send-to-Next. It also checks that the next base question can be submitted.
@@ -24,6 +27,13 @@ pwsh -NoProfile -File .\scripts\Build-WindowsInstallers.ps1 -Architecture all
 ```
 
 Each installer contains the app icon, agent assets, Windows credential-store helper, and the matching Copilot and Foundry local native runtimes. Files for the other architecture are removed before the package is created.
+
+The Windows packaging scripts download Copilot CLI `v1.0.125-5` from GitHub Releases. They verify the archive against the published SHA-256 checksum.
+
+The npm lock file pins `@microsoft/copilot-sdk` to the local archive in `vendor`. The Microsoft package feed does not carry `2.0.11`.
+The archive contains the compiled Node SDK and license from [GitHub tag `v2.0.11`](https://github.com/microsoft/copilot-sdk/tree/v2.0.11).
+Its source commit is `fb287b4e21c276b3f44d5d6901538d323cd8a4cc`.
+Rebuild the archive with `node scripts/vendor-copilot-sdk.mjs`.
 
 Both AppX manifests declare `Microsoft.VCLibs.140.00.UWPDesktop` version `14.0.33728.0` or later for the Foundry native runtime. Package validation checks the framework declaration and its Microsoft publisher. The build does not bundle or download the framework.
 

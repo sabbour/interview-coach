@@ -41,9 +41,7 @@ const suffixes = [
   `app/resources/app.asar.unpacked/node_modules/foundry-local-sdk/prebuilds/win32-${arch}/foundry_local_node.node`,
   `app/resources/app.asar.unpacked/node_modules/foundry-local-sdk/prebuilds/win32-${arch}/onnxruntime.dll`,
   `app/resources/app.asar.unpacked/node_modules/foundry-local-sdk/prebuilds/win32-${arch}/onnxruntime-genai.dll`,
-  `app/resources/app.asar.unpacked/node_modules/@github/copilot-sdk-win32-${arch}/prebuilds/win32-${arch}/copilot-runtime.exe`,
-  `app/resources/app.asar.unpacked/node_modules/@github/copilot-sdk-win32-${arch}/prebuilds/win32-${arch}/runtime.node`,
-  `app/resources/app.asar.unpacked/node_modules/@koromix/koffi-win32-${arch}/win32_${arch}/koffi.node`,
+  'app/resources/copilot-cli/copilot.exe',
 ];
 
 for (const suffix of suffixes) {
@@ -51,7 +49,6 @@ for (const suffix of suffixes) {
   if (!found) throw new Error(`${artifactPath} is missing ${suffix}.`);
 }
 
-const opposite = arch === 'arm64' ? 'x64' : 'arm64';
 const foundryPlatforms = new Set(
   [...entries.keys()].flatMap((name) => {
     const match = name.match(/\/foundry-local-sdk\/prebuilds\/([^/]+)\//);
@@ -64,13 +61,6 @@ for (const platform of foundryPlatforms) {
     throw new Error(`${artifactPath} contains unexpected Foundry prebuilds: ${platform}.`);
   }
 }
-const oppositeRuntime = [...entries.keys()].find(
-  (name) => name.includes(`/@github/copilot-sdk-win32-${opposite}/`)
-    || name.includes(`/@koromix/koffi-win32-${opposite}/`)
-    || name.includes(`/@github/copilot-sdk-win32-${arch}/ripgrep/bin/win32-${opposite}/`)
-    || name.includes(`/@github/copilot-sdk-win32-${arch}/tgrep/bin/win32-${opposite}/`),
-);
-if (oppositeRuntime) throw new Error(`${artifactPath} contains the ${opposite} runtime: ${oppositeRuntime}.`);
 
 const manifest = zip.readAsText(entries.get('AppxManifest.xml')).replace(/<!--[\s\S]*?-->/g, '');
 if (!manifest) throw new Error(`${artifactPath} has no readable AppxManifest.xml.`);
@@ -126,8 +116,7 @@ const expectedMachine = arch === 'arm64' ? 0xaa64 : 0x8664;
 for (const suffix of [
   'app/Interview Coach.exe',
   `app/resources/app.asar.unpacked/node_modules/foundry-local-sdk/prebuilds/win32-${arch}/foundry_local.dll`,
-  `app/resources/app.asar.unpacked/node_modules/@github/copilot-sdk-win32-${arch}/prebuilds/win32-${arch}/copilot-runtime.exe`,
-  `app/resources/app.asar.unpacked/node_modules/@koromix/koffi-win32-${arch}/win32_${arch}/koffi.node`,
+  'app/resources/copilot-cli/copilot.exe',
 ]) {
   const name = [...entries.keys()].find((entry) => entry === suffix || entry.endsWith(`/${suffix}`));
   const data = entries.get(name).getData();

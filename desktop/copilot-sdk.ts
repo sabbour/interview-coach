@@ -12,11 +12,11 @@ import {
   type CopilotWebSocketHandler,
   type PermissionRequest,
   type PermissionRequestResult,
-  type SessionConfig,
+  type CreateSessionOptions,
   type SessionEvent,
   type Tool,
   type ToolResultObject,
-} from '@github/copilot-sdk';
+} from '@microsoft/copilot-sdk';
 import {
   AgentAdapterError,
   MAX_EXCERPT_CHARACTERS,
@@ -159,9 +159,12 @@ async function isPathWithin(candidate: string, roots: readonly string[]): Promis
 function createPermissionHandler(
   packetDirectory: string,
   skillDirectories: readonly string[],
+  programmaticToolCalling: boolean,
 ): (request: PermissionRequest) => Promise<PermissionRequestResult> {
   return async (request) => {
-    if (request.kind === 'custom-tool' && request.toolName === 'skill') {
+    // The sandboxed program does not grant permission to its child tools.
+    if (request.kind === 'custom-tool'
+      && (request.toolName === 'skill' || (request.toolName === 'run_program' && programmaticToolCalling))) {
       return { kind: 'approve-once' };
     }
     if (request.kind === 'url' && request.requestSandboxBypass !== true) {
@@ -244,28 +247,18 @@ export function resolveCopilotRuntimeCliPath(options: {
   platform?: NodeJS.Platform;
   arch?: string;
 }): string | undefined {
-  if (!options.packaged) return undefined;
-  if (!options.resourcesPath) {
+  if (options.packaged && !options.resourcesPath) {
     throw new Error('Packaged Copilot runtime requires process.resourcesPath.');
   }
-  const platformKey = `${options.platform ?? process.platform}-${options.arch ?? process.arch}`;
-  const wrapperName = (options.platform ?? process.platform) === 'win32'
-    ? 'copilot-runtime.exe'
-    : 'copilot-runtime';
-  const prebuildDir = path.join(
-    options.resourcesPath,
-    'app.asar.unpacked',
-    'node_modules',
-    `@github/copilot-sdk-${platformKey}`,
-    'prebuilds',
-    platformKey,
-  );
-  const wrapperPath = path.join(prebuildDir, wrapperName);
-  const runtimeNodePath = path.join(prebuildDir, 'runtime.node');
-  if (!existsSync(wrapperPath) || !existsSync(runtimeNodePath)) {
-    throw new Error(`Unpacked Copilot runtime was not found at ${wrapperPath}.`);
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  if (platform !== 'win32' || (arch !== 'arm64' && arch !== 'x64')) {
+    if (!options.packaged) return undefined;
+    throw new Error(`Unsupported packaged Copilot runtime: ${platform}-${arch}.`);
   }
-  return wrapperPath;
+  return options.packaged
+    ? path.join(options.resourcesPath!, 'copilot-cli', 'copilot.exe')
+    : path.resolve('build', 'copilot-cli', `win32-${arch}`, 'copilot.exe');
 }
 
 type SessionTransportContext = {
@@ -1484,7 +1477,7 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
           `web_search call limit (${tracker.maxCalls}) reached for this turn. Do not treat missing results as evidence; report the remaining gaps.`,
         );
       }
-      tracker.callCount += 1;
+      const searchAttempt = ++tracker.callCount;
       try {
         const result = await executeFoundryWebSearch(tracker, query, invocation.signal);
         const allowedUrls = result.urls;
@@ -1500,7 +1493,7 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
             ...(text.trim() ? { preview: text.slice(0, 2_000) } : {}),
             fetchRequired: true,
             searchQuery: query,
-            searchAttempt: tracker.callCount,
+            searchAttempt,
           });
         }
         for (const url of allowedUrls) {
@@ -1509,7 +1502,7 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
           if (provenanceUrl && !tracker.sourceProvenanceByUrl.has(provenanceUrl)) {
             tracker.sourceProvenanceByUrl.set(provenanceUrl, {
               searchQuery: query,
-              searchAttempt: tracker.callCount,
+              searchAttempt,
             });
           }
         }
@@ -1517,7 +1510,7 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
         return {
           resultType: 'success',
           textResultForLlm: JSON.stringify({
-            searchAttempt: tracker.callCount,
+            searchAttempt,
             query,
             urls: allowedUrls,
             sources: callSources,
@@ -1558,6 +1551,10 @@ function mapToolActivityName(toolName: string): ActivityName | null {
     case 'web_search': return 'web-search';
     case 'browser_open':
     case 'web_fetch': return 'web-fetch';
+    case 'browser_click':
+    case 'browser_scroll':
+    case 'browser_snapshot': return 'browser-interaction';
+    case 'run_program': return 'run-program';
     case 'view': return 'read-file';
     case 'rg': return 'search-files';
     case 'grep': return 'search-files';
@@ -2461,6 +2458,8 @@ export type CopilotSdkRuntimeOptions = {
   assetRoot?: string;
   packaged?: boolean;
   resourcesPath?: string;
+  programmaticToolCalling?: boolean;
+  onToolEvent?: (event: Extract<SessionEvent, { type: 'tool.execution_start' | 'tool.execution_complete' }>) => void;
   setupFailureLog?: (entry: FoundrySetupFailure) => void;
   readBrowserPage?: import('./web-fetch').BrowserPageReader;
   getBrowser?: (
@@ -2543,18 +2542,27 @@ export class CopilotSdkRuntime {
     }
     if (this.client) return this.client;
     if (this.startPromise) return this.startPromise;
+    if (this.cliPath && !existsSync(this.cliPath)) {
+      throw new AgentAdapterError(
+        'provider_unavailable',
+        `Copilot CLI was not found: ${this.cliPath}.`,
+        false,
+      );
+    }
 
     this.startPromise = (async () => {
       await fs.rm(this.runtimeDataDir, { recursive: true, force: true }).catch(() => {});
       await fs.mkdir(this.workDir, { recursive: true });
       const client = new CopilotClient({
-        ...(this.cliPath ? { connection: RuntimeConnection.forStdio({ path: this.cliPath }) } : {}),
+        runtime: RuntimeConnection.forSpawnedStdio({
+          path: this.cliPath,
+          baseDirectory: this.runtimeDataDir,
+          workingDirectory: this.workDir,
+        }),
         mode: 'empty',
-        baseDirectory: this.runtimeDataDir,
-        workingDirectory: this.workDir,
-        useLoggedInUser: false,
-        logLevel: 'error',
-        requestHandler: this.requestHandler,
+        github: { useLoggedInUser: false },
+        observability: { logLevel: 'error' },
+        models: { requestHandler: this.requestHandler },
       });
       try {
         await client.start();
@@ -2907,6 +2915,7 @@ export class CopilotSdkRuntime {
         deployment: options.deployment,
         apiKey: options.apiKey,
         maxOutputTokens: 2_048,
+        programmaticToolCalling: true,
         systemPrompt: [
           'Analyze only the one staged candidate file supplied in candidateFile.',
           'Choose exactly one kind based on the main purpose of this file. Do not infer missing facts.',
@@ -3008,7 +3017,8 @@ export class CopilotSdkRuntime {
     reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh';
     builtInTools?: readonly ('skill' | 'view' | 'rg' | 'glob')[];
     enableSkills?: boolean;
-  }): SessionConfig {
+    programmaticToolCalling?: boolean;
+  }): CreateSessionOptions {
     const baseUrl = foundrySdkBaseUrl(params.endpoint);
     const enableSkills = params.enableSkills ?? true;
     const skillRoot = enableSkills ? params.skillRoot ?? this.options.assetRoot : undefined;
@@ -3024,40 +3034,62 @@ export class CopilotSdkRuntime {
       params.builtInTools ?? ['skill', 'view', 'rg', 'glob'],
     );
     for (const tool of params.tools) availableTools.addCustom(tool.name);
+    const programmaticToolCalling = params.programmaticToolCalling === true
+      && this.options.programmaticToolCalling !== false;
+    if (programmaticToolCalling) availableTools.addBuiltIn('run_program');
     return {
       sessionId: params.sessionId,
-      model: params.deployment,
-      streaming: true,
-      reasoningSummary: 'detailed',
-      ...(params.reasoningEffort ? { reasoningEffort: params.reasoningEffort } : {}),
-      workingDirectory: params.workingDirectory,
-      additionalDirectories,
-      skillDirectories: [...skillDirectories],
-      provider: {
-        type: 'openai',
-        wireApi: 'responses',
-        baseUrl,
-        apiKey: params.apiKey,
-        modelId: params.deployment,
-        wireModel: params.deployment,
-        maxOutputTokens: params.maxOutputTokens,
+      model: `foundry/${params.deployment}`,
+      events: {
+        streaming: true,
+        ...(this.options.onToolEvent && {
+          onEvent: (event) => {
+            if (event.type === 'tool.execution_start' || event.type === 'tool.execution_complete') {
+              this.options.onToolEvent?.(event);
+            }
+          },
+        }),
       },
+      inference: {
+        reasoningSummary: 'detailed',
+        ...(params.reasoningEffort ? { reasoningEffort: params.reasoningEffort } : {}),
+        providers: [{
+          name: 'foundry',
+          type: 'openai',
+          wireApi: 'responses',
+          baseUrl,
+          apiKey: params.apiKey,
+        }],
+        models: [{
+          id: params.deployment,
+          provider: 'foundry',
+          modelId: params.deployment,
+          wireModel: params.deployment,
+          maxOutputTokens: params.maxOutputTokens,
+        }],
+      },
+      workingDirectory: params.workingDirectory,
+      filesystem: { additionalDirectories },
+      skills: { enabled: enableSkills, directories: skillDirectories },
       systemMessage: {
         mode: 'replace',
         content: params.systemPrompt,
       },
-      tools: params.tools,
-      availableTools,
-      toolSearch: { enabled: false },
-      infiniteSessions: { enabled: false },
-      memory: { enabled: false },
-      enableSkills,
-      enableSessionTelemetry: false,
+      tools: {
+        definitions: params.tools,
+        availableTools,
+        search: { enabled: false },
+        programmaticToolCalling: { enabled: programmaticToolCalling },
+        manageScheduleEnabled: false,
+      },
+      state: { infiniteSessions: { enabled: false }, memory: { enabled: false } },
+      github: { capi: { enabled: false }, telemetryEnabled: false },
       enableConfigDiscovery: false,
-      skipCustomInstructions: true,
-      coauthorEnabled: false,
-      manageScheduleEnabled: false,
-      onPermissionRequest: createPermissionHandler(params.packetDirectory, skillDirectories),
+      instructions: { skipCustomInstructions: true },
+      git: { coauthorEnabled: false },
+      permissions: {
+        onRequest: createPermissionHandler(params.packetDirectory, skillDirectories, programmaticToolCalling),
+      },
     };
   }
 
@@ -3409,6 +3441,7 @@ export class CopilotSdkRuntime {
           deployment: input.deployment,
           apiKey: input.apiKey,
           maxOutputTokens: SETUP_MIN_TOKENS,
+          programmaticToolCalling: true,
           systemPrompt: this.buildSetupSystemPrompt(),
           tools: this.createSetupTools(
             () => (conversationId ? this.setupSessions.get(conversationId)?.activeTurn ?? null : oneShotState),
@@ -3912,6 +3945,7 @@ export class CopilotSdkRuntime {
         deployment: options.deployment,
         apiKey: options.apiKey,
         maxOutputTokens: OPERATION_MIN_TOKENS.research,
+        programmaticToolCalling: true,
         systemPrompt,
         tools,
         skillRoot: pinnedSkillRoot(this.options.assetRoot, request.bundleRevision),

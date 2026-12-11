@@ -114,6 +114,20 @@ Reports include the scenario-set identity, scenario revision and filter, engine 
 
 Use synthetic data only. The runner does not read interview packets or user conversations.
 
+## Programmatic Tool Calling benchmark
+
+Set `INTERVIEW_COACH_FOUNDRY_ENDPOINT` and `INTERVIEW_COACH_FOUNDRY_DEPLOYMENT` to the same deployment for all runs. The benchmark reads its saved key from Windows Credential Manager.
+
+1. Run `npm run desktop:copilot-runtime`.
+2. Run `npm run evaluation:ptc`.
+3. Read `evaluation/reports/ptc-benchmark.json`.
+
+The benchmark runs the same Setup and research case twice per setting. It forces the same public search, browser open, browser snapshot, and unapproved URL read in both settings. With PTC on, one program per phase calls those tools in order. With PTC off, separate Foundry requests call the tools directly.
+
+The browser uses one fixed synthetic page for all runs. The tool handlers, URL guard, SDK, Foundry model, and public search run normally. The benchmark excludes browser rendering time and does not measure how often the model chooses PTC on its own.
+
+A run counts only if both phases succeed, the exact tools run, and the URL guard blocks the unapproved read. The report includes wall time, Foundry requests, token usage, program calls, and child calls.
+
 ## Tests
 
 ```powershell

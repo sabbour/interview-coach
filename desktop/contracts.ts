@@ -576,7 +576,8 @@ function isActivityStep(value: unknown): value is ActivityStep {
     || ![
       'setup-planner', 'interviewer/research', 'interviewer/prepare', 'interviewer/probe',
       'coach/observe', 'coach/review', 'coach/ask-coach',
-      'web-search', 'web-fetch', 'read-file', 'search-files', 'find-files', 'decider', 'decision-api',
+      'web-search', 'web-fetch', 'browser-interaction', 'run-program', 'read-file',
+      'search-files', 'find-files', 'decider', 'decision-api',
       'skill-invocation',
       'thinking',
       'sample-question', 'local-answer-score', 'local-review',
@@ -587,6 +588,8 @@ function isActivityStep(value: unknown): value is ActivityStep {
     || !isActivityMeta(value.meta)) return false;
   const tool = value.name === 'web-search'
     || value.name === 'web-fetch'
+    || value.name === 'browser-interaction'
+    || value.name === 'run-program'
     || value.name === 'read-file'
     || value.name === 'search-files'
     || value.name === 'find-files'

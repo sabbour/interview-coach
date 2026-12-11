@@ -3,7 +3,7 @@ import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { promisify } from 'node:util';
 import { brotliDecompress, gunzip, inflate } from 'node:zlib';
-import { defineTool, type Tool, type ToolResultObject } from '@github/copilot-sdk';
+import { defineTool, type Tool, type ToolResultObject } from '@microsoft/copilot-sdk';
 import { extractPdfDocumentText, PdfExtractTimeoutError, type PdfTaskOpener } from './packet-extractor';
 
 export const WEB_FETCH_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Edg/156.0.4314.58 InterviewCoachResearch/0.1.0';

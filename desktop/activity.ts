@@ -24,6 +24,8 @@ export type ActivityName =
   | 'coach/ask-coach'
   | 'web-search'
   | 'web-fetch'
+  | 'browser-interaction'
+  | 'run-program'
   | 'read-file'
   | 'search-files'
   | 'find-files'
@@ -84,6 +86,8 @@ export type ActivityRunOptions<T> = {
 const toolNames = new Set<ActivityName>([
   'web-search',
   'web-fetch',
+  'browser-interaction',
+  'run-program',
   'read-file',
   'search-files',
   'find-files',
