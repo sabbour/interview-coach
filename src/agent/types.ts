@@ -17,6 +17,7 @@ export const ACTIVITY_FAILURE_REASONS = [
   "Transport error",
   "Limit reached",
   "Search failed",
+  "Search cancelled",
   "DNS lookup failed",
   "Unsafe destination blocked",
   "Unsafe URL",
@@ -145,6 +146,9 @@ export interface PrivateExcerpt {
   label: string;
   locator: string;
   text: string;
+  contentHash?: string;
+  extractionStatus?: "complete" | "partial" | "failed" | "empty";
+  extractionReason?: string;
 }
 
 export interface PublicLink {
@@ -211,6 +215,8 @@ export interface SourceExcerpt {
   url?: string;
   text: string;
   contentHash: string;
+  partial?: boolean;
+  partialReason?: "deadline";
 }
 
 export interface SourcedClaim {

@@ -1187,7 +1187,7 @@ describe('agent runtime acceptance', () => {
           duplicates = false;
           const output = JSON.parse(reply.outputText) as { questions: { id: string; text: string }[] };
           output.questions[0].id = 'project-led';
-          output.questions[0].text = 'Tell me about a project you led from start to finish.';
+          output.questions[0].text = 'Tell me about a project you led from start to finish?';
           return { ...reply, outputText: JSON.stringify(output) };
         }
         return reply;
@@ -1776,6 +1776,49 @@ describe('agent runtime acceptance', () => {
       expect(asideRequest?.maxOutputTokens).toBe(900);
       runtime.closeInterview(prepared.interviewId);
       await expect(runtime.askCoach(aside)).rejects.toThrow('stale');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('regenerates Coach guidance that uses abstract framing', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    const supplied = 'My take: lead with your deployment decision, then explain what evidence would change it. Treat the pilot deadline as a decision about scope, not as a reason to lower the evidence bar for refunds.';
+    let coachCalls = 0;
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        if (input.operation === 'review' && input.schemaVersion === 'coach-aside-v1') {
+          coachCalls += 1;
+          return {
+            providerVersion: 'fixture-responses-v1',
+            outputText: JSON.stringify({
+              text: coachCalls === 1
+                ? supplied
+                : 'Name the work you will delay and why. Then explain what change would make you bring it back.',
+            }),
+          };
+        }
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('coach-style', 1));
+      const question = prepared.questions[0];
+      const reply = await runtime.askCoach({
+        interviewId: prepared.interviewId,
+        requestId: 'coach-style-request',
+        bundleRevision: prepared.bundleRevision,
+        evidenceRevision: prepared.evidenceRevision,
+        rubricVersion: prepared.rubricVersion,
+        question: { id: question.id, text: question.text },
+        rubric: question.anchors,
+        message: 'How should I explain the scope change?',
+        history: [],
+      });
+      expect(reply.text).toBe('Name the work you will delay and why. Then explain what change would make you bring it back.');
+      expect(coachCalls).toBe(2);
+      runtime.closeInterview(prepared.interviewId);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

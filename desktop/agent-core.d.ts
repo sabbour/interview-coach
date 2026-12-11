@@ -21,3 +21,10 @@ export declare const MAX_TOTAL_CHARACTERS: number;
 export declare function recoverCanonicalQuote(sourceText: string, quote: string): string | undefined;
 export declare function resolveJsonSchema(schema: JsonSchema): JsonSchema;
 export declare function validateJsonValue(value: unknown, schema: JsonSchema, path?: string): string | undefined;
+export declare const SPOKEN_OUTPUT_CONTRACT: string;
+export declare function spokenCorrectionIssue(issue: string): string;
+export declare function spokenOutputIssue(
+  operation: import('../src/agent/types.ts').AgentOperation,
+  value: unknown,
+  schemaVersion?: string,
+): string | null;

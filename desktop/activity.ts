@@ -41,6 +41,13 @@ export type ActivityMeta = {
   followUp?: boolean;
   errorCode?: string;
   failureReason?: string;
+  failureCause?: {
+    kind: 'http' | 'timeout' | 'transport' | 'cancelled' | 'limit' | 'configuration' | 'provider';
+    code: string;
+    httpStatus?: number;
+    providerCode?: string;
+    retryable: boolean;
+  };
   decisionStatus?: 'called' | 'cached' | 'not_called' | 'failed' | 'unavailable';
   decisionSource?: 'decision-api' | 'cache';
   decisionOperation?: 'classify';

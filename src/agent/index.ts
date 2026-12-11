@@ -7,6 +7,11 @@ export {
   recoverCanonicalQuote,
 } from "./core.ts";
 export { resolveJsonSchema, validateJsonValue } from "./schema.ts";
+export {
+  SPOKEN_OUTPUT_CONTRACT,
+  spokenCorrectionIssue,
+  spokenOutputIssue,
+} from "./spoken-output.ts";
 export type {
   AgentAdapters,
   AgentBundle,

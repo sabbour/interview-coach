@@ -50,6 +50,9 @@ import {
   assertPrefetchRequest,
   assertReviewReply,
   assertReviewRequest,
+  assertResearchBrowserBoundsRequest,
+  assertResearchBrowserCloseRequest,
+  assertResearchBrowserReply,
   assertSkipQuestionRequest,
   assertSpeechStatusReply,
   assertSpeechStatusRequest,
@@ -82,7 +85,7 @@ import {
 } from './agent-runtime';
 import { createFixtureAgentAdapters } from './fixture-responses';
 import { CopilotSdkRuntime } from './copilot-sdk';
-import { readBrowserPage } from './browser-page-reader';
+import { EmbeddedResearchBrowser, readBrowserPage } from './browser-page-reader';
 import {
   createSetupFailureLog,
   setupHttpSummary,
@@ -201,6 +204,7 @@ protocol.registerSchemesAsPrivileged([{
 }]);
 
 let mainWindow: BrowserWindow | null = null;
+let researchBrowser: EmbeddedResearchBrowser | null = null;
 const hasSingleInstanceLock = verificationScreenshotsMode || app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) app.quit();
 if (hasSingleInstanceLock && !desktopSmokeRun) {
@@ -513,6 +517,26 @@ function registerIpcHandlers() {
     assertWindowRequest(request);
     const reply = windowStateReply();
     assertWindowStateReply(reply);
+    return reply;
+  });
+  ipcMain.handle('researchBrowser.bounds', (event, request: unknown) => {
+    requireTrustedFrame(event);
+    assertResearchBrowserBoundsRequest(request);
+    if (!researchBrowser?.setBounds(request.readId, request)) {
+      throw new Error('Research browser read is no longer active.');
+    }
+    const reply = { active: true as const };
+    assertResearchBrowserReply(reply);
+    return reply;
+  });
+  ipcMain.handle('researchBrowser.close', (event, request: unknown) => {
+    requireTrustedFrame(event);
+    assertResearchBrowserCloseRequest(request);
+    if (!researchBrowser?.close(request.readId)) {
+      throw new Error('Research browser read is no longer active.');
+    }
+    const reply = { closed: true as const };
+    assertResearchBrowserReply(reply);
     return reply;
   });
 
@@ -2627,7 +2651,10 @@ async function initializeAgentRuntime() {
     packaged: app.isPackaged,
     resourcesPath: process.resourcesPath,
     setupFailureLog,
-    readBrowserPage: (url, options) => readBrowserPage(url, options, mainWindow),
+    readBrowserPage: (url, options) => {
+      if (!researchBrowser) throw new Error('Research browser is unavailable.');
+      return readBrowserPage(url, options, researchBrowser);
+    },
   });
   if ((smokeMode && !verificationScreenshotsMode) || foundrySmokeMode) {
     await copilotSdkRuntime.warmup();
@@ -2816,6 +2843,7 @@ async function createWindow() {
       webSecurity: true,
     },
   });
+  researchBrowser = new EmbeddedResearchBrowser(mainWindow);
 
   const contents = mainWindow.webContents;
   const readyToShow = new Promise<void>((resolve) => {

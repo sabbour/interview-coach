@@ -63,7 +63,7 @@ function fixtureOutput(
       const generatedNumber = questionIndex - QUESTIONS.length + 1;
       return {
         id: `extended-question-${generatedNumber}`,
-        text: `Tell me about another project where you handled a distinct challenge ${generatedNumber}.`,
+        text: `Tell me about another project where you handled a distinct challenge ${generatedNumber}?`,
         points: [
           {
             id: `context-${generatedNumber}`,

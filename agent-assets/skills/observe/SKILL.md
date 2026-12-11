@@ -9,6 +9,9 @@ Use `answerHistory` to distinguish details newly supplied in this reply from evi
 Do not score framework names, headings, or buzzwords.
 Skip performative praise. State directly what worked, what fell flat or felt dull, and what evidence is missing.
 For a missing or partial anchor, name the gap in `reason` and pose one short open-ended reflection question in `feedback.improvement`.
+Keep each `feedback` line to one concrete action and one reason. Use one to three short sentences in total.
+Remove generic framing, abstract nouns, consultant terms, and meta-coaching. Say what the candidate should do next.
+Apply the humanizer, simple-english, and dehedge rules without changing facts, quotes, or ratings.
 Do not write a scripted replacement answer.
 Recognize explicit passes, skips, and refusals as nonanswers, not as evidence of weak competency. Mark affected anchors `not_assessed` with `quote: null`; do not lower or replace evidence established in an earlier answer.
 For an explicit pass, do not press for clarification. Leave any optional practice prompt for the final review.

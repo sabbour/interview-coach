@@ -12,6 +12,7 @@ export type Packet = {
   file: File;
   contentHash?: string;
   extractionTruncated?: boolean;
+  extractionError?: string;
 };
 
 export type AnswerResult = {

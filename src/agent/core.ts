@@ -36,10 +36,16 @@ import type {
   SourceExcerpt,
   SubmittedTurn,
 } from "./types.ts";
+import {
+  SPOKEN_OUTPUT_CONTRACT,
+  spokenCorrectionIssue,
+  spokenOutputIssue,
+} from "./spoken-output.ts";
 
 const MAX_LINKS = 10;
 export const MAX_TOTAL_CHARACTERS = 24_000;
 export const MAX_EXCERPT_CHARACTERS = 12_000;
+const MAX_CANDIDATE_CHARACTERS = 10 * 250_000;
 const MAX_QUESTIONS = 20;
 const MAX_MODEL_INPUT_CHARACTERS = 60_000;
 const MAX_MODEL_OUTPUT_CHARACTERS = 100_000;
@@ -124,7 +130,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
 
     const privateExcerpts = normalized.value.privateExcerpts;
     const privateCharacters = privateExcerpts.reduce((total, excerpt) => total + excerpt.text.length, 0);
-    if (privateCharacters > MAX_TOTAL_CHARACTERS) {
+    if (privateCharacters > MAX_CANDIDATE_CHARACTERS) {
       return failure("invalid_input", "Candidate excerpts exceed the research text limit.");
     }
     const candidateSources = await Promise.all(
@@ -134,6 +140,8 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
         locator: excerpt.locator,
         text: excerpt.text,
         contentHash: await sha256(excerpt.text),
+        ...(excerpt.extractionStatus ? { extractionStatus: excerpt.extractionStatus } : {}),
+        ...(excerpt.extractionReason ? { extractionReason: excerpt.extractionReason } : {}),
       })),
     );
     const candidateIds = new Set<string>();
@@ -207,7 +215,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
         }
         const outputIssue = validateJsonValue(parsedValue, outputSchema);
         if (outputIssue) return failure("invalid_output", outputIssue);
-        const publicSources = await acceptToolSources(reply.sources, MAX_TOTAL_CHARACTERS - privateCharacters, candidateIds);
+        const publicSources = await acceptToolSources(reply.sources, MAX_TOTAL_CHARACTERS, candidateIds);
         const evidence = [
           ...publicSources,
           ...candidateSources.map((source) => ({
@@ -796,59 +804,74 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     };
 
     try {
-      const reply = await adapters.responses.create({
-        operation,
-        roleId: role.id,
-        roleVersion: role.roleVersion,
-        skillId: skill.id,
-        skillVersion: skill.skillVersion,
-        promptVersion,
-        schemaVersion,
-        bundleVersion: bundle.bundleVersion,
-        bundleRevision: bundle.revision,
-        correlation,
-        instructions: `${role.instructions}\n\n${skill.instructions}`,
-        input: serializedInput,
-        text: {
-          format: {
-            type: "json_schema",
-            name: operation,
-            strict: true,
-            schema: resolveJsonSchema(outputSchema),
+      let styleCorrection = "";
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const reply = await adapters.responses.create({
+          operation,
+          roleId: role.id,
+          roleVersion: role.roleVersion,
+          skillId: skill.id,
+          skillVersion: skill.skillVersion,
+          promptVersion,
+          schemaVersion,
+          bundleVersion: bundle.bundleVersion,
+          bundleRevision: bundle.revision,
+          correlation,
+          instructions: [
+            role.instructions,
+            skill.instructions,
+            SPOKEN_OUTPUT_CONTRACT,
+            styleCorrection,
+          ].filter(Boolean).join("\n\n"),
+          input: serializedInput,
+          text: {
+            format: {
+              type: "json_schema",
+              name: operation,
+              strict: true,
+              schema: resolveJsonSchema(outputSchema),
+            },
           },
-        },
-        maxOutputTokens: OUTPUT_LIMITS[operation],
-        store: false,
-      });
-      if (
-        typeof reply?.providerVersion !== "string" ||
-        !reply.providerVersion.trim()
-      ) {
-        return failure("provider_unavailable", "The Responses adapter omitted its provider version.", true);
+          maxOutputTokens: OUTPUT_LIMITS[operation],
+          store: false,
+        });
+        if (
+          typeof reply?.providerVersion !== "string" ||
+          !reply.providerVersion.trim()
+        ) {
+          return failure("provider_unavailable", "The Responses adapter omitted its provider version.", true);
+        }
+        if (
+          typeof reply.outputText !== "string" ||
+          reply.outputText.length > MAX_MODEL_OUTPUT_CHARACTERS
+        ) {
+          return failure("invalid_output", "Responses output exceeds the result size limit.");
+        }
+        let value: unknown;
+        try {
+          value = JSON.parse(reply.outputText);
+        } catch {
+          return failure("invalid_output", "The model returned malformed JSON.");
+        }
+        const outputIssue = validateJsonValue(value, outputSchema);
+        if (outputIssue) return failure("invalid_output", outputIssue);
+        const styleIssue = spokenOutputIssue(operation, value, schemaVersion);
+        if (styleIssue && attempt === 0) {
+          styleCorrection = spokenCorrectionIssue(styleIssue);
+          continue;
+        }
+        if (styleIssue) return failure("invalid_output", styleIssue);
+        return success(
+          {
+            value,
+            metadata: { ...metadata, providerVersions: [reply.providerVersion] },
+            warnings: [],
+          },
+          { ...metadata, providerVersions: [reply.providerVersion] },
+          [],
+        );
       }
-      if (
-        typeof reply.outputText !== "string" ||
-        reply.outputText.length > MAX_MODEL_OUTPUT_CHARACTERS
-      ) {
-        return failure("invalid_output", "Responses output exceeds the result size limit.");
-      }
-      let value: unknown;
-      try {
-        value = JSON.parse(reply.outputText);
-      } catch {
-        return failure("invalid_output", "The model returned malformed JSON.");
-      }
-      const outputIssue = validateJsonValue(value, outputSchema);
-      if (outputIssue) return failure("invalid_output", outputIssue);
-      return success(
-        {
-          value,
-          metadata: { ...metadata, providerVersions: [reply.providerVersion] },
-          warnings: [],
-        },
-        { ...metadata, providerVersions: [reply.providerVersion] },
-        [],
-      );
+      return failure("invalid_output", "The model returned invalid spoken output.");
     } catch (error) {
       if (error instanceof AgentAdapterError) {
         return failure(error.code, error.message, error.retryable);
@@ -947,7 +970,7 @@ function normalizeResearchInput(
       excerpt.label.length > 300 ||
       excerpt.locator.length > 300 ||
       typeof excerpt.text !== "string" ||
-      excerpt.text.length > MAX_EXCERPT_CHARACTERS
+      excerpt.text.length > 250_000
     ) {
       return undefined;
     }
@@ -956,6 +979,9 @@ function normalizeResearchInput(
       label: excerpt.label,
       locator: excerpt.locator,
       text: excerpt.text,
+      ...(excerpt.contentHash ? { contentHash: excerpt.contentHash } : {}),
+      ...(excerpt.extractionStatus ? { extractionStatus: excerpt.extractionStatus } : {}),
+      ...(excerpt.extractionReason ? { extractionReason: excerpt.extractionReason } : {}),
     };
   });
   if (privateExcerpts.some((excerpt) => !excerpt)) {
@@ -1014,6 +1040,8 @@ async function acceptToolSources(
       locator: url,
       text,
       contentHash: await sha256(text),
+      ...(source.partial === true ? { partial: true as const } : {}),
+      ...(source.partialReason === "deadline" ? { partialReason: "deadline" as const } : {}),
     });
   }
   return result;

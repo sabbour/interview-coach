@@ -203,6 +203,35 @@ test("loads a frozen, versioned asset bundle with two separate roles", async () 
   assert.equal(Object.hasOwn(bundle.manifest.operations.prepare, "tools"), false);
 });
 
+test("regenerates invalid spoken questions once", async () => {
+  const bundle = await loadAgentBundle(assets);
+  let calls = 0;
+  const agent = createAgent({
+    responses: {
+      async create() {
+        calls += 1;
+        const output = structuredClone(planOutput);
+        output.questions[0]!.text = calls === 1
+          ? "Suppose you are asked to operationalize a deployment decision."
+          : "What would you delay when a launch deadline puts customer refunds at risk?";
+        return { outputText: JSON.stringify(output), providerVersion: "fixture-responses-v1" };
+      },
+    },
+  }, bundle);
+  const prepared = await agent.interviewer.prepare({
+    interviewId: "interview-spoken",
+    requestId: "prepare-spoken",
+    evidenceRevision: "sha256:evidence",
+    role: "Product manager",
+    interviewType: "Behavioral",
+    level: null,
+    questionCount: 1,
+    brief: researchOutput,
+  });
+  assert.equal(prepared.ok, true);
+  assert.equal(calls, 2);
+});
+
 test("research and preparation use editable interviewer role and skill instructions", async () => {
   const fixture = await harness();
   const research = await fixture.agent.interviewer.research(researchInput());
@@ -273,7 +302,7 @@ test("preparation accepts a question based on a public framework, separate from 
   const claim = { id: "action-result", text: "Explain the action and its result.", sourceId: "public-1", quote };
   const anchor = { id: "action-result", label: "Action and result",
     coveredWhen: "Describes a personal action and its result.", partialWhen: "Describes an action without a result." };
-  const question = { ...planOutput.questions[0], text: "Tell me about a service change you led.", anchors: [anchor], claimIds: [claim.id] };
+  const question = { ...planOutput.questions[0], text: "Tell me about a service change you led?", anchors: [anchor], claimIds: [claim.id] };
   const fixture = await harness({
     sources: [{ ...publicSource, text: quote }],
     replies: {

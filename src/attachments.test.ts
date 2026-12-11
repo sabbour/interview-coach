@@ -31,7 +31,8 @@ describe('packet attachments', () => {
     };
     const { excerpts } = await buildPacketExcerpts([packet], 24_000);
     expect(groupSetupExcerpts(excerpts)[0].text).toBe(text);
-    expect(excerpts[0].text).toBe(' '.repeat(12_000));
+    expect(excerpts).toHaveLength(1);
+    expect(excerpts[0].text).toBe(text);
 
     const elevenPackets = Array.from({ length: 11 }, (_, index) => ({
       id: `packet-${index + 1}`,
@@ -48,17 +49,16 @@ describe('packet attachments', () => {
     });
   });
 
-  it('lets three packets contribute in order even when the first two could fill the budget', async () => {
+  it('keeps each eligible packet whole without a shared per-file budget', async () => {
     const texts = ['a'.repeat(24_000), 'b'.repeat(24_000), 'Role detail from the third packet.'];
     const files = texts.map((text, index) => new File([text], `Packet ${index + 1}.txt`));
     const { excerpts, packetSources } = await buildPacketExcerpts(await createPackets(files), 24_000);
     const groups = groupSetupExcerpts(excerpts);
     expect(groups.map(({ name }) => name)).toEqual(files.map(({ name }) => name));
     expect(groups[2].text).toBe(texts[2]);
-    expect(excerpts.every(({ text }) => text.length <= 12_000)).toBe(true);
-    expect(groups.reduce((sum, { text }) => sum + text.length, 0)).toBe(24_000);
-    expect(Math.abs(groups[0].text.length - groups[1].text.length)).toBeLessThanOrEqual(1);
-    expect(packetSources[0]).toMatchObject({ includedChars: groups[0].text.length, omittedChars: 24_000 - groups[0].text.length });
+    expect(excerpts).toHaveLength(3);
+    expect(groups.map(({ text }) => text)).toEqual(texts);
+    expect(packetSources[0]).toMatchObject({ includedChars: texts[0].length, omittedChars: 0 });
   });
 
   it('omits exact duplicate bytes and keeps distinct same-name packets with identical extracted text', async () => {

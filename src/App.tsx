@@ -65,6 +65,8 @@ import {
 } from './activity-trace';
 import { SetupSourceSummaryRows, type PacketSourceStatus } from './setup-source-summary';
 import { WindowControls } from './WindowControls';
+import { ResearchBrowserPanel } from './research-browser';
+import type { ResearchBrowserStatus } from '../desktop/browser-page-reader';
 import { isFoundryReady } from './provider-readiness';
 import { composerEnterAction, insertComposerNewline } from './composer-keyboard';
 import { serializeAsync } from './async-control';
@@ -120,7 +122,6 @@ import {
 import type { ActivityStep, ActivityTarget } from '../desktop/activity';
 import {
   MAX_SETUP_PACKETS,
-  MAX_SETUP_PACKET_CHUNKS,
   type SetupExcerpt,
   type SetupMessage as ProviderSetupMessage,
   type SetupReply,
@@ -338,59 +339,78 @@ async function packetContentHash(bytes: ArrayBuffer) {
   return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-export async function buildPacketExcerpts(packets: readonly Packet[], maxTotalChars: number) {
+export async function buildPacketExcerpts(packets: readonly Packet[], _legacyBudget?: number) {
+  void _legacyBudget;
   const excerpts: SetupExcerpt[] = [];
   const packetSources: PacketSourceStatus[] = [];
-  const included: { text: string; source: PacketSourceStatus; id: string }[] = [];
   const seen = new Set<string>();
   for (const [index, packet] of packets.entries()) {
+    const id = packet.id ?? `packet-${index + 1}`;
     const source: PacketSourceStatus = {
+      id,
       name: packet.name,
       includedChars: 0,
       omittedChars: packet.text.length,
       extractionTruncated: packet.extractionTruncated,
     };
     packetSources.push(source);
+    if (packet.extractionError) {
+      source.omission = 'empty';
+      source.status = 'failed';
+      source.reason = packet.extractionError;
+      excerpts.push({
+        id,
+        name: packet.name.slice(0, 200),
+        text: '',
+        extractionStatus: 'failed',
+        extractionReason: packet.extractionError,
+      });
+      continue;
+    }
     if (!packet.text.trim()) {
       source.omission = 'empty';
+      source.status = 'empty';
+      source.reason = 'The file contains no readable text.';
+      excerpts.push({
+        id,
+        name: packet.name.slice(0, 200),
+        text: '',
+        extractionStatus: 'empty',
+        extractionReason: source.reason,
+      });
       continue;
     }
     const hash = packet.contentHash ?? await packetContentHash(await packet.file.arrayBuffer());
+    packet.contentHash = hash;
     if (seen.has(hash)) {
       source.omission = 'duplicate';
+      source.status = 'duplicate';
+      source.reason = 'The file has the same content as an earlier packet.';
       continue;
     }
     seen.add(hash);
-    if (included.length >= MAX_SETUP_PACKETS) {
+    if (excerpts.length >= MAX_SETUP_PACKETS) {
       source.omission = 'packet_limit';
+      source.status = 'limit';
+      source.reason = `Only ${MAX_SETUP_PACKETS} packet files can be analyzed at once.`;
       continue;
     }
-    included.push({ text: packet.text, source, id: `packet-${index + 1}` });
-  }
-  let remaining = Math.min(24_000, maxTotalChars);
-  let pending = included;
-  while (remaining > 0 && pending.length > 0) {
-    const share = Math.floor(remaining / pending.length);
-    const extra = remaining % pending.length;
-    for (const [index, { source }] of pending.entries()) {
-      const count = Math.min(share + Number(index < extra), source.omittedChars);
-      source.includedChars += count;
-      source.omittedChars -= count;
-      remaining -= count;
-    }
-    pending = pending.filter(({ source }) => source.omittedChars > 0);
-  }
-  for (const { text, source, id } of included) {
-    const count = source.includedChars;
-    if (!count) source.omission = 'budget';
-    const selected = text.slice(0, count).trim() ? text.slice(0, count) : text.trimStart().slice(0, count);
-    for (let offset = 0; offset < selected.length && excerpts.length < MAX_SETUP_PACKET_CHUNKS; offset += 12_000) {
-      excerpts.push({
-        id: offset === 0 ? id : `${id}-part-${offset / 12_000 + 1}`,
-        name: source.name.slice(0, 200),
-        text: selected.slice(offset, offset + 12_000),
-      });
-    }
+    source.includedChars = packet.text.length;
+    source.omittedChars = 0;
+    source.status = packet.extractionTruncated ? 'partial' : 'retrieval';
+    source.reason = packet.extractionTruncated
+      ? 'File extraction reached its size limit. The packet worker will use the extracted text.'
+      : 'Queued for its own packet worker.';
+    excerpts.push({
+      id,
+      name: source.name.slice(0, 200),
+      text: packet.text,
+      contentHash: hash,
+      extractionStatus: packet.extractionTruncated ? 'partial' : 'complete',
+      ...(packet.extractionTruncated
+        ? { extractionReason: 'File extraction reached its size limit.' }
+        : {}),
+    });
   }
   return { excerpts, packetSources };
 }
@@ -417,6 +437,7 @@ function App() {
   const [setupReply, setSetupReply] = useState<SetupReply | null>(null);
   const [setupChatPending, setSetupChatPending] = useState(false);
   const [setupChatFailed, setSetupChatFailed] = useState(false);
+  const [setupPendingPacketSources, setSetupPendingPacketSources] = useState<PacketSourceStatus[]>([]);
   const [setupChoice, setSetupChoice] = useState('');
   const [sentPacketIds, setSentPacketIds] = useState<string[]>([]);
   const [packetExtractingCount, setPacketExtractingCount] = useState(0);
@@ -426,6 +447,7 @@ function App() {
     Extract<ActivityTarget, { kind: 'setup' }> | null
   >(null);
   const [activitySteps, setActivitySteps] = useState<ActivityStep[]>([]);
+  const [researchBrowserStatus, setResearchBrowserStatus] = useState<ResearchBrowserStatus | null>(null);
   const setupChatGeneration = useRef(0);
   const setupConversationIdRef = useRef<string>(crypto.randomUUID());
   const setupChatPendingRef = useRef(false);
@@ -641,6 +663,17 @@ function App() {
       if (step.target.kind === 'prepare'
         && step.target.interviewId !== startingInterviewIdRef.current) return;
       setActivitySteps((current) => mergeActivitySteps(current, [step]));
+    });
+  }, []);
+
+  useEffect(() => {
+    const browser = window.interviewCoach?.researchBrowser;
+    if (!browser) return;
+    return browser.onStatus((status) => {
+      setResearchBrowserStatus((current) => {
+        if (current?.readId === status.readId) return status;
+        return status.state === 'loading' ? status : current;
+      });
     });
   }, []);
 
@@ -931,10 +964,7 @@ function App() {
   ): Promise<PrepareReply> => {
     if (!window.interviewCoach) throw new Error('Desktop bridge is unavailable.');
     const urls = urlsFromText(brief);
-    const { excerpts: packetExcerpts } = await buildPacketExcerpts(
-      selectedPacket,
-      urls.length > 0 ? 16_000 : 24_000,
-    );
+    const { excerpts: packetExcerpts } = await buildPacketExcerpts(selectedPacket);
     return window.interviewCoach.interview.prepare({
       interviewId,
       publicContext: {
@@ -960,6 +990,9 @@ function App() {
         label: item.name,
         locator: item.name,
         text: item.text,
+        ...(item.contentHash ? { contentHash: item.contentHash } : {}),
+        ...(item.extractionStatus ? { extractionStatus: item.extractionStatus } : {}),
+        ...(item.extractionReason ? { extractionReason: item.extractionReason } : {}),
       })),
       ...(restore ? { restore } : {}),
       ...(sample ? { sample: true } : {}),
@@ -2492,6 +2525,14 @@ function App() {
           if (generation !== setupChatGeneration.current) return;
           if (!extracted.text.trim()) {
             warningMessage = 'This file has no readable text. Paste the role details into the composer.';
+            additions.push({
+              id: crypto.randomUUID(),
+              name: file.name,
+              text: '',
+              file,
+              contentHash: await packetContentHash(buffer),
+              extractionError: 'The file contains no readable text.',
+            });
             continue;
           }
           additions.push({
@@ -2505,6 +2546,13 @@ function App() {
         } catch {
           if (generation !== setupChatGeneration.current) return;
           warningMessage = 'Interview Coach cannot read this file. Paste the role details into the composer.';
+          additions.push({
+            id: crypto.randomUUID(),
+            name: file.name,
+            text: '',
+            file,
+            extractionError: 'The file could not be read.',
+          });
         }
       }
       if (generation !== setupChatGeneration.current) return;
@@ -2677,8 +2725,9 @@ function App() {
       const urls = urlsFromText(userText);
       const company = companyFromText(userText, '', urls);
       setupCompanyRef.current = company;
-      const { excerpts, packetSources } = await buildPacketExcerpts(activePackets, urls.length > 0 ? 16_000 : 24_000);
+      const { excerpts, packetSources } = await buildPacketExcerpts(activePackets);
       if (generation !== setupChatGeneration.current) return;
+      setSetupPendingPacketSources(packetSources);
       const reply = await window.interviewCoach.interview.setup({
         requestId,
         conversationId: setupConversationIdRef.current,
@@ -2695,6 +2744,14 @@ function App() {
         setSetupMessage(reply.message);
         return;
       }
+      const finalPacketSources = reply.sources?.packetStatuses?.length
+        ? packetSources.map((source) => {
+            const analyzed = reply.sources!.packetStatuses!.find(({ id }) => id === source.id);
+            return analyzed
+              ? { ...source, status: analyzed.status, reason: analyzed.reason }
+              : source;
+          })
+        : packetSources;
       setSetupActivityTarget(null);
       setSetupReply(reply);
       setSetupMessages([...turns, {
@@ -2703,7 +2760,7 @@ function App() {
         requestId,
         turnIndex,
         ...(reply.sources ? { sources: reply.sources } : {}),
-        packetSources,
+        packetSources: finalPacketSources,
         ...(reply.kind === 'plan'
           ? { planRole: reply.role, planInterviewType: reply.interviewType }
           : {}),
@@ -2722,6 +2779,7 @@ function App() {
       if (generation === setupChatGeneration.current) {
         setupChatPendingRef.current = false;
         setSetupChatPending(false);
+        setSetupPendingPacketSources([]);
       }
     }
   };
@@ -2756,6 +2814,7 @@ function App() {
     setSetupMessage('');
     setSetupChatFailed(false);
     setSetupChatPending(false);
+    setSetupPendingPacketSources([]);
     setSetupPending(false);
     setPacketExtractingCount(0);
     setSetupAnnouncement('');
@@ -4257,7 +4316,7 @@ function App() {
 
       <div className="app-content" inert={settingsOpen} aria-hidden={settingsOpen}>
       {screen === 'setup' && (
-        <main className={`setup-screen${setupMessages.length ? ' setup-screen--chat' : ''}`}>
+        <main className={`setup-screen${setupMessages.length ? ' setup-screen--chat' : ''}${researchBrowserStatus ? ' setup-screen--research' : ''}`}>
           <section className="setup-stage" aria-labelledby="setup-title">
             <div className="sr-only" role="status" aria-live="polite">{setupAnnouncement}</div>
             <div className={`setup-copy${setupMessages.length ? ' sr-only' : ''}`}>
@@ -4330,6 +4389,9 @@ function App() {
                       <p className="setup-chat-wait">Preparing your setup…</p>
                     )}
                     <ActivityTrace label="Setup activity" steps={setupActivitySteps} />
+                    {setupPendingPacketSources.length > 0 && (
+                      <SetupSourceSummaryRows packets={setupPendingPacketSources} />
+                    )}
                   </div>
                 )}
                 {(setupPending || prepareActivitySteps.length > 0) && (
@@ -4590,11 +4652,18 @@ function App() {
               </section>
             )}
           </section>
+          {researchBrowserStatus && (
+            <ResearchBrowserPanel
+              status={researchBrowserStatus}
+              visible={!settingsOpen}
+              onDismiss={() => setResearchBrowserStatus(null)}
+            />
+          )}
         </main>
       )}
 
       {screen === 'call' && session && currentQuestion && (
-        <main className="call-screen">
+        <main className={`call-screen${researchBrowserStatus ? ' call-screen--research' : ''}`}>
           <section className="interview-stage" aria-labelledby="question-title">
             <div className="stage-context">
               <span>{session.role}</span>
@@ -4644,6 +4713,14 @@ function App() {
               />
             </div>
           </section>
+
+          {researchBrowserStatus && (
+            <ResearchBrowserPanel
+              status={researchBrowserStatus}
+              visible={!settingsOpen}
+              onDismiss={() => setResearchBrowserStatus(null)}
+            />
+          )}
 
           <aside className="answer-pane" aria-label="Interview and Coach">
             <div

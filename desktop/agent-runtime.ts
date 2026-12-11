@@ -2,6 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   AgentAdapterError,
   createAgent,
+  SPOKEN_OUTPUT_CONTRACT,
+  spokenCorrectionIssue,
+  spokenOutputIssue,
   type AgentAdapters,
   type AgentBundle,
   type AgentErrorCode,
@@ -42,7 +45,15 @@ export type PrepareRequest = {
   brief: string;
   questionCount: number;
   publicLinks: { url: string }[];
-  privateExcerpts: { id: string; label: string; locator: string; text: string }[];
+  privateExcerpts: {
+    id: string;
+    label: string;
+    locator: string;
+    text: string;
+    contentHash?: string;
+    extractionStatus?: 'complete' | 'partial' | 'failed' | 'empty';
+    extractionReason?: string;
+  }[];
   providerSettings: ProviderSettings;
   maxFollowUpsPerQuestion?: number;
   setupConversationId?: string;
@@ -244,11 +255,15 @@ function normalizedResearchInput(request: PrepareRequest) {
     responsesEndpoint: request.providerSettings.responsesEndpoint.trim().replace(/\/+$/, ''),
     responsesDeployment: request.providerSettings.responsesDeployment.trim(),
     publicLinks,
-    privateExcerpts: request.privateExcerpts.map(({ id, label, locator, text }) => ({
+    privateExcerpts: request.privateExcerpts.map(({
+      id, label, locator, text, extractionStatus, extractionReason,
+    }) => ({
       id,
       label: normalize(label),
       locator: normalize(locator),
       textHash: createHash('sha256').update(text).digest('hex'),
+      extractionStatus: extractionStatus ?? 'complete',
+      extractionReason: extractionReason ?? '',
     })),
   };
 }
@@ -1339,7 +1354,8 @@ export class AgentRuntime {
       instructions: [
         session.bundle.roles.coach.instructions,
         finishingSkillSuffix(session.bundle.skills.review.instructions),
-        'This is a private coaching conversation during practice. Examine the supplied role context, role brief, question, frozen guide, saved notes, and conversation history before you ask the candidate for context. Format your answer in concise Markdown. Put numbered or bulleted items on separate lines and use bold for key terms. Do not use HTML. Skip performative praise. Answer direct questions about format, timing, or rubric criteria plainly. When the candidate asks about answer strategy or content, state your candid take first and end with at most one open-ended question. Give a structure example when asked, never a scripted answer to recite. Do not score an answer, invent evidence, or include the interview draft. Return only the "text" field. Do not use keep, change, exercise, or observationIds.',
+        SPOKEN_OUTPUT_CONTRACT,
+        'This is a private coaching conversation during practice. Examine the supplied role context, role brief, question, frozen guide, saved notes, and conversation history before you ask the candidate for context. Format your answer in concise Markdown. Put numbered or bulleted items on separate lines and use bold for key terms. Do not use HTML. Skip performative praise. Answer direct questions about format, timing, or rubric criteria plainly. When the candidate asks about answer strategy or content, state one concrete action first and give one reason. End with at most one open-ended question. Give a structure example when asked, never a scripted answer to recite. Do not score an answer, invent evidence, or include the interview draft. Return only the "text" field. Do not use keep, change, exercise, or observationIds.',
       ].filter(Boolean).join('\n\n'),
       input: JSON.stringify({
         message: input.message,
@@ -1379,20 +1395,33 @@ export class AgentRuntime {
       store: false,
     };
     const text = await runActivity(activities, 'coach/ask-coach', async () => {
-      const reply = await this.operationAdapters(session, activities).responses.create(request);
-      let output: unknown;
-      try {
-        output = JSON.parse(reply.outputText);
-      } catch {
-        throw new AgentAdapterError('invalid_output', 'Coach reply is not valid JSON.');
+      let correction = '';
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const reply = await this.operationAdapters(session, activities).responses.create({
+          ...request,
+          instructions: [request.instructions, correction].filter(Boolean).join('\n\n'),
+        });
+        let output: unknown;
+        try {
+          output = JSON.parse(reply.outputText);
+        } catch {
+          throw new AgentAdapterError('invalid_output', 'Coach reply is not valid JSON.');
+        }
+        if (!isRecord(output) || Object.keys(output).length !== 1
+          || typeof output.text !== 'string'
+          || !output.text.trim()
+          || output.text.length > 4_000) {
+          throw new AgentAdapterError('invalid_output', 'Coach reply is malformed.');
+        }
+        const styleIssue = spokenOutputIssue('review', output, 'coach-aside-v1');
+        if (styleIssue && attempt === 0) {
+          correction = spokenCorrectionIssue(styleIssue);
+          continue;
+        }
+        if (styleIssue) throw new AgentAdapterError('invalid_output', styleIssue);
+        return output.text;
       }
-      if (!isRecord(output) || Object.keys(output).length !== 1
-        || typeof output.text !== 'string'
-        || !output.text.trim()
-        || output.text.length > 4_000) {
-        throw new AgentAdapterError('invalid_output', 'Coach reply is malformed.');
-      }
-      return output.text;
+      throw new AgentAdapterError('invalid_output', 'Coach reply style is invalid.');
     });
     if (this.active.get(input.interviewId) !== session || session.closed) {
       throw new Error('Coach message is stale.');

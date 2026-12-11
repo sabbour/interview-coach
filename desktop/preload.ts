@@ -31,6 +31,10 @@ import {
   assertProviderSettings,
   assertReviewReply,
   assertReviewRequest,
+  assertResearchBrowserBoundsRequest,
+  assertResearchBrowserCloseRequest,
+  assertResearchBrowserReply,
+  assertResearchBrowserStatus,
   assertSkipQuestionRequest,
   assertSpeechStatusReply,
   assertSpeechStatusRequest,
@@ -113,6 +117,34 @@ const api: InterviewCoachAPI = {
       const reply: unknown = await ipcRenderer.invoke('agent.restoreDefaults');
       assertAgentStatusReply(reply);
       return reply;
+    },
+  },
+  researchBrowser: {
+    setBounds: async (request) => {
+      assertResearchBrowserBoundsRequest(request);
+      const reply: unknown = await ipcRenderer.invoke('researchBrowser.bounds', request);
+      assertResearchBrowserReply(reply);
+      if (!('active' in (reply as object))) throw new TypeError('Invalid research browser bounds response.');
+      return reply as { active: true };
+    },
+    close: async (request) => {
+      assertResearchBrowserCloseRequest(request);
+      const reply: unknown = await ipcRenderer.invoke('researchBrowser.close', request);
+      assertResearchBrowserReply(reply);
+      if (!('closed' in (reply as object))) throw new TypeError('Invalid research browser close response.');
+      return reply as { closed: true };
+    },
+    onStatus: (listener) => {
+      const handler = (_event: IpcRendererEvent, status: unknown) => {
+        try {
+          assertResearchBrowserStatus(status);
+        } catch {
+          return;
+        }
+        listener(status);
+      };
+      ipcRenderer.on('researchBrowser.status', handler);
+      return () => ipcRenderer.removeListener('researchBrowser.status', handler);
     },
   },
   interview: {

@@ -6,6 +6,9 @@ export type SetupExcerpt = {
   id: string;
   name: string;
   text: string;
+  contentHash?: string;
+  extractionStatus?: 'complete' | 'partial' | 'failed' | 'empty';
+  extractionReason?: string;
 };
 export const MAX_SETUP_PACKETS = 10;
 export const MAX_SETUP_PACKET_CHUNKS = 20;
@@ -20,6 +23,12 @@ export type SetupSourceSummary = {
   readUrls: string[];
   unreadableUrls: string[];
   packetNames: string[];
+  packetStatuses?: readonly {
+    id: string;
+    name: string;
+    status: 'analyzed' | 'retrieval' | 'partial' | 'failed' | 'duplicate' | 'limit' | 'empty';
+    reason: string;
+  }[];
 };
 export type SetupReply = {
   kind: 'question' | 'plan';
@@ -59,13 +68,22 @@ function validSetupExcerpts(value: unknown): value is readonly SetupExcerpt[] {
   const packetContent = new Set<string>();
   for (const item of value) {
     if (!record(item)
-      || !exact(item, ['id', 'name', 'text'])
+      || !exactOptional(item, ['id', 'name', 'text'], [
+        'contentHash', 'extractionStatus', 'extractionReason',
+      ])
       || !text(item.id, 128)
       || ids.has(item.id)
       || !text(item.name, 300)
       || typeof item.text !== 'string'
-      || item.text.length === 0
-      || item.text.length > 12_000) {
+      || (item.text.length === 0 && item.extractionStatus !== 'failed'
+        && item.extractionStatus !== 'empty')
+      || item.text.length > 250_000
+      || (item.contentHash !== undefined
+        && (typeof item.contentHash !== 'string'
+          || !/^[a-f0-9]{64}$/i.test(item.contentHash)))
+      || (item.extractionStatus !== undefined
+        && !['complete', 'partial', 'failed', 'empty'].includes(String(item.extractionStatus)))
+      || (item.extractionReason !== undefined && !text(item.extractionReason, 200))) {
       return false;
     }
     ids.add(item.id);
@@ -73,21 +91,33 @@ function validSetupExcerpts(value: unknown): value is readonly SetupExcerpt[] {
     const priorName = packetNames.get(packetId);
     if (priorName !== undefined && priorName !== item.name) return false;
     packetNames.set(packetId, item.name);
-    if (item.text.trim()) packetContent.add(packetId);
+    if (item.text.trim()
+      || item.extractionStatus === 'failed'
+      || item.extractionStatus === 'empty') packetContent.add(packetId);
     totalChars += item.text.length;
-    if (totalChars > 24_000) return false;
+    if (totalChars > 10 * 250_000) return false;
   }
   return packetNames.size <= MAX_SETUP_PACKETS && packetContent.size === packetNames.size;
 }
 
 export function groupSetupExcerpts(excerpts: readonly SetupExcerpt[]) {
-  const groups = new Map<string, { order: number; chunks: (SetupExcerpt & { part: number })[]; name: string }>();
+  const groups = new Map<string, {
+    order: number;
+    chunks: (SetupExcerpt & { part: number })[];
+    name: string;
+    contentHash?: string;
+    extractionStatus?: 'complete' | 'partial' | 'failed' | 'empty';
+    extractionReason?: string;
+  }>();
   excerpts.forEach((excerpt, order) => {
     const match = excerpt.id.match(/^(.*)-part-(\d+)$/);
     const packetId = match?.[1] ?? excerpt.id;
     const part = Number(match?.[2] ?? 1);
     const group = groups.get(packetId) ?? { order, chunks: [], name: excerpt.name };
     group.chunks.push({ ...excerpt, part });
+    if (excerpt.contentHash) group.contentHash = excerpt.contentHash;
+    if (excerpt.extractionStatus) group.extractionStatus = excerpt.extractionStatus;
+    if (excerpt.extractionReason) group.extractionReason = excerpt.extractionReason;
     groups.set(packetId, group);
   });
   return [...groups.entries()]
@@ -105,7 +135,15 @@ export function groupSetupExcerpts(excerpts: readonly SetupExcerpt[]) {
           text += chunk.text;
           return { sourceId: chunk.id, start, end: text.length };
         });
-      return { id, name: group.name, text, sourceChunks };
+      return {
+        id,
+        name: group.name,
+        text,
+        sourceChunks,
+        ...(group.contentHash ? { contentHash: group.contentHash } : {}),
+        ...(group.extractionStatus ? { extractionStatus: group.extractionStatus } : {}),
+        ...(group.extractionReason ? { extractionReason: group.extractionReason } : {}),
+      };
     });
 }
 
@@ -123,10 +161,19 @@ function validSetupSourceList(value: unknown, requireCleanDisplay = false): valu
 function validSetupSources(value: unknown): value is SetupSourceSummary {
   if (value === undefined) return true;
   return record(value)
-    && exact(value, ['readUrls', 'unreadableUrls', 'packetNames'])
+    && exactOptional(value, ['readUrls', 'unreadableUrls', 'packetNames'], ['packetStatuses'])
     && validSetupSourceList(value.readUrls, true)
     && validSetupSourceList(value.unreadableUrls, true)
-    && validSetupSourceList(value.packetNames, false);
+    && validSetupSourceList(value.packetNames, false)
+    && (value.packetStatuses === undefined
+      || (Array.isArray(value.packetStatuses) && value.packetStatuses.length <= MAX_SETUP_PACKETS
+        && value.packetStatuses.every((item: unknown) => record(item)
+          && exact(item, ['id', 'name', 'status', 'reason'])
+          && text(item.id, 128)
+          && text(item.name, 300)
+          && ['analyzed', 'retrieval', 'partial', 'failed', 'duplicate', 'limit', 'empty']
+            .includes(String(item.status))
+          && typeof item.reason === 'string' && item.reason.length <= 200)));
 }
 
 export function assertSetupRequest(value: unknown): asserts value is SetupRequest {
@@ -208,6 +255,12 @@ function optionalFields(value: Record<string, unknown>, required: string[], opti
   if (!required.every((key) => Object.hasOwn(value, key))
     || !Object.keys(value).every((key) => keys.includes(key))) return false;
   return !Object.hasOwn(value, 'activities') || isActivitySteps(value.activities);
+}
+
+function exactOptional(value: Record<string, unknown>, required: string[], optional: string[]): boolean {
+  const keys = [...required, ...optional];
+  return required.every((key) => Object.hasOwn(value, key))
+    && Object.keys(value).every((key) => keys.includes(key));
 }
 
 export const setupSchema = {

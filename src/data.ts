@@ -26,7 +26,7 @@ export type Question = {
 export const QUESTIONS: Question[] = [
   {
     id: 'project-led',
-    text: 'Tell me about a project you led.',
+    text: 'Tell me about a project you led?',
     points: [
       {
         id: 'context',
@@ -53,7 +53,7 @@ export const QUESTIONS: Question[] = [
   },
   {
     id: 'trade-off',
-    text: 'Tell me about a difficult trade-off.',
+    text: 'Tell me about a difficult trade-off?',
     points: [
       {
         id: 'constraint',

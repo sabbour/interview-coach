@@ -91,14 +91,28 @@ export type PublicPageResult = {
   contentType: string;
   text: string;
   truncated: boolean;
+  partial?: boolean;
+  partialReason?: 'deadline';
   retrievalMethod: 'browser' | 'direct';
 };
 
 export type BrowserPageReader = (
   url: URL,
-  options: { maxLength: number; signal: AbortSignal; blockedRedirectHosts?: readonly string[] },
+  options: {
+    maxLength: number;
+    signal: AbortSignal;
+    deadlineMs?: number;
+    blockedRedirectHosts?: readonly string[];
+  },
 ) => Promise<{ url: string; contentType: string; redirects: number } & (
-  | { kind: 'page'; title: string; text: string; truncated: boolean }
+  | {
+      kind: 'page';
+      title: string;
+      text: string;
+      truncated: boolean;
+      partial?: boolean;
+      partialReason?: 'deadline';
+    }
   | { kind: 'file' }
 )>;
 
@@ -443,15 +457,13 @@ export async function fetchPublicWebPage(
   } = {},
   dependencies: PublicFetchDependencies = {},
 ): Promise<PublicPageResult> {
-  const controller = new AbortController();
+  const deadlineController = new AbortController();
   const timeoutMs = dependencies.timeoutMs ?? WEB_FETCH_TIMEOUT_MS;
-  const timeout = setTimeout(
-    () => controller.abort(new PublicFetchError('timeout')),
-    timeoutMs,
-  );
-  const signal = options.signal
-    ? AbortSignal.any([controller.signal, options.signal])
-    : controller.signal;
+  const deadlineAt = Date.now() + timeoutMs;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const callerController = new AbortController();
+  const callerSignal = options.signal ?? callerController.signal;
+  const signal = AbortSignal.any([deadlineController.signal, callerSignal]);
   const maxBodyBytes = dependencies.maxBodyBytes ?? WEB_FETCH_MAX_BODY_BYTES;
   const maxLength = Math.max(1, Math.min(
     WEB_FETCH_MAX_TEXT_LENGTH,
@@ -461,13 +473,16 @@ export async function fetchPublicWebPage(
   try {
     let url = normalizePublicWebUrl(rawUrl);
     const requestedUrl = url.href;
-    if (signal.aborted) throw abortError(signal);
+    if (callerSignal.aborted) throw abortError(callerSignal);
     if (!dependencies.readBrowserPage) throw new PublicFetchError('browser_unavailable');
     const browser = await dependencies.readBrowserPage(url, {
-      maxLength, signal, blockedRedirectHosts: options.blockedRedirectHosts,
+      maxLength,
+      signal: callerSignal,
+      deadlineMs: timeoutMs,
+      blockedRedirectHosts: options.blockedRedirectHosts,
     });
     url = normalizePublicWebUrl(browser.url);
-    if (signal.aborted) throw abortError(signal);
+    if (callerSignal.aborted) throw abortError(callerSignal);
     if (browser.kind === 'page') {
       if (!browser.text.trim()) throw new PublicFetchError('empty_page');
       return {
@@ -477,10 +492,18 @@ export async function fetchPublicWebPage(
         contentType: browser.contentType,
         text: browser.text.slice(0, maxLength),
         truncated: browser.truncated || browser.text.length > maxLength,
+        ...(browser.partial ? { partial: true } : {}),
+        ...(browser.partialReason ? { partialReason: browser.partialReason } : {}),
         retrievalMethod: 'browser',
       };
     }
 
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0) throw new PublicFetchError('timeout');
+    timeout = setTimeout(
+      () => deadlineController.abort(new PublicFetchError('timeout')),
+      remainingMs,
+    );
     const resolver = dependencies.resolveHost ?? defaultResolver;
     const requester = dependencies.request ?? defaultRequest;
     let redirects = browser.redirects;
@@ -567,7 +590,7 @@ export async function fetchPublicWebPage(
     if (isDnsError(error)) throw new PublicFetchError('dns_failed');
     throw new PublicFetchError('fetch_failed');
   } finally {
-    clearTimeout(timeout);
+    if (timeout) clearTimeout(timeout);
   }
 }
 
@@ -688,6 +711,8 @@ export function createPublicWebFetchTool(
             retrievalMethod: result.retrievalMethod,
             text: result.text,
             truncated: result.truncated,
+            partial: result.partial,
+            ...(result.partialReason ? { partialReason: result.partialReason } : {}),
             ...(activeContext.getProvenance?.(url) ?? {}),
           }),
         };

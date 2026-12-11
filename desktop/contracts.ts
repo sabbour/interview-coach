@@ -1,5 +1,9 @@
 import type { SetupRequest, SetupResult } from './setup-chat';
 import type { ActivityMeta, ActivityStep } from './activity';
+import type {
+  ResearchBrowserBounds,
+  ResearchBrowserStatus,
+} from './browser-page-reader';
 import {
   isSafeActivityPageLabel,
   isSafeActivityQueryLabel,
@@ -20,7 +24,7 @@ export const MAX_SPEECH_CAPTURE_SEGMENTS = 1_000;
 export const SPEECH_CAPTURE_DRAIN_MS = 8_000;
 export const MAX_PACKET_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_PACKET_PAGES = 30;
-export const MAX_PACKET_CHARS = 24_000;
+export const MAX_PACKET_CHARS = 250_000;
 export const SUBMIT_TURN_FAILED_MESSAGE = 'The answer was saved, but the interviewer could not prepare a follow-up.';
 export const SUBMIT_TURN_REJECTED_MESSAGE = 'The answer was saved, but the interviewer follow-up did not pass checks.';
 export type PacketExtractRequest = {
@@ -114,7 +118,15 @@ export type PrepareRequest = {
   brief: string;
   questionCount: number;
   publicLinks: { url: string }[];
-  privateExcerpts: { id: string; label: string; locator: string; text: string }[];
+  privateExcerpts: {
+    id: string;
+    label: string;
+    locator: string;
+    text: string;
+    contentHash?: string;
+    extractionStatus?: 'complete' | 'partial' | 'failed' | 'empty';
+    extractionReason?: string;
+  }[];
   providerSettings: ProviderSettings;
   maxFollowUpsPerQuestion?: number;
   setupConversationId?: string;
@@ -365,6 +377,8 @@ export type CloseReply = { closed: true };
 export type ClearSetupRequest = { conversationId: string };
 export type ClearSetupReply = { cleared: true };
 export type WindowStateReply = { maximized: boolean; minimized: boolean };
+export type ResearchBrowserBoundsRequest = ResearchBrowserBounds & { readId: string };
+export type ResearchBrowserCloseRequest = { readId: string };
 
 export type InterviewCoachAPI = {
   desktopWindow?: {
@@ -378,6 +392,11 @@ export type InterviewCoachAPI = {
     status: () => Promise<AgentStatusReply>;
     restoreDefaults: () => Promise<AgentStatusReply>;
     onActivity: (listener: (step: ActivityStep) => void) => () => void;
+  };
+  researchBrowser: {
+    setBounds: (request: ResearchBrowserBoundsRequest) => Promise<{ active: true }>;
+    close: (request: ResearchBrowserCloseRequest) => Promise<{ closed: true }>;
+    onStatus: (listener: (status: ResearchBrowserStatus) => void) => () => void;
   };
   interview: {
     setup: (request: SetupRequest) => Promise<SetupResult>;
@@ -477,7 +496,7 @@ function isActivityMeta(value: unknown): value is ActivityMeta | null {
   if (value === null) return true;
   if (!isRecord(value)
     || !Object.keys(value).every((key) => [
-      'sourceCount', 'coveredCount', 'totalCount', 'followUp', 'errorCode', 'failureReason', 'heading', 'body',
+      'sourceCount', 'coveredCount', 'totalCount', 'followUp', 'errorCode', 'failureReason', 'failureCause', 'heading', 'body',
       'toolName', 'skillName', 'pageLabel', 'queryLabel', 'fileName',
       'decisionStatus', 'decisionSource', 'decisionOperation', 'decisionStartedAt', 'decisionEndedAt',
       'decisionDurationMs', 'decisionErrorCode',
@@ -490,6 +509,20 @@ function isActivityMeta(value: unknown): value is ActivityMeta | null {
     && (value.failureReason === undefined || (
       string(value.failureReason, 1, 80)
       && isActivityFailureReason(value.failureReason)
+    ))
+    && (value.failureCause === undefined || (
+      isRecord(value.failureCause)
+      && exact(value.failureCause, [
+        'kind', 'code', ...(value.failureCause.httpStatus !== undefined ? ['httpStatus'] : []),
+        ...(value.failureCause.providerCode !== undefined ? ['providerCode'] : []), 'retryable',
+      ])
+      && ['http', 'timeout', 'transport', 'cancelled', 'limit', 'configuration', 'provider'].includes(String(value.failureCause.kind))
+      && string(value.failureCause.code, 1, 64) && /^[a-z0-9_-]+$/i.test(value.failureCause.code)
+      && (value.failureCause.httpStatus === undefined || (Number.isInteger(value.failureCause.httpStatus)
+        && Number(value.failureCause.httpStatus) >= 400 && Number(value.failureCause.httpStatus) <= 599))
+      && (value.failureCause.providerCode === undefined || (string(value.failureCause.providerCode, 1, 64)
+        && /^[a-z0-9_.:-]+$/i.test(value.failureCause.providerCode)))
+      && typeof value.failureCause.retryable === 'boolean'
     ))
     && (value.heading === undefined || string(value.heading, 1, 120))
     && (value.body === undefined || string(value.body, 0, 12_000))
@@ -944,12 +977,21 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
   const ids = new Set<string>();
   return value.privateExcerpts.every((excerpt: unknown) => {
     if (!isRecord(excerpt)
-      || !exact(excerpt, ['id', 'label', 'locator', 'text'])
+      || !exactOptional(excerpt, ['id', 'label', 'locator', 'text'],
+        ['contentHash', 'extractionStatus', 'extractionReason'])
       || !string(excerpt.id, 1, 128)
       || ids.has(excerpt.id)
       || !string(excerpt.label, 1, 300)
       || !string(excerpt.locator, 1, 300)
-      || !string(excerpt.text, 1, 12_000)) return false;
+      || typeof excerpt.text !== 'string'
+      || excerpt.text.length > MAX_PACKET_CHARS
+      || (excerpt.text.length === 0 && excerpt.extractionStatus !== 'failed'
+        && excerpt.extractionStatus !== 'empty')
+      || (excerpt.contentHash !== undefined
+        && (!string(excerpt.contentHash, 64, 64) || !/^[a-f0-9]{64}$/i.test(excerpt.contentHash)))
+      || (excerpt.extractionStatus !== undefined
+        && !['complete', 'partial', 'failed', 'empty'].includes(String(excerpt.extractionStatus)))
+      || (excerpt.extractionReason !== undefined && !string(excerpt.extractionReason, 1, 200))) return false;
     ids.add(excerpt.id);
     return true;
   });
@@ -1520,6 +1562,57 @@ export function assertWindowRequest(value: unknown): asserts value is undefined 
 
 export function assertWindowStateReply(value: unknown): asserts value is WindowStateReply {
   if (!isWindowStateReply(value)) throw new TypeError('Invalid window state response.');
+}
+
+export function assertResearchBrowserBoundsRequest(
+  value: unknown,
+): asserts value is ResearchBrowserBoundsRequest {
+  if (!isRecord(value)
+    || !exact(value, ['readId', 'x', 'y', 'width', 'height', 'visible'])
+    || !string(value.readId, 36, 36)
+    || !/^[0-9a-f-]{36}$/i.test(value.readId)
+    || ![value.x, value.y, value.width, value.height].every((number) =>
+      typeof number === 'number' && Number.isFinite(number)
+      && number >= -100_000 && number <= 100_000)
+    || !Number.isFinite(Number(value.width)) || Number(value.width) <= 0
+    || !Number.isFinite(Number(value.height)) || Number(value.height) <= 0
+    || typeof value.visible !== 'boolean') {
+    throw new TypeError('Invalid research browser bounds.');
+  }
+}
+
+export function assertResearchBrowserCloseRequest(
+  value: unknown,
+): asserts value is ResearchBrowserCloseRequest {
+  if (!isRecord(value) || !exact(value, ['readId'])
+    || !string(value.readId, 36, 36)
+    || !/^[0-9a-f-]{36}$/i.test(value.readId)) {
+    throw new TypeError('Invalid research browser close request.');
+  }
+}
+
+export function assertResearchBrowserReply(value: unknown) {
+  if (!isRecord(value)
+    || !(exact(value, ['active']) && value.active === true
+      || exact(value, ['closed']) && value.closed === true)) {
+    throw new TypeError('Invalid research browser response.');
+  }
+}
+
+export function assertResearchBrowserStatus(value: unknown): asserts value is ResearchBrowserStatus {
+  if (!isRecord(value)
+    || !['readId', 'state', 'url', 'progress'].every((key) => Object.hasOwn(value, key))
+    || !Object.keys(value).every((key) =>
+      ['readId', 'state', 'url', 'progress', 'title', 'reason'].includes(key))
+    || !string(value.readId, 36, 36)
+    || !/^[0-9a-f-]{36}$/i.test(value.readId)
+    || !['loading', 'reading', 'complete', 'partial', 'error'].includes(String(value.state))
+    || !string(value.url, 1, 2_048)
+    || !(value.progress === null || value.progress === 'indeterminate')
+    || (value.title !== undefined && !string(value.title, 1, 300))
+    || (value.reason !== undefined && !string(value.reason, 1, 200))) {
+    throw new TypeError('Invalid research browser status.');
+  }
 }
 
 export function assertAgentStatusReply(value: unknown): asserts value is AgentStatusReply {

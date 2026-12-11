@@ -300,7 +300,16 @@ export function ActivityTrace({
   const timeline = steps.filter((step) => step.category !== 'tool');
   const tools = steps.filter((step) => step.category === 'tool');
   const activeTool = [...tools].reverse().find((step) => step.status === 'running');
-  const failedCount = tools.filter((step) => step.status === 'failed').length;
+  const warningKeys = new Set<string>();
+  const toolRows = tools.filter((step) => {
+    if (step.status !== 'failed' || !step.meta?.failureCause) return true;
+    const cause = step.meta.failureCause;
+    const key = [step.name, cause.kind, cause.httpStatus ?? '', cause.providerCode ?? '', cause.code].join(':');
+    if (warningKeys.has(key)) return false;
+    warningKeys.add(key);
+    return true;
+  });
+  const failedCount = toolRows.filter((step) => step.status === 'failed').length;
   const activeToolLabel = activeTool ? toolPresentation(activeTool).label : '';
 
   return (
@@ -325,7 +334,7 @@ export function ActivityTrace({
             <Icon name="chevron" size={15} />
           </summary>
           <ol className="activity-trace__tool-list">
-            {tools.map((step) => <ToolItem key={step.id} step={step} />)}
+            {toolRows.map((step) => <ToolItem key={step.id} step={step} />)}
           </ol>
         </details>
       )}
