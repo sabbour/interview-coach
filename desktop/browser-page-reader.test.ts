@@ -1,4 +1,6 @@
 import { EventEmitter } from 'node:events';
+import { createConnection } from 'node:net';
+import { once } from 'node:events';
 import { BrowserWindow as ElectronBrowserWindow } from 'electron';
 import type { OnBeforeRequestListenerDetails, OnHeadersReceivedListenerDetails, WebRequest } from 'electron';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,7 +15,9 @@ type HeadersReceived = NonNullable<Parameters<WebRequest['onHeadersReceived']>[0
 const startUrl = 'https://public.example/start';
 let beforeRequest: BeforeRequest | null;
 let headersReceived: HeadersReceived | null;
-let onLoad: (page: EventEmitter) => void | Promise<void>;
+let onLoad: (page: EventEmitter, url: string) => void | Promise<void>;
+let contents: EventEmitter;
+let openWindow: (details: Pick<Electron.HandlerDetails, 'url' | 'disposition' | 'postBody'>) => unknown;
 let panel: EventEmitter & { destroy: () => void };
 let reader: BrowserPageReader;
 let host: EmbeddedResearchBrowser;
@@ -21,11 +25,14 @@ const childViews = new Set<unknown>();
 const viewBounds = vi.fn();
 const viewVisible = vi.fn();
 const stopPage = vi.fn();
+const clearStorageData = vi.fn();
+const closeAllConnections = vi.fn();
 let statuses: ResearchBrowserStatus[] = [];
 let onStatus: (status: ResearchBrowserStatus) => void = () => {};
 const closePage = vi.fn();
 const snapshot = vi.fn();
 const loadedPage = vi.fn();
+const setProxy = vi.fn();
 let proxyDelay = 0;
 
 vi.mock('node:dns/promises', () => ({
@@ -50,12 +57,22 @@ vi.mock('electron', () => ({
   },
   WebContentsView: class {
     webContents = Object.assign(new EventEmitter(), {
-      loadURL: async () => { loadedPage(); await onLoad(this.webContents); },
-      setWindowOpenHandler() {}, setAudioMuted() {}, setWebRTCIPHandlingPolicy() {},
+      loadURL: async (url: string) => {
+        loadedPage(url);
+        contents = this.webContents;
+        contents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false });
+        await onLoad(this.webContents, url);
+      },
+      setWindowOpenHandler: (handler: typeof openWindow) => { openWindow = handler; },
+      setAudioMuted() {}, setWebRTCIPHandlingPolicy() {},
+      getTitle: () => '',
       executeJavaScriptInIsolatedWorld: snapshot,
       isLoadingMainFrame: () => false,
       isDestroyed: () => false,
-      close: closePage,
+      close: (options: unknown) => {
+        closePage(options);
+        this.webContents.emit('destroyed');
+      },
       stop: stopPage,
     });
     setBounds(bounds: unknown) { viewBounds(bounds); }
@@ -63,11 +80,12 @@ vi.mock('electron', () => ({
   },
   session: {
     fromPartition: () => Object.assign(new EventEmitter(), {
-      setProxy: async () => {
+      setProxy: async (config: unknown) => {
+        setProxy(config);
         if (proxyDelay > 0) await new Promise((resolve) => setTimeout(resolve, proxyDelay));
       },
       setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, setDevicePermissionHandler() {},
-      clearStorageData: async () => {}, closeAllConnections: async () => {},
+      clearStorageData, closeAllConnections,
       webRequest: {
         onBeforeRequest: (fn: BeforeRequest | null) => { beforeRequest = fn; },
         onHeadersReceived: (fn: HeadersReceived | null) => { headersReceived = fn; },
@@ -83,6 +101,7 @@ function request(url: string, resourceType: OnBeforeRequestListenerDetails['reso
 function response(statusCode: number, responseHeaders: Record<string, readonly string[]>, url = startUrl) {
   const callback = vi.fn();
   headersReceived!({ resourceType: 'mainFrame', statusCode, responseHeaders, url } as OnHeadersReceivedListenerDetails, callback);
+  if (statusCode === 200 && !callback.mock.calls[0]?.[0]?.cancel) contents.emit('did-navigate', {}, url);
   return callback;
 }
 
@@ -90,6 +109,9 @@ beforeEach(() => {
   loadedPage.mockClear();
   closePage.mockClear();
   stopPage.mockClear();
+  clearStorageData.mockClear();
+  closeAllConnections.mockClear();
+  setProxy.mockClear();
   viewBounds.mockClear();
   viewVisible.mockClear();
   childViews.clear();
@@ -119,7 +141,9 @@ describe('isolated research browser', () => {
     await expect(fetchPublicWebPage(startUrl, {}, { readBrowserPage: reader }))
       .resolves.toMatchObject({ title: 'Rendered title', text: 'Role details', retrievalMethod: 'browser' });
     expect(closePage).not.toHaveBeenCalled();
-    expect(stopPage).toHaveBeenCalledOnce();
+    expect(stopPage).not.toHaveBeenCalled();
+    expect(clearStorageData).not.toHaveBeenCalled();
+    expect(closeAllConnections).not.toHaveBeenCalled();
     expect(childViews.size).toBe(1);
   });
 
@@ -231,8 +255,8 @@ describe('isolated research browser', () => {
   });
 
   it('serializes complete reads so an earlier view cannot be overwritten', async () => {
-    let releaseFirst!: () => void;
-    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let firstStarted!: () => void;
+    const started = new Promise<void>((resolve) => { firstStarted = resolve; });
     const secondUrl = 'https://public.example/second';
     let load = 0;
     onLoad = async (page) => {
@@ -240,7 +264,7 @@ describe('isolated research browser', () => {
       await request(url);
       response(200, { 'content-type': ['text/html'] }, url);
       page.emit('did-finish-load');
-      if (load === 1) await firstGate;
+      if (load === 1) firstStarted();
     };
     snapshot.mockImplementation(async () => ({
       url: load === 1 ? startUrl : secondUrl,
@@ -259,9 +283,8 @@ describe('isolated research browser', () => {
       deadlineMs: 2_000,
       signal: new AbortController().signal,
     });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await started;
     expect(loadedPage).toHaveBeenCalledOnce();
-    releaseFirst();
 
     await expect(first).resolves.toMatchObject({ text: 'First' });
     await expect(second).resolves.toMatchObject({ text: 'Second' });
@@ -277,8 +300,14 @@ describe('research browser panel lifecycle', () => {
     page.emit('did-finish-load');
   };
 
-  it('keeps the loaded page, title, and URL after the read until the user closes it', async () => {
-    onLoad = loadPage;
+  it('lets the user interact and follow public links in the same live view after the read', async () => {
+    const nextUrl = 'https://careers.example/role';
+    const inPage = `${nextUrl}#interview`;
+    onLoad = async (page, url) => {
+      expect(await request(url)).toEqual({ cancel: false });
+      response(200, { 'content-type': ['text/html'] }, url);
+      page.emit('did-finish-load');
+    };
     snapshot.mockResolvedValue({ url: startUrl, text: 'Role details', title: 'Rendered title', truncated: false });
     await expect(fetchPublicWebPage(startUrl, {}, { readBrowserPage: reader }))
       .resolves.toMatchObject({ text: 'Role details' });
@@ -290,14 +319,82 @@ describe('research browser panel lifecycle', () => {
     expect(viewVisible).toHaveBeenLastCalledWith(true);
     expect(childViews.size).toBe(1);
     expect(closePage).not.toHaveBeenCalled();
-    expect(statuses.filter((status) => status.readId === last.readId).at(-1)).toEqual(last);
-    expect(await request(`${startUrl}/after-read`, 'xhr')).toEqual({ cancel: true });
+    const preventDefault = vi.fn();
+    contents.emit('before-input-event', { preventDefault });
+    contents.emit('before-mouse-event', { preventDefault });
+    expect(preventDefault).not.toHaveBeenCalled();
+    for (const resource of ['xhr', 'image', 'font'] as const) {
+      expect(await request(`${startUrl}/after-read`, resource)).toEqual({ cancel: false });
+    }
+    expect(await request(`${startUrl}/movie`, 'media')).toEqual({ cancel: true });
+    expect(await request('https://private.example/data', 'xhr')).toEqual({ cancel: true });
+
+    expect(openWindow({ url: 'http://public.example/', disposition: 'foreground-tab' })).toEqual({ action: 'deny' });
+    expect(loadedPage).toHaveBeenCalledOnce();
+    expect(openWindow({ url: nextUrl, disposition: 'foreground-tab' })).toEqual({ action: 'deny' });
+    await vi.waitFor(() => expect(statuses.at(-1)?.url).toBe(nextUrl));
+    expect(openWindow({ url: nextUrl, disposition: 'new-window' })).toEqual({ action: 'deny' });
+    contents.emit('did-navigate-in-page', {}, inPage, true);
+    contents.emit('page-title-updated', {}, 'Interview guide');
+    expect(statuses.at(-1)).toMatchObject({ readId: last.readId, state: 'complete', url: inPage, title: 'Interview guide' });
+    snapshot.mockResolvedValue({ url: inPage, text: 'Interview details', title: 'Interview guide', truncated: false });
+    await expect(host.interact({ kind: 'snapshot' }, 200))
+      .resolves.toMatchObject({ url: nextUrl, text: 'Interview details' });
+    expect(await request('https://private.example/next')).toEqual({ cancel: true });
+    expect(setProxy).toHaveBeenCalledWith({
+      proxyRules: expect.stringMatching(/^http=127\.0\.0\.1:\d+;https=127\.0\.0\.1:\d+$/),
+      proxyBypassRules: '<-loopback>',
+    });
+    const proxyPort = Number((setProxy.mock.calls[0]![0] as { proxyRules: string })
+      .proxyRules.match(/127\.0\.0\.1:(\d+)/)?.[1]);
+    const socket = createConnection({ host: '127.0.0.1', port: proxyPort });
+    const data = once(socket, 'data');
+    socket.write('CONNECT private.example:443 HTTP/1.1\r\n\r\n');
+    await expect(data).resolves.toEqual([expect.any(Buffer)]);
+    socket.destroy();
+    expect((await data)[0].toString()).toContain('502 Bad Gateway');
+    expect(childViews.size).toBe(1);
 
     expect(host.close(last.readId)).toBe(true);
     expect(closePage).toHaveBeenCalledOnce();
     expect(childViews.size).toBe(0);
     expect(viewVisible).toHaveBeenLastCalledWith(false);
     expect(host.isActive(last.readId)).toBe(false);
+  });
+
+  it('returns fresh refs and text after clicking, scrolling, and navigating', async () => {
+    const nextUrl = 'https://careers.example/role';
+    onLoad = loadPage;
+    let page = { url: startUrl, text: 'Open role', refs: [{ ref: 'first-1', label: 'Read more' }] };
+    snapshot.mockImplementation(async (world: number, [{ code }]: { code: string }[]) => {
+      expect(world).toBe(1001);
+      const action = JSON.parse(code.match(/const action = (.+);/)![1]);
+      if (action.kind === 'click' && action.target === 'first-1') {
+        page = { ...page, text: 'First expanded detail.', refs: [{ ref: 'first-2', label: 'View role' }] };
+        return true;
+      }
+      if (action.kind === 'click' && action.target === 'View role') {
+        contents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false });
+        expect(await request(nextUrl)).toEqual({ cancel: false });
+        response(200, { 'content-type': ['text/html'] }, nextUrl);
+        contents.emit('did-finish-load');
+        page = { url: nextUrl, text: 'Interview details.', refs: [] };
+        return true;
+      }
+      if (action.kind === 'scroll' && action.direction === 'down') {
+        page = { ...page, text: 'Newly visible details.', refs: [{ ref: 'next-1', label: 'Next' }] };
+        return true;
+      }
+      return action.kind === 'snapshot' ? { ...page, title: 'Rendered', truncated: false } : false;
+    });
+    await expect(fetchPublicWebPage(startUrl, {}, { readBrowserPage: reader })).resolves.toMatchObject(page);
+    await expect(host.interact({ kind: 'click', target: 'first-1' }, 200))
+      .resolves.toMatchObject({ url: startUrl, text: 'First expanded detail.' });
+    await expect(host.interact({ kind: 'click', target: 'View role' }, 200))
+      .resolves.toMatchObject({ url: nextUrl, text: 'Interview details.' });
+    await expect(host.interact({ kind: 'scroll', direction: 'down' }, 200))
+      .resolves.toMatchObject({ text: 'Newly visible details.', refs: [{ ref: 'next-1', label: 'Next' }] });
+    await expect(host.interact({ kind: 'snapshot' }, 200)).resolves.toMatchObject(page);
   });
 
   it.each([
@@ -341,7 +438,10 @@ describe('research browser panel lifecycle', () => {
     expect(childViews.size).toBe(0);
     expect(closePage).toHaveBeenCalledOnce();
     expect(viewVisible).toHaveBeenLastCalledWith(false);
-    expect(beforeRequest).toBeNull();
+    await vi.waitFor(() => expect(beforeRequest).toBeNull());
+    expect(clearStorageData).toHaveBeenCalledOnce();
+    expect(closeAllConnections).toHaveBeenCalledOnce();
+    await expect(host.interact({ kind: 'snapshot' }, 200)).rejects.toMatchObject({ code: 'browser_unavailable' });
 
     loadedPage.mockClear();
     await expect(fetchPublicWebPage('https://public.example/next', {}, { readBrowserPage: reader }))

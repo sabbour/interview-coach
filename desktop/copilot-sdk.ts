@@ -45,6 +45,7 @@ import {
   activityPageLabel,
   activityQueryLabel,
 } from './activity-labels';
+import type { BrowserAction, EmbeddedResearchBrowser } from './browser-page-reader';
 import type { DecisionCoverageCache, DecisionTrace } from './decision-coverage';
 import {
   FoundryResponseError,
@@ -84,8 +85,11 @@ import {
 } from './setup-chat';
 import {
   createPublicWebFetchTool,
+  errorText,
   fetchPublicWebPage,
   isSearchBlockedHost,
+  PublicFetchError,
+  publicPageToolResult,
   publicWebUrlKey,
   SEARCH_BLOCKED_HOSTS,
   type PublicFetchErrorCode,
@@ -102,6 +106,7 @@ const WEB_SEARCH_MIN_TOKENS = 2_048;
 const MAX_SETUP_SESSIONS = 5;
 const SETUP_WEB_SEARCH_CALLS = 3;
 const RESEARCH_WEB_SEARCH_CALLS = 5;
+const MAX_BROWSER_ACTIONS = 12;
 const MAX_SEARCH_RESULT_URLS = 10;
 const MAX_SUBMIT_FAILURES = 4;
 const CLIENT_STOP_TIMEOUT_MS = 3_000;
@@ -1026,6 +1031,9 @@ type WebSearchTracker = {
   apiKey: string;
   fetch?: Fetch;
   readBrowserPage?: CopilotSdkRuntimeOptions['readBrowserPage'];
+  browser?: Pick<EmbeddedResearchBrowser, 'interact'>;
+  browserActions?: number;
+  browserTextLimit?: number;
   callCount: number;
   maxCalls: number;
   lastUrlCount: number;
@@ -1181,6 +1189,12 @@ function createWebFetchContext(
     onFailure?: (url: string) => void;
   } = {},
 ) {
+  const takeAction = () => {
+    const count = tracker.browserActions ?? 0;
+    if (count >= MAX_BROWSER_ACTIONS) throw new PublicFetchError('browser_action_limit');
+    tracker.browserActions = count + 1;
+  };
+  const textLimit = tracker.browserTextLimit ?? MAX_EXCERPT_CHARACTERS;
   const context: PublicWebFetchToolContext = {
     allowedUrls: tracker.discoveredUrls,
     getProvenance: (url) => {
@@ -1188,19 +1202,33 @@ function createWebFetchContext(
       return key ? tracker.sourceProvenanceByUrl.get(key) : undefined;
     },
     fetchPage: (url, options) => {
+      takeAction();
       const key = publicWebUrlKey(url);
-      const searchDerived = Boolean(key
-        && tracker.sourceProvenanceByUrl.has(key)
-        && !tracker.userSuppliedUrls?.has(key));
       return fetchPublicWebPage(url, {
         ...options,
-        maxLength: Math.min(options?.maxLength ?? MAX_EXCERPT_CHARACTERS, MAX_EXCERPT_CHARACTERS),
-        ...(searchDerived ? { blockedRedirectHosts: SEARCH_BLOCKED_HOSTS } : {}),
+        maxLength: Math.min(options?.maxLength ?? textLimit, textLimit),
+        ...(key && !tracker.userSuppliedUrls?.has(key) ? { blockedRedirectHosts: SEARCH_BLOCKED_HOSTS } : {}),
       }, { readBrowserPage: tracker.readBrowserPage });
     },
     onSuccess: (result: PublicPageResult) => {
+      const sourceUrl = publicWebUrlKey(result.url);
+      if (!sourceUrl) return;
+      tracker.discoveredUrls.add(sourceUrl);
+      const provenance = context.getProvenance?.(result.requestedUrl);
+      if (provenance?.searchQuery !== undefined && provenance.searchAttempt !== undefined
+        && !tracker.sourceProvenanceByUrl.has(sourceUrl)) {
+        tracker.sourceProvenanceByUrl.set(sourceUrl, {
+          searchQuery: provenance.searchQuery,
+          searchAttempt: provenance.searchAttempt,
+        });
+      }
+      const previousId = tracker.sourceIdsByUrl.get(sourceUrl);
+      const previous = previousId && tracker.sources.get(previousId);
+      const text = result.text.slice(0, textLimit);
+      if (previous && previous.text === text && previous.title === result.title && previous.url === result.url) {
+        return previous.id;
+      }
       const sourceId = `fetch-${tracker.sources.size + 1}`;
-      const text = result.text.slice(0, MAX_EXCERPT_CHARACTERS);
       tracker.sources.set(sourceId, {
         id: sourceId,
         kind: 'employer_public',
@@ -1212,11 +1240,11 @@ function createWebFetchContext(
         partial: result.partial,
         ...(result.partialReason ? { partialReason: result.partialReason } : {}),
       });
-      const sourceUrl = publicWebUrlKey(result.url);
-      if (sourceUrl) tracker.sourceIdsByUrl.set(sourceUrl, sourceId);
+      tracker.sourceIdsByUrl.set(sourceUrl, sourceId);
       return sourceId;
     },
     onFailure: (url, code: PublicFetchErrorCode) => {
+      if (code === 'browser_action_limit') return;
       hooks.onFailure?.(url);
       addWarning(tracker, {
         code: 'source_unavailable',
@@ -1228,17 +1256,60 @@ function createWebFetchContext(
     },
     onRead: hooks.onRead,
   };
-  return context;
+  return {
+    ...context,
+    interact: async (action: BrowserAction, signal?: AbortSignal) => {
+      takeAction();
+      if (!tracker.browser) throw new PublicFetchError('browser_unavailable');
+      return publicPageToolResult(await tracker.browser.interact(action, textLimit, signal), context);
+    },
+  };
 }
 
-function createWebFetchTool(
-  tracker: WebSearchTracker,
-  hooks: {
-    onRead?: (url: string, requestedUrl: string) => void;
-    onFailure?: (url: string) => void;
-  } = {},
-) {
-  return createPublicWebFetchTool(createWebFetchContext(tracker, hooks));
+function createBrowserTools(getContext: () => ReturnType<typeof createWebFetchContext> | undefined): Tool<any>[] {
+  const actions = [
+    { kind: 'snapshot', description: 'Read the current browser page with text and visible interactive refs.', properties: {} },
+    {
+      kind: 'click', description: 'Click a visible control by its latest ref or exact label, then read the updated page. Do not sign in or submit forms.',
+      properties: { target: { type: 'string', maxLength: 100, description: 'An interactive ref or exact visible label.' } },
+    },
+    {
+      kind: 'scroll', description: 'Scroll the current browser page one screen and read the updated page.',
+      properties: { direction: { type: 'string', enum: ['up', 'down'] } },
+    },
+  ] as const;
+  return [
+    createPublicWebFetchTool(getContext),
+    createPublicWebFetchTool(getContext, 'browser_open'),
+    ...actions.map(({ kind, description, properties }) => defineTool(`browser_${kind}`, {
+      description,
+      skipPermission: true,
+      defer: 'never',
+      parameters: { type: 'object', additionalProperties: false, properties, required: Object.keys(properties) },
+      handler: async (args: unknown, invocation): Promise<ToolResultObject> => {
+        const fail = (code: PublicFetchErrorCode, message = errorText(code)): ToolResultObject => ({
+          resultType: 'failure', error: code, textResultForLlm: JSON.stringify({ errorCode: code, message }),
+        });
+        const context = getContext();
+        if (!context) return fail('browser_unavailable');
+        let action: BrowserAction;
+        if (kind === 'snapshot') action = { kind };
+        else if (kind === 'click' && isRecord(args) && typeof args.target === 'string'
+          && args.target.trim() && args.target.length <= 100) action = { kind, target: args.target.trim() };
+        else if (kind === 'scroll' && isRecord(args) && (args.direction === 'up' || args.direction === 'down')) {
+          action = { kind, direction: args.direction };
+        } else return fail('invalid_arguments', 'Provide a visible ref or label to click, or a scroll direction of up or down.');
+        try {
+          return await context.interact(action, invocation.signal);
+        } catch (error) {
+          const code = error instanceof PublicFetchError ? error.code : 'fetch_failed';
+          return code === 'invalid_arguments'
+            ? fail(code, 'No unique visible control matched. Use browser_snapshot and click its current ref.')
+            : fail(code);
+        }
+      },
+    })),
+  ];
 }
 
 async function executeFoundryWebSearch(
@@ -1447,9 +1518,14 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
   });
 }
 
+function isBrowserOpenTool(toolName: string) {
+  return toolName === 'web_fetch' || toolName === 'browser_open';
+}
+
 function mapToolActivityName(toolName: string): ActivityName | null {
   switch (toolName) {
     case 'web_search': return 'web-search';
+    case 'browser_open':
     case 'web_fetch': return 'web-fetch';
     case 'view': return 'read-file';
     case 'rg': return 'search-files';
@@ -1515,7 +1591,7 @@ function toolActivityMeta(
     if (value) Object.assign(meta, { [key]: value.slice(0, maxLength) });
   };
   if (toolName === 'skill') add('skillName', argument('skillName', 'name', 'skill'), 160);
-  if (toolName === 'web_fetch') {
+  if (isBrowserOpenTool(toolName)) {
     const url = argument('url');
     if (url) meta.pageLabel = activityPageLabel(url);
   }
@@ -1697,7 +1773,7 @@ export function attachActivityBridge(
       };
     }
     const message = failureMessage(error);
-    if (toolName === 'web_fetch') {
+    if (isBrowserOpenTool(toolName)) {
       const exactCode = (message.match(/"errorCode"\s*:\s*"([a-z0-9_]+)"/i)?.[1]
         ?? message.trim().match(/^[a-z0-9_]+$/i)?.[0])?.toLowerCase();
       const exactStatus = exactCode?.match(/^http_(\d{3})$/)?.[1];
@@ -1814,7 +1890,7 @@ export function attachActivityBridge(
       const meta = skillName
         ? { toolName: 'skill', skillName }
         : toolActivityMeta(toolName, parsedArguments, packetNames);
-      const rawUrl = toolName === 'web_fetch' && argumentsRecord
+      const rawUrl = isBrowserOpenTool(toolName) && argumentsRecord
         && typeof argumentsRecord.url === 'string'
         ? argumentsRecord.url.trim()
         : undefined;
@@ -1825,7 +1901,7 @@ export function attachActivityBridge(
       const handle = activities && activityName && !recordedDecider
         ? activities.start('tool', activityName, meta)
         : undefined;
-      if (handle || (toolName === 'web_fetch' && rawUrl)) {
+      if (handle || rawUrl) {
         openHandles.set(event.data.toolCallId, {
           ...(handle ? { handle } : {}),
           toolName,
@@ -1840,7 +1916,7 @@ export function attachActivityBridge(
       const active = openHandles.get(event.data.toolCallId);
       if (!active) return;
       openHandles.delete(event.data.toolCallId);
-      if (active.toolName === 'web_fetch' && active.url) {
+      if (active.url) {
         urlStatusCollector?.(active.url, event.data.success);
       }
       if (!active.handle) return;
@@ -1885,7 +1961,7 @@ export function attachActivityBridge(
       unsubscribe();
       if (sessionCtx) delete sessionCtx.onReasoning;
       for (const active of openHandles.values()) {
-        if (active.toolName === 'web_fetch' && active.url) {
+        if (active.url) {
           urlStatusCollector?.(active.url, false);
         }
         if (!active.handle) continue;
@@ -2356,6 +2432,7 @@ export type CopilotSdkRuntimeOptions = {
   resourcesPath?: string;
   setupFailureLog?: (entry: FoundrySetupFailure) => void;
   readBrowserPage?: import('./web-fetch').BrowserPageReader;
+  getBrowser?: (operation: 'setup' | 'research') => Pick<EmbeddedResearchBrowser, 'read' | 'interact' | 'endSetup'> | undefined;
 };
 
 export type CopilotSetupTurnInput = {
@@ -3028,7 +3105,8 @@ export class CopilotSdkRuntime {
       '- On the first turn, or when `packetFindings` changes, use those host-verified file findings.',
       '- Do not read raw packet files. `packetFindings` binds each quote to its file ID and status.',
       '- Fetch only URLs supplied by the user or returned by web_search; do not invent or seed URLs.',
-      '- When `candidateUrls` is non-empty, read each new HTTPS link with `web_fetch`.',
+      '- Open each new `candidateUrls` link with `browser_open` or `web_fetch`.',
+      '- Use `browser_click` on refs for job cards, tabs, Next, consent dismiss, and Read more. Do not sign in or submit forms. Use `browser_scroll` for more controls and `browser_snapshot` after user navigation.',
       '- Use returned fetch errors to choose other sources. Respect HTTP 403 and never retry or bypass it. Move on from HTTP 404, DNS failures, or timeouts.',
       '- Use the user’s explicit company, role, and stage. Fill gaps with `target_role` and `stage_prep` findings before consulting public sources. Candidate projects are not the target role.',
       '- When the user and packet give conflicting details, ask one short question about the conflict. Never ask the user to choose between a clear packet round and a generic public result.',
@@ -3050,18 +3128,21 @@ export class CopilotSdkRuntime {
   }
 
   private createSetupTools(getState: () => SetupTurnHookState | null): Tool<any>[] {
-    const fetchTool = createPublicWebFetchTool(() => {
+    const browserTools = createBrowserTools(() => {
       const state = getState();
       if (!state) return undefined;
       return createWebFetchContext(state.searchTracker, {
         onRead: (url, requestedUrl) => {
-          state.readUrls.add(url);
-          state.readUrls.add(requestedUrl);
-          state.unreadableUrls.delete(url);
-          state.unreadableUrls.delete(requestedUrl);
+          for (const raw of [url, requestedUrl]) {
+            const key = publicWebUrlKey(raw);
+            if (!key) continue;
+            state.readUrls.add(key);
+            state.unreadableUrls.delete(key);
+          }
         },
         onFailure: (url) => {
-          if (!state.readUrls.has(url)) state.unreadableUrls.add(url);
+          const key = publicWebUrlKey(url);
+          if (key && !state.readUrls.has(key)) state.unreadableUrls.add(key);
         },
       });
     });
@@ -3083,7 +3164,7 @@ export class CopilotSdkRuntime {
         if (!state) return { resultType: 'failure', textResultForLlm: 'No active setup turn.', error: 'inactive' };
         return createWebSearchTool(state.searchTracker).handler!(args, invocation);
       },
-    }), fetchTool, defineTool('submit_setup_reply', {
+    }), ...browserTools, defineTool('submit_setup_reply', {
       description: 'Submit the validated setup question or interview plan to complete this turn.',
       skipPermission: true,
       defer: 'never',
@@ -3357,6 +3438,7 @@ export class CopilotSdkRuntime {
     };
     this.requestHandler.registerSession(sessionId, sessionCtx);
 
+    const browser = this.options.getBrowser?.('setup');
     const turnState: SetupTurnHookState = {
       packets,
       searchTracker: {
@@ -3364,7 +3446,8 @@ export class CopilotSdkRuntime {
         deployment: input.deployment,
         apiKey: input.apiKey,
         fetch: input.fetch,
-        readBrowserPage: this.options.readBrowserPage,
+        browser,
+        readBrowserPage: browser?.read ?? this.options.readBrowserPage,
         callCount: 0,
         maxCalls: SETUP_WEB_SEARCH_CALLS,
         lastUrlCount: 0,
@@ -3503,8 +3586,7 @@ export class CopilotSdkRuntime {
         entry.activeTurn = null;
       }
       const readUrlsForDisplay = [...new Set([...turnState.readUrls]
-        .filter((url) => candidateSourceUrls.has(url))
-        .map((url) => sanitizeSetupUrlDisplay(candidateSourceUrls.get(url)!, false)))];
+        .map((url) => sanitizeSetupUrlDisplay(candidateSourceUrls.get(url) ?? url, false)))].slice(0, 10);
       const unreadableUrlsForDisplay = [...new Set([...turnState.unreadableUrls]
         .filter((url) => candidateSourceUrls.has(url))
         .map((url) => sanitizeSetupUrlDisplay(candidateSourceUrls.get(url)!, false)))];
@@ -3626,12 +3708,16 @@ export class CopilotSdkRuntime {
       .map(sanitizeHttpsUrl)
       .filter((url): url is string => Boolean(url))
       .map(sanitizeUrlForPrompt);
+    const browser = this.options.getBrowser?.('research');
     const searchTracker: WebSearchTracker = {
       endpoint: options.endpoint,
       deployment: options.deployment,
       apiKey: options.apiKey,
       fetch: options.fetch,
-      readBrowserPage: this.options.readBrowserPage,
+      browser,
+      readBrowserPage: browser?.read ?? this.options.readBrowserPage,
+      // Each returned excerpt must fit the public evidence budget even after a full turn of actions.
+      browserTextLimit: browser ? Math.floor(MAX_TOTAL_CHARACTERS / MAX_BROWSER_ACTIONS) : undefined,
       callCount: 0,
       maxCalls: RESEARCH_WEB_SEARCH_CALLS,
       lastUrlCount: 0,
@@ -3639,7 +3725,7 @@ export class CopilotSdkRuntime {
       sources: new Map<string, SourceExcerpt>(),
       sourceIdsByUrl: new Map(promptPublicLinks.map((url, index) => [url, `link-${index + 1}`])),
       sourceProvenanceByUrl: new Map(),
-      userSuppliedUrls: new Set(promptPublicLinks),
+      userSuppliedUrls: new Set(promptPublicLinks.map(publicWebUrlKey).filter((key) => key !== null)),
       privateTexts: request.privateExcerpts.map(({ text }) => text),
       warnings: [],
       typedFailures: [],
@@ -3671,7 +3757,7 @@ export class CopilotSdkRuntime {
     let packetDirectory: string | undefined;
     const tools: Tool<any>[] = [
       createWebSearchTool(searchTracker),
-      createWebFetchTool(searchTracker),
+      ...createBrowserTools(() => createWebFetchContext(searchTracker)),
       defineTool('submit_role_brief', {
       description: 'Submit the research RoleBrief JSON object after you read the available sources.',
       skipPermission: true,
@@ -3726,7 +3812,7 @@ export class CopilotSdkRuntime {
       '- Preserve each source title and public URL as provenance. Mark community claims as anecdotal, quote exact contiguous source text, and put unanswered company or stage questions in `gaps`.',
       '- Derive competencies from stage_prep focus areas, then official stage guidance, then target_role responsibilities. Never derive them from candidate_experience. Preserve expected questions and cases as sourced findings, not your own recommendations.',
       '- If the schema includes employerClaims[].stageGuidance, set it to true only for guidance published by the target company for this round. Leave generic search results, third-party advice, and guidance for another round unmarked.',
-      '- Fetch only public URLs returned by `web_search` or supplied in `publicLinks`; do not invent or seed URLs.',
+      '- Open only `web_search` URLs or supplied `publicLinks`. Use browser refs to explore the current page; cite the sourceId returned with the updated text.',
       '- Use `web_fetch` errors to select another result or refine a remaining search. Respect HTTP 403 and do not retry or bypass it; move on after 404, DNS failures, or timeouts.',
       '- Cite only public sources returned by web tools. When no public sources are available, set `employerClaims` and `frameworkClaims` to `[]` and record explicit unanswered questions in `gaps`.',
       '- Finish by calling `submit_role_brief` with the complete RoleBrief object.',
@@ -3844,6 +3930,7 @@ export class CopilotSdkRuntime {
       this.logFailure('research', sessionCtx.lastPayload ? 'output' : 'request', 'request_failed', failure, sessionCtx, []);
       throw failure;
     } finally {
+      browser?.endSetup();
       bridge.dispose(bridgeErrorCode);
       this.requestHandler.unregisterSession(sessionId);
       if (session) await session.disconnect().catch(() => {});

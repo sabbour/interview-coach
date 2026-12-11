@@ -85,7 +85,7 @@ import {
 } from './agent-runtime';
 import { createFixtureAgentAdapters } from './fixture-responses';
 import { CopilotSdkRuntime } from './copilot-sdk';
-import { EmbeddedResearchBrowser, readBrowserPage } from './browser-page-reader';
+import { EmbeddedResearchBrowser } from './browser-page-reader';
 import {
   createSetupFailureLog,
   setupHttpSummary,
@@ -2357,23 +2357,18 @@ async function runSmoke(window: BrowserWindow) {
     }
     approachButton.click();
     await waitFor(
-      () => document.querySelectorAll('.coach-thread-turn').length === coachTurnsBeforeApproach + 2
-        && document.querySelector('.coach-approach button')?.textContent?.trim() === 'Hear approach',
+      () => document.querySelectorAll('.coach-thread-turn').length === coachTurnsBeforeApproach
+        && document.getElementById('coach-approach-text')?.textContent?.trim().length
+        && document.querySelector('.coach-approach button')?.textContent?.includes('Stop approach'),
       'Coach approach reply',
     );
-    const approachTurns = Array.from(document.querySelectorAll('.coach-thread-turn'));
-    if (!approachTurns.at(-2)?.textContent?.includes('How should I approach my answer to this question?')
-      || recipientToggle.textContent?.trim() !== 'To: Interviewer'
+    if (recipientToggle.textContent?.trim() !== 'To: Interviewer'
       || document.getElementById('answer-draft')?.value !== capturedInterviewDraft) {
-      throw new Error('Hear approach changed the recipient, the draft, or the Coach conversation.');
+      throw new Error('Hear approach changed the recipient or the draft.');
     }
+    document.querySelector('.coach-approach button')?.click();
     await waitFor(
-      () => document.querySelector('.coach-thread-turn:last-child button')?.textContent?.includes('Stop reply'),
-      'Coach approach autoplay',
-    );
-    document.querySelector('.coach-thread-turn:last-child button')?.click();
-    await waitFor(
-      () => document.querySelector('.coach-thread-turn:last-child button')?.textContent?.includes('Hear reply'),
+      () => document.querySelector('.coach-approach button')?.textContent?.includes('Hear approach'),
       'Coach approach playback cancellation',
     );
     const firstSendButton = document.querySelector('.answer-composer .primary-button');
@@ -2655,10 +2650,9 @@ async function initializeAgentRuntime() {
     packaged: app.isPackaged,
     resourcesPath: process.resourcesPath,
     setupFailureLog,
-    readBrowserPage: (url, options) => {
-      if (!researchBrowser) throw new Error('Research browser is unavailable.');
-      return readBrowserPage(url, options, researchBrowser);
-    },
+    getBrowser: (operation) => operation === 'setup'
+      ? researchBrowser ?? undefined
+      : mainWindow && !mainWindow.isDestroyed() ? new EmbeddedResearchBrowser(mainWindow, null) : undefined,
   });
   if ((smokeMode && !verificationScreenshotsMode) || foundrySmokeMode) {
     await copilotSdkRuntime.warmup();

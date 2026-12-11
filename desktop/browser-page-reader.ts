@@ -1,13 +1,19 @@
 import { randomUUID } from 'node:crypto';
+import { connect, createServer, type Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { BrowserWindow, WebContents, WebContentsView } from 'electron';
 import {
   abortError, checkWebRedirect, checkWebResponse, headerValue, MAX_WEB_REDIRECTS,
   normalizePublicWebUrl, PublicFetchError, raceWithSignal, resolvePublicAddress, webContentType,
-  type BrowserPageReader,
+  type BrowserPageReader, type PublicPageResult,
 } from './web-fetch';
 
-type Snapshot = { text: string; title: string; url: string; truncated: boolean };
+type Snapshot = Pick<PublicPageResult, 'text' | 'title' | 'url' | 'truncated' | 'refs'>;
+export type BrowserAction =
+  | { kind: 'snapshot' }
+  | { kind: 'click'; target: string }
+  | { kind: 'scroll'; direction: 'up' | 'down' };
+
 type BrowserResult = Awaited<ReturnType<BrowserPageReader>>;
 type BrowserStatusState = 'loading' | 'reading' | 'complete' | 'partial' | 'error';
 
@@ -33,20 +39,26 @@ type ActiveRead = {
   view: WebContentsView;
   session: Electron.Session;
   controller: AbortController;
-  result: Promise<BrowserResult>;
   resolve: (result: BrowserResult) => void;
   reject: (error: unknown) => void;
   settled: boolean;
   loaded: boolean;
   contentType: string;
   redirects: number;
+  requestedUrl: string;
   targetUrl: string;
+  pageUrl: string;
+  title: string;
+  state: BrowserStatusState;
+  reason?: string;
+  navigationError?: unknown;
   lastSnapshot: Snapshot | null;
   bounds: ResearchBrowserBounds | null;
   release: () => void;
+  closeProxy: () => void;
 };
 
-const blockedResources = new Set(['image', 'media', 'font', 'object', 'ping', 'cspReport', 'webSocket']);
+const blockedResources = new Set(['media', 'object', 'ping', 'cspReport', 'webSocket']);
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 
 function cleanReason(error: unknown) {
@@ -55,6 +67,106 @@ function cleanReason(error: unknown) {
 
 // One fixed, phone-like CSS-pixel viewport. Page events never resize the native view.
 export const RESEARCH_BROWSER_VIEWPORT = Object.freeze({ width: 412, height: 800 });
+
+async function publicEgressProxy(signal: AbortSignal) {
+  const clients = new Set<Socket>();
+  const upstreams = new Set<Socket>();
+  const server = createServer((client) => {
+    clients.add(client);
+    let upstream: Socket | null = null;
+    client.once('close', () => {
+      clients.delete(client);
+      upstream?.destroy();
+    });
+    client.once('error', () => upstream?.destroy());
+    let request = '';
+    const deny = (status = 502) => {
+      client.end(`HTTP/1.1 ${status} Bad Gateway\r\nConnection: close\r\n\r\n`);
+    };
+    const read = (chunk: Buffer) => {
+      request += chunk.toString('latin1');
+      const end = request.indexOf('\r\n\r\n');
+      if (end < 0) {
+        if (request.length > 8_192) deny(431);
+        return;
+      }
+      client.off('data', read);
+      const first = request.slice(0, request.indexOf('\r\n'));
+      const match = /^CONNECT (\[[^\]]+\]|[^:]+):(\d+) HTTP\/1\.1$/i.exec(first);
+      if (!match || match[2] !== '443') {
+        deny();
+        return;
+      }
+      const remainder = Buffer.from(request.slice(end + 4), 'latin1');
+      void (async () => {
+        let target: URL;
+        try {
+          target = normalizePublicWebUrl(`https://${match[1]}:${match[2]}/`);
+        } catch {
+          deny();
+          return;
+        }
+        let address: Awaited<ReturnType<typeof resolvePublicAddress>>;
+        try {
+          address = await resolvePublicAddress(target, signal);
+        } catch {
+          deny();
+          return;
+        }
+        if (client.destroyed || signal.aborted) return;
+        const peer = connect({ host: address.address, port: 443, family: address.family });
+        upstream = peer;
+        upstreams.add(peer);
+        peer.setTimeout(10_000, () => peer.destroy());
+        peer.once('error', () => {
+          client.destroy();
+          peer.destroy();
+        });
+        peer.once('close', () => {
+          upstreams.delete(peer);
+          client.destroy();
+        });
+        peer.once('connect', () => {
+          peer.setTimeout(0);
+          client.write('HTTP/1.1 200 Connection Established\r\n\r\n', () => {
+            if (client.destroyed) {
+              peer.destroy();
+              return;
+            }
+            if (remainder.length) peer.write(remainder);
+            peer.pipe(client);
+            client.pipe(peer);
+          });
+        });
+      })();
+    };
+    client.on('data', read);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  server.unref();
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    for (const socket of clients) socket.destroy();
+    for (const socket of upstreams) socket.destroy();
+    server.close();
+  };
+  signal.addEventListener('abort', close, { once: true });
+  return {
+    address: server.address(),
+    close: () => {
+      signal.removeEventListener('abort', close);
+      close();
+    },
+  };
+}
 
 export class EmbeddedResearchBrowser {
   // The current read. It stays displayed after it settles until close, endSetup, or the next read.
@@ -65,16 +177,18 @@ export class EmbeddedResearchBrowser {
 
   constructor(
     private readonly owner: BrowserWindow,
-    private readonly onStatus: (status: ResearchBrowserStatus) => void = (status) => {
+    private readonly onStatus: ((status: ResearchBrowserStatus) => void) | null = (status) => {
       if (!owner.isDestroyed() && !owner.webContents.isDestroyed()) {
         owner.webContents.send('researchBrowser.status', status);
       }
     },
   ) {
-    owner.on('resize', () => this.reposition());
-    owner.on('maximize', () => this.reposition());
-    owner.on('unmaximize', () => this.reposition());
-    owner.once('closed', () => this.dispose());
+    if (onStatus) {
+      owner.on('resize', () => this.reposition());
+      owner.on('maximize', () => this.reposition());
+      owner.on('unmaximize', () => this.reposition());
+      owner.once('closed', () => this.dispose());
+    }
   }
 
   isActive(readId: string) {
@@ -101,13 +215,6 @@ export class EmbeddedResearchBrowser {
     return true;
   }
 
-  closeActive(reason = 'cancelled') {
-    const active = this.active;
-    if (!active || active.settled) return;
-    active.controller.abort(new PublicFetchError(reason === 'cancelled' ? 'cancelled' : 'fetch_failed'));
-    this.fail(active, abortError(active.controller.signal));
-  }
-
   // Setup owns the browser. Start practice cancels pending reads and removes the view.
   endSetup() {
     this.setup.abort(new PublicFetchError('browser_unavailable'));
@@ -121,27 +228,41 @@ export class EmbeddedResearchBrowser {
   private dispose() {
     const active = this.active;
     if (!active) return;
-    this.closeActive('cancelled');
+    active.controller.abort(new PublicFetchError('cancelled'));
+    this.fail(active, abortError(active.controller.signal));
     this.active = null;
     active.view.setVisible(false);
-    if (!active.view.webContents.isDestroyed()) {
-      active.view.webContents.close({ waitForBeforeUnload: false });
+    if (this.onStatus && !this.owner.isDestroyed()) this.owner.contentView.removeChildView(active.view);
+    const releaseSession = () => {
+      void Promise.allSettled([active.session.clearStorageData(), active.session.closeAllConnections()]).then(() => {
+        active.session.webRequest.onBeforeRequest(null);
+        active.session.webRequest.onHeadersReceived(null);
+      });
+    };
+    const contents = active.view.webContents;
+    if (contents.isDestroyed()) releaseSession();
+    else {
+      contents.once('destroyed', releaseSession);
+      contents.close({ waitForBeforeUnload: false });
     }
-    this.owner.contentView.removeChildView(active.view);
-    active.session.webRequest.onBeforeRequest(null);
-    active.session.webRequest.onHeadersReceived(null);
+    active.closeProxy();
   }
 
   read: BrowserPageReader = (url, options) => {
-    const read = this.queue.then(() => this.runRead(url, options));
-    this.queue = read.catch(() => undefined);
-    return read;
+    const setupSignal = this.setup.signal;
+    return this.enqueue(() => this.runRead(url, options, setupSignal));
   };
 
-  private runRead: BrowserPageReader = async (url, options) => {
-    const setupSignal = this.setup.signal;
+  private enqueue<T>(run: () => Promise<T>) {
+    const next = this.queue.then(run);
+    this.queue = next.catch(() => undefined);
+    return next;
+  }
+
+  private async runRead(url: URL, options: Parameters<BrowserPageReader>[1], setupSignal: AbortSignal): Promise<BrowserResult> {
     if (this.owner.isDestroyed() || setupSignal.aborted) throw new PublicFetchError('browser_unavailable');
     if (options.signal.aborted) throw abortError(options.signal);
+    url = normalizePublicWebUrl(url.href);
     this.dispose();
 
     const deadline = options.deadlineMs && options.deadlineMs > 0
@@ -174,14 +295,26 @@ export class EmbeddedResearchBrowser {
       deadlineController.signal,
       setupSignal,
     ]);
+    const lifetimeSignal = AbortSignal.any([controller.signal, setupSignal]);
+    const proxy = await publicEgressProxy(lifetimeSignal);
+    if (!proxy.address || typeof proxy.address === 'string') {
+      proxy.close();
+      throw new PublicFetchError('fetch_failed');
+    }
     const { session, WebContentsView } = await import('electron');
     const readId = randomUUID();
     const ses = session.fromPartition(`research-${readId}`, { cache: false });
     try {
-      await raceWithSignal(ses.setProxy({ mode: 'direct' }), runtimeSignal);
+      const proxyUrl = `127.0.0.1:${proxy.address.port}`;
+      await raceWithSignal(ses.setProxy({
+        proxyRules: `http=${proxyUrl};https=${proxyUrl}`,
+        proxyBypassRules: '<-loopback>',
+      }), runtimeSignal);
       await resolvePublicAddress(url, runtimeSignal);
+      if (this.owner.isDestroyed()) throw new PublicFetchError('browser_unavailable');
       if (runtimeSignal.aborted) throw abortError(runtimeSignal);
     } catch (error) {
+      proxy.close();
       clearTimeout(deadlineTimer);
       throw error;
     }
@@ -194,7 +327,6 @@ export class EmbeddedResearchBrowser {
         devTools: false,
         plugins: false,
         backgroundThrottling: false,
-        images: false,
       },
     });
     let resolve!: (result: BrowserResult) => void;
@@ -208,27 +340,30 @@ export class EmbeddedResearchBrowser {
       view,
       session: ses,
       controller,
-      result,
       resolve,
       reject,
       settled: false,
       loaded: false,
       contentType: '',
       redirects: -1,
+      requestedUrl: url.href,
       targetUrl: url.href,
+      pageUrl: '',
+      title: '',
+      state: 'loading',
       lastSnapshot: null,
       bounds: null,
       release: () => clearTimeout(deadlineTimer),
+      closeProxy: proxy.close,
     };
     this.active = active;
-    this.owner.contentView.addChildView(view);
+    if (this.onStatus) this.owner.contentView.addChildView(view);
+    else view.setBounds({ x: 0, y: 0, ...RESEARCH_BROWSER_VIEWPORT });
     view.setVisible(false);
-    view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    view.webContents.setAudioMuted(true);
-    view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
-    view.webContents.on('before-input-event', (event) => event.preventDefault());
-    view.webContents.on('before-mouse-event', (event) => event.preventDefault());
-    view.webContents.on('login', (event, _request, _authInfo, callback) => {
+    const contents = view.webContents;
+    contents.setAudioMuted(true);
+    contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+    contents.on('login', (event, _request, _authInfo, callback) => {
       event.preventDefault();
       callback();
     });
@@ -248,36 +383,62 @@ export class EmbeddedResearchBrowser {
     ses.setPermissionCheckHandler(() => false);
     ses.setDevicePermissionHandler(() => false);
     ses.on('will-download', (event) => event.preventDefault());
+    const rejectNavigation = (error: unknown) => {
+      active.navigationError = error;
+      this.fail(active, error);
+    };
+    const publicTarget = (rawUrl: string, checkHost: boolean) => {
+      const target = normalizePublicWebUrl(rawUrl);
+      if (checkHost) checkWebRedirect(target, options.blockedRedirectHosts);
+      return target;
+    };
+    contents.setWindowOpenHandler(({ url: target, disposition, postBody }) => {
+      if (!lifetimeSignal.aborted && !postBody) {
+        try {
+          publicTarget(target, true);
+          setImmediate(() => {
+            if (!lifetimeSignal.aborted && !contents.isDestroyed()) void contents.loadURL(target).catch(() => {});
+          });
+        } catch (error) {
+          rejectNavigation(error);
+        }
+      }
+      return { action: 'deny' };
+    });
+    contents.on('did-start-navigation', ({ isMainFrame, isSameDocument }) => {
+      if (!isMainFrame || isSameDocument) return;
+      active.navigationError = undefined;
+      active.redirects = -1;
+    });
     ses.webRequest.onBeforeRequest((request, callback) => {
-      if (active.settled || blockedResources.has(request.resourceType)
+      if (lifetimeSignal.aborted || blockedResources.has(request.resourceType)
         || !['GET', 'HEAD', 'POST', 'OPTIONS'].includes(request.method)) {
         callback({ cancel: true });
         return;
       }
       const main = request.resourceType === 'mainFrame';
       void (async () => {
-        const target = normalizePublicWebUrl(request.url);
+        const target = publicTarget(request.url, main);
         if (main) {
           active.loaded = false;
           active.lastSnapshot = null;
           active.redirects += 1;
           if (active.redirects > MAX_WEB_REDIRECTS) throw new PublicFetchError('redirect_limit');
-          if (active.redirects > 0) checkWebRedirect(target, options.blockedRedirectHosts);
           active.targetUrl = target.href;
-          this.status(active, 'loading');
+          if (!active.settled) this.status(active, 'loading');
         }
-        await resolvePublicAddress(target, runtimeSignal);
+        await resolvePublicAddress(target, lifetimeSignal);
       })().then(
-        () => callback({ cancel: active.settled || runtimeSignal.aborted }),
+        () => callback({ cancel: lifetimeSignal.aborted }),
         (error: unknown) => {
           callback({ cancel: true });
-          if (main) this.fail(active, error);
+          if (main) rejectNavigation(error);
         },
       );
     });
     ses.webRequest.onHeadersReceived((details, callback) => {
-      if (active.settled || runtimeSignal.aborted || details.resourceType !== 'mainFrame') {
-        callback({ cancel: active.settled || runtimeSignal.aborted });
+      if (lifetimeSignal.aborted || details.resourceType !== 'mainFrame') {
+        callback({ cancel: lifetimeSignal.aborted });
         return;
       }
       try {
@@ -295,6 +456,10 @@ export class EmbeddedResearchBrowser {
             && !active.contentType.startsWith('text/')
             && active.contentType !== 'application/xhtml+xml')) {
           callback({ cancel: true });
+          if (active.settled) {
+            rejectNavigation(new PublicFetchError('unsupported_content_type'));
+            return;
+          }
           this.complete(active, {
             kind: 'file',
             url: details.url,
@@ -306,7 +471,7 @@ export class EmbeddedResearchBrowser {
         callback({});
       } catch (error) {
         callback({ cancel: true });
-        this.fail(active, error);
+        rejectNavigation(error);
       }
     });
 
@@ -316,44 +481,186 @@ export class EmbeddedResearchBrowser {
       preventDefault(): void;
     }) => {
       try {
-        normalizePublicWebUrl(event.url);
+        publicTarget(event.url, event.isMainFrame);
       } catch (error) {
         event.preventDefault();
-        if (event.isMainFrame) this.fail(active, error);
+        if (event.isMainFrame) rejectNavigation(error);
       }
     };
-    view.webContents.on('will-frame-navigate', guardNavigation);
-    view.webContents.on('will-redirect', guardNavigation);
-    view.webContents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
-      if (isMainFrame && code !== -3) this.fail(active, new PublicFetchError('fetch_failed'));
+    contents.on('will-frame-navigate', guardNavigation);
+    contents.on('will-redirect', guardNavigation);
+    contents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
+      if (isMainFrame && code !== -3) rejectNavigation(new PublicFetchError('fetch_failed'));
     });
-    view.webContents.on('render-process-gone', () => this.fail(active, new PublicFetchError('fetch_failed')));
-    view.webContents.on('did-finish-load', () => {
+    contents.on('render-process-gone', () => rejectNavigation(new PublicFetchError('fetch_failed')));
+    const navigated = (pageUrl: string) => {
+      try {
+        publicTarget(pageUrl, true);
+        active.pageUrl = new URL(pageUrl).href;
+        active.targetUrl = active.pageUrl;
+        this.status(active);
+      } catch {
+        // An error document is not a source.
+        active.pageUrl = '';
+      }
+    };
+    contents.on('did-navigate', (_event, pageUrl) => {
+      active.title = contents.getTitle().trim().slice(0, 300);
+      navigated(pageUrl);
+    });
+    contents.on('did-navigate-in-page', (_event, pageUrl, isMainFrame) => {
+      if (isMainFrame) navigated(pageUrl);
+    });
+    contents.on('page-title-updated', (_event, title) => {
+      active.title = title.trim().slice(0, 300);
+      this.status(active);
+    });
+    contents.on('did-finish-load', () => {
       active.loaded = true;
-      this.status(active, 'reading');
+      if (!active.settled) this.status(active, 'reading');
+      else if (active.pageUrl && !active.navigationError) this.status(active, 'complete');
     });
 
-    void this.poll(active, view.webContents, options.maxLength);
-    void view.webContents.loadURL(url.href).catch((error) => {
-      this.fail(active, error);
-    });
+    void this.poll(active, contents, options.maxLength);
+    void contents.loadURL(url.href).catch(rejectNavigation);
     return result;
-  };
+  }
 
   private status(
     active: ActiveRead,
-    state: BrowserStatusState,
-    reason?: string,
+    state = active.state,
+    reason = state === active.state ? active.reason : undefined,
   ) {
-    if (active.settled) return;
-    this.onStatus({
+    if (this.active !== active) return;
+    active.state = state;
+    active.reason = reason;
+    this.onStatus?.({
       readId: active.id,
       state,
-      url: active.targetUrl,
-      ...(active.lastSnapshot?.title ? { title: active.lastSnapshot.title } : {}),
+      url: active.settled && active.pageUrl ? active.pageUrl : active.targetUrl,
+      ...(active.title ? { title: active.title } : {}),
       ...(reason ? { reason } : {}),
       progress: state === 'loading' || state === 'reading' ? 'indeterminate' : null,
     });
+  }
+
+  private async readDom(contents: WebContents, maxLength: number, action?: BrowserAction) {
+    return contents.executeJavaScriptInIsolatedWorld(1001, [{
+      code: `(() => {
+        const action = ${JSON.stringify(action ?? { kind: 'snapshot' })};
+        if (action.kind === 'scroll') {
+          const distance = Math.round(innerHeight * 0.8) * (action.direction === 'up' ? -1 : 1);
+          for (let node = document.elementFromPoint(innerWidth / 2, innerHeight / 2); node; node = node.parentElement) {
+            if (/^(auto|scroll)$/.test(getComputedStyle(node).overflowY)
+              && (distance < 0 ? node.scrollTop > 0 : node.scrollTop + node.clientHeight < node.scrollHeight)) {
+              node.scrollBy({ top: distance, behavior: 'instant' });
+              return true;
+            }
+          }
+          window.scrollBy({ top: distance, behavior: 'instant' });
+          return true;
+        }
+        const refs = globalThis.researchRefs ??= { prefix: crypto.randomUUID().slice(0, 8), ids: new WeakMap(), count: 0 };
+        const controls = [];
+        for (const node of document.querySelectorAll('a[href], button, summary, [role="button"], [role="tab"], [role="link"], input[type="button"], input[type="submit"]')) {
+          if (!(node instanceof HTMLElement) || node.matches(':disabled, [aria-disabled="true"]')
+            || !node.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+          if (node instanceof HTMLAnchorElement && (node.protocol !== 'https:' || node.hasAttribute('download'))) continue;
+          const rect = node.getBoundingClientRect();
+          const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+          const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+          if (left >= right || top >= bottom
+            || !node.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2))) continue;
+          const label = (node.getAttribute('aria-label') || node.innerText || node.value || node.title
+            || node.querySelector('img')?.alt || '').replace(/\\s+/g, ' ').trim().slice(0, 100);
+          if (!label) continue;
+          if (!refs.ids.has(node)) refs.ids.set(node, refs.prefix + '-' + ++refs.count);
+          controls.push({ node, ref: refs.ids.get(node), label });
+          if (controls.length >= 32) break;
+        }
+        if (action.kind === 'click') {
+          const matches = controls.filter(({ ref, label }) => ref === action.target
+            || label.toLowerCase() === action.target.toLowerCase());
+          if (matches.length !== 1) return false;
+          matches[0].node.click();
+          return true;
+        }
+        const text = document.body?.innerText.trim() ?? '';
+        let start = 0;
+        if (${action?.kind === 'snapshot'} && text.length > ${maxLength}) {
+          for (const y of [0.12, 0.35, 0.6, 0.85]) {
+            const node = document.caretPositionFromPoint(innerWidth / 2, innerHeight * y)?.offsetNode;
+            const excerpt = node?.nodeType === Node.TEXT_NODE ? node.textContent.trim().replace(/\\s+/g, ' ').slice(0, 100) : '';
+            const index = excerpt ? text.indexOf(excerpt) : -1;
+            if (index >= 0) { start = index; break; }
+          }
+        }
+        return { text: text.slice(start, start + ${maxLength}), title: document.title.trim().slice(0, 300),
+          url: location.href, truncated: text.length > ${maxLength},
+          refs: controls.map(({ ref, label }) => ({ ref, label })) };
+      })()`,
+    }]) as Promise<Snapshot | boolean | undefined>;
+  }
+
+  interact(action: BrowserAction, maxLength: number, signal?: AbortSignal): Promise<PublicPageResult> {
+    const active = this.active;
+    if (!active) return Promise.reject(new PublicFetchError('browser_unavailable'));
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(new PublicFetchError('timeout')), 10_000);
+    const wait = AbortSignal.any([deadline.signal, active.controller.signal, ...(signal ? [signal] : [])]);
+    return raceWithSignal(this.enqueue<PublicPageResult>(async () => {
+      if (this.active !== active || this.owner.isDestroyed()) {
+        throw new PublicFetchError('browser_unavailable');
+      }
+      const contents = active.view.webContents;
+      const capture = async () => {
+        if (contents.isLoadingMainFrame()) return;
+        if (!active.pageUrl) throw new PublicFetchError('browser_unavailable');
+        const url = active.pageUrl;
+        const snapshot = await raceWithSignal(this.readDom(contents, maxLength, { kind: 'snapshot' }), wait).catch((error) => {
+          if (active.pageUrl !== url || contents.isLoadingMainFrame()) return;
+          throw error;
+        });
+        if (!snapshot || typeof snapshot !== 'object' || snapshot.url !== active.pageUrl
+          || contents.isLoadingMainFrame()) return;
+        return snapshot;
+      };
+      try {
+        if (wait.aborted) throw abortError(wait);
+        let snapshot: Snapshot | undefined;
+        while (!(snapshot = await capture())) await delay(150, undefined, { signal: wait });
+        if (action.kind !== 'snapshot') {
+          active.navigationError = undefined;
+          if (!await raceWithSignal(this.readDom(contents, maxLength, action), wait)) {
+            throw new PublicFetchError('invalid_arguments');
+          }
+          const before = JSON.stringify(snapshot);
+          const started = Date.now();
+          let previous = before;
+          do {
+            await delay(150, undefined, { signal: wait });
+            if (active.navigationError) throw active.navigationError;
+            snapshot = await capture();
+            if (!snapshot) continue;
+            const current = JSON.stringify(snapshot);
+            // ponytail: a short quiet window for unchanged pages; observe app-specific loads only if needed.
+            if (current === previous && (current !== before
+              || Date.now() - started >= (action.kind === 'scroll' ? 300 : 1_200))) break;
+            previous = current;
+          } while (true);
+        }
+        return {
+          ...snapshot,
+          url: normalizePublicWebUrl(snapshot.url).href,
+          requestedUrl: active.requestedUrl,
+          contentType: active.contentType || 'text/html',
+          retrievalMethod: 'browser',
+        };
+      } catch (error) {
+        if (wait.aborted) throw abortError(wait);
+        throw error;
+      }
+    }), wait).finally(() => clearTimeout(timer));
   }
 
   private async poll(
@@ -371,17 +678,10 @@ export class EmbeddedResearchBrowser {
         continue;
       }
       try {
-        const snapshot = await contents.executeJavaScriptInIsolatedWorld(1001, [{
-          code: `(() => {
-            const text = document.body?.innerText.trim() ?? '';
-            return { text: text.slice(0, ${maxLength}), title: document.title.trim().slice(0, 300),
-              url: location.href, truncated: text.length > ${maxLength} };
-          })()`,
-        }]) as Snapshot;
+        const snapshot = await this.readDom(contents, maxLength);
         if (active.settled || !active.loaded || contents.isLoadingMainFrame()) continue;
-        snapshot.url = normalizePublicWebUrl(snapshot.url).href;
-        if (snapshot.url !== active.targetUrl) continue;
-        active.targetUrl = snapshot.url;
+        if (!snapshot || typeof snapshot !== 'object' || snapshot.url !== active.pageUrl) continue;
+        active.title = snapshot.title;
         active.lastSnapshot = snapshot;
         this.status(active, 'reading');
         if (!snapshot.text) {
@@ -414,42 +714,21 @@ export class EmbeddedResearchBrowser {
     state: 'complete' | 'partial',
   ) {
     if (!this.beginSettle(active)) return;
-    this.onStatus({
-      readId: active.id,
-      state,
-      url: result.url,
-      ...(result.kind === 'page' && result.title ? { title: result.title } : {}),
-      ...(state === 'partial' ? { reason: 'The page kept changing until the read deadline.' } : {}),
-      progress: null,
-    });
+    this.status(active, state, state === 'partial' ? 'The page kept changing until the read deadline.' : undefined);
     active.resolve(result);
   }
 
   private fail(active: ActiveRead, error: unknown) {
     if (!this.beginSettle(active)) return;
-    const reason = cleanReason(error);
-    this.onStatus({
-      readId: active.id,
-      state: 'error',
-      url: active.targetUrl,
-      ...(active.lastSnapshot?.title ? { title: active.lastSnapshot.title } : {}),
-      reason,
-      progress: null,
-    });
+    this.status(active, 'error', cleanReason(error));
     active.reject(error instanceof PublicFetchError ? error : new PublicFetchError('fetch_failed'));
   }
 
-  // Settling ends extraction only. The request handlers keep cancelling all traffic, and the
-  // loaded page stays visible until dispose().
+  // Extraction and the live page have separate lifetimes.
   private beginSettle(active: ActiveRead) {
     if (active.settled || this.active !== active) return false;
     active.settled = true;
     active.release();
-    if (!active.view.webContents.isDestroyed()) active.view.webContents.stop();
-    void Promise.allSettled([
-      active.session.clearStorageData(),
-      active.session.closeAllConnections(),
-    ]);
     return true;
   }
 

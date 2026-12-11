@@ -302,14 +302,26 @@ describe('Copilot SDK helpers and transport invariants', () => {
     const userDataPath = path.resolve('desktop', `.test-research-packet-path-${randomUUID()}`);
     const genericUrl = 'https://advice.example/rounds';
     const officialUrl = 'https://velocity.example/manager-round';
+    const guideUrl = 'https://velocity.example/manager-round/guide';
     const generic = 'Many employers start with a coding screen.';
     const guidance = 'In the hiring manager round, explain how you worked with other teams.';
     const method = 'Start with the decision, explain the options, and close with the result.';
+    const refs = [{ ref: 'test-1', label: 'Read more' }];
     const readBrowserPage = vi.fn<import('./web-fetch').BrowserPageReader>(async (url) => ({
       kind: 'page', url: url.href, contentType: 'text/html', title: 'Interview guide',
-      text: url.href === officialUrl ? `${guidance}\n${method}` : generic, truncated: false, redirects: 0,
+      text: url.href === guideUrl ? `${guidance}\n${method}` : url.href === officialUrl ? 'Hiring manager round' : generic,
+      truncated: false, redirects: 0,
+      ...(url.href === officialUrl ? { refs } : {}),
     }));
-    const runtime = new CopilotSdkRuntime({ userDataPath, readBrowserPage });
+    const interact = vi.fn(async () => ({
+      requestedUrl: officialUrl, url: guideUrl, title: 'Interview guide', text: `${guidance}\n${method}`,
+      contentType: 'text/html', truncated: false, retrievalMethod: 'browser' as const, refs: [],
+    }));
+    const endSetup = vi.fn();
+    const runtime = new CopilotSdkRuntime({
+      userDataPath, getBrowser: (operation) => operation === 'research'
+        ? { read: readBrowserPage, interact, endSetup } : undefined,
+    });
     const internals = runtime as unknown as {
       ensureClient: () => Promise<unknown>;
       runResearchWithTools: (request: never, options: never) => Promise<unknown>;
@@ -368,9 +380,24 @@ describe('Copilot SDK helpers and transport invariants', () => {
             expect(prompt).not.toContain('Private note for file handling only.');
             expect(await tool('web_search').handler!({ query: 'Velocity Labs careers manager guidance' }, invoke('search')))
               .toMatchObject({ resultType: 'success' });
-            for (const url of [genericUrl, officialUrl]) {
-              expect(await tool('web_fetch').handler!({ url }, invoke(url))).toMatchObject({ resultType: 'success' });
+            expect(await tool('web_fetch').handler!({ url: genericUrl }, invoke(genericUrl)))
+              .toMatchObject({ resultType: 'success' });
+            const open = async (url: string) => tool('browser_open').handler!({ url }, invoke(url));
+            expect(await open(guideUrl)).toMatchObject({ error: 'source_not_allowed' });
+            const opened = await open(officialUrl) as { textResultForLlm: string };
+            expect(JSON.parse(opened.textResultForLlm)).toMatchObject({ refs });
+            const click = await tool('browser_click').handler!({ target: refs[0].ref }, invoke('click')) as { textResultForLlm: string };
+            expect(interact).toHaveBeenCalledWith({ kind: 'click', target: refs[0].ref }, expect.any(Number), expect.any(AbortSignal));
+            expect(JSON.parse(click.textResultForLlm)).toMatchObject({
+              sourceId: 'fetch-3', url: guideUrl, text: `${guidance}\n${method}`,
+              searchQuery: 'Velocity Labs careers manager guidance',
+            });
+            expect(await open(guideUrl)).toMatchObject({ resultType: 'success' });
+            for (let index = 0; index < 8; index += 1) {
+              expect(await tool('browser_snapshot').handler!({}, invoke(`snapshot-${index}`)))
+                .toMatchObject({ resultType: 'success' });
             }
+            expect(await open(guideUrl)).toMatchObject({ error: 'browser_action_limit' });
             expect(await tool('submit_role_brief').handler!({
               roleScope: 'Coding screen',
               seniority: 'Staff',
@@ -382,10 +409,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
               ],
               employerClaims: [
                 { id: 'generic', sourceId: 'fetch-1', text: generic, quote: generic },
-                { id: 'official', sourceId: 'fetch-2', text: guidance, quote: guidance, stageGuidance: true },
+                { id: 'official', sourceId: 'fetch-3', text: guidance, quote: guidance, stageGuidance: true },
               ],
               frameworkClaims: [{
-                id: 'method', sourceId: 'fetch-2', text: method, quote: method, answerGuidance: true,
+                id: 'method', sourceId: 'fetch-3', text: method, quote: method, answerGuidance: true,
               }],
               suppliedClaims: [{
                 id: 'candidate-story', sourceId: 'candidate', text: velocityStory,
@@ -436,7 +463,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
           { name: 'Work with other teams' },
           { name: 'Set priorities for platform modernization' },
         ],
-        frameworkClaims: [{ id: 'method', sourceId: 'fetch-2', text: method, quote: method }],
+        frameworkClaims: [{ id: 'method', sourceId: 'fetch-3', text: method, quote: method }],
         generalSuggestions: [],
         suppliedClaims: expect.arrayContaining([
           expect.objectContaining({ sourceId: 'stage', packetKind: 'stage_prep', packetField: 'trap', quote: velocityPackets[0].findings[4].quote }),
@@ -444,6 +471,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
           expect.objectContaining({ sourceId: 'candidate', packetKind: 'candidate_experience', packetField: 'project', text: velocityStory }),
         ]),
       });
+      expect(endSetup).toHaveBeenCalledOnce();
       expect(packetConfigs).toHaveLength(3);
       expect(new Set(packetConfigs.map(({ sessionId }) => sessionId)).size).toBe(3);
       expect(workdirs.size).toBe(3);
@@ -934,7 +962,14 @@ describe('Copilot SDK helpers and transport invariants', () => {
       kind: 'page', url: url.href, contentType: 'text/html', title: 'Role', text: 'Role details.',
       truncated: false, redirects: 0,
     }));
-    const runtime = new CopilotSdkRuntime({ userDataPath, readBrowserPage });
+    const nextUrl = 'https://example.test/hcmUI/jobs/350611/interview';
+    const interact = vi.fn(async () => ({
+      requestedUrl: userUrl, url: nextUrl, title: 'Interview', text: 'Interview details.',
+      contentType: 'text/html', truncated: false, retrievalMethod: 'browser' as const,
+    }));
+    const runtime = new CopilotSdkRuntime({
+      userDataPath, getBrowser: () => ({ read: readBrowserPage, interact, endSetup: vi.fn() }),
+    });
     let sessionConfig: SessionConfig | undefined;
     const fetchResults: unknown[] = [];
     const excerpts = ['Resume.', 'Role packet.', 'Interview notes.']
@@ -957,6 +992,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
             toolName: 'web_fetch',
             signal: new AbortController().signal,
           } as never));
+        }
+        for (const [name, args] of [['browser_click', { target: 'Read more' }], ['browser_scroll', { direction: 'down' }]] as const) {
+          const tool = sessionConfig?.tools?.find((candidate) => candidate.name === name);
+          expect(await tool?.handler?.(args, {} as never)).toMatchObject({ resultType: 'success' });
         }
         return {
           data: {
@@ -1003,7 +1042,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
     (runtime as unknown as { ensureClient: () => Promise<unknown> }).ensureClient = async () => client;
 
     try {
-      await runtime.runSetupTurn({
+      const result = await runtime.runSetupTurn({
         messages: [{ role: 'user', text: `Help me prepare for ${userUrl}` }],
         excerpts,
         endpoint: 'https://resource.services.ai.azure.com/openai/v1',
@@ -1011,6 +1050,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
         apiKey: 'key',
       } as never);
       expect(fetchResults[0]).toMatchObject({ resultType: 'success' });
+      expect(result.sources?.readUrls).toEqual(['example.test/hcmUI/jobs/350611', 'example.test/hcmUI/jobs/350611/interview']);
+      expect(interact.mock.calls.map(([action]: unknown[]) => action)).toEqual([
+        { kind: 'click', target: 'Read more' }, { kind: 'scroll', direction: 'down' },
+      ]);
       expect(readBrowserPage).toHaveBeenCalledOnce();
       expect(packetText.sort()).toEqual(excerpts.map(({ text }) => text).sort());
       expect(fetchResults[1]).toMatchObject({ resultType: 'failure', error: 'source_not_allowed' });

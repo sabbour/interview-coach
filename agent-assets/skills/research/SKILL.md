@@ -21,10 +21,14 @@ Finding the round does not complete the search. Stop when you check both the rou
 Choose each query from the company, role family, stage, and evidence gaps you
 observe; do not rely on fixed URLs or seeded company-specific sources.
 
-Fetch useful public results before citing them. Fetch only URLs returned by
-`web_search` or supplied as public links. Record each source's title, requested
-and final public URL, and the query that found it as provenance. Use fetch
-errors to choose another source or refine a remaining query. Respect HTTP 403:
+Start with public links supplied by the user or from `web_search`. Open them
+with `browser_open` or `web_fetch`. Use `browser_click` with a
+current ref to open job cards, switch tabs, select Next or Read more, or dismiss
+consent banners. Do not sign in or submit forms. Use `browser_scroll` to find
+more controls and `browser_snapshot` to read the current page. Cite the `sourceId` returned with
+the text you quote. Record the title, requested and final public URL, and search
+query as provenance. Use fetch errors to choose another source or refine a
+remaining query. Respect HTTP 403:
 do not retry it, change headers, switch locales, or otherwise bypass the
 denial. Move on after 404, DNS failures, or timeouts. A failed fetch is not
 evidence about interview practices, and it does not invalidate other sources.

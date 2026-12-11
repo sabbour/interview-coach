@@ -42,6 +42,7 @@ export type PublicFetchErrorCode =
   | 'cancelled'
   | 'empty_page'
   | 'browser_unavailable'
+  | 'browser_action_limit'
   | 'fetch_failed'
   | 'body_too_large'
   | 'unsupported_content_type'
@@ -94,7 +95,10 @@ export type PublicPageResult = {
   partial?: boolean;
   partialReason?: 'deadline';
   retrievalMethod: 'browser' | 'direct';
+  refs?: BrowserRef[];
 };
+
+type BrowserRef = { ref: string; label: string };
 
 export type BrowserPageReader = (
   url: URL,
@@ -110,6 +114,7 @@ export type BrowserPageReader = (
       title: string;
       text: string;
       truncated: boolean;
+      refs?: BrowserRef[];
       partial?: boolean;
       partialReason?: 'deadline';
     }
@@ -509,6 +514,7 @@ export async function fetchPublicWebPage(
         contentType: browser.contentType,
         text: browser.text.slice(0, maxLength),
         truncated: browser.truncated || browser.text.length > maxLength,
+        ...(browser.refs ? { refs: browser.refs } : {}),
         ...(browser.partial ? { partial: true } : {}),
         ...(browser.partialReason ? { partialReason: browser.partialReason } : {}),
         retrievalMethod: 'browser',
@@ -611,7 +617,7 @@ export async function fetchPublicWebPage(
   }
 }
 
-function errorText(code: PublicFetchErrorCode) {
+export function errorText(code: PublicFetchErrorCode) {
   switch (code) {
     case 'http_403': return 'The site returned HTTP 403 and denied access. Respect the denial; do not retry or bypass it. Use other sources.';
     case 'http_404': return 'The site returned HTTP 404. Treat this page as unavailable and choose another source.';
@@ -619,10 +625,11 @@ function errorText(code: PublicFetchErrorCode) {
     case 'cancelled': return 'The page read was cancelled.';
     case 'empty_page': return 'The page has no readable text. Use another source.';
     case 'browser_unavailable': return 'The research browser is unavailable.';
+    case 'browser_action_limit': return 'The browser action limit for this turn was reached. Use the sources already read.';
     case 'dns_failed': return 'The page hostname could not be resolved. Use another source.';
     case 'private_network_blocked': return 'The page resolved to a non-public network address and was blocked.';
     case 'unsafe_url': return 'Only public HTTPS URLs without embedded credentials or credential-like query parameters can be fetched.';
-    case 'source_not_allowed': return 'Fetch only an exact URL from the user message or from a web_search `urls` list. Links inside a search summary are not fetchable unless they are in `urls`.';
+    case 'source_not_allowed': return 'Open only an exact URL supplied by the user, returned in a web_search `urls` list, or already read in the browser.';
     case 'body_too_large': return 'The page exceeded the response-size limit and was not read.';
     case 'unsupported_content_type': return 'This file type cannot be read. Only bounded HTML, text, or PDF pages can be read. Use another source.';
     case 'unsupported_content_encoding': return 'The file uses an unsupported compression format.';
@@ -644,12 +651,26 @@ export type PublicWebFetchToolContext = {
   fetchPage?: typeof fetchPublicWebPage;
 };
 
+export function publicPageToolResult(result: PublicPageResult, context: PublicWebFetchToolContext): ToolResultObject {
+  const sourceId = result.text.trim() ? context.onSuccess?.(result) : undefined;
+  if (result.text.trim()) context.onRead?.(result.url, result.requestedUrl);
+  return {
+    resultType: 'success',
+    textResultForLlm: JSON.stringify({
+      ...(sourceId ? { sourceId } : {}),
+      ...result,
+      ...(context.getProvenance?.(result.requestedUrl) ?? {}),
+    }),
+  };
+}
+
 export function createPublicWebFetchTool(
   context: PublicWebFetchToolContext | (() => PublicWebFetchToolContext | undefined),
+  name: 'web_fetch' | 'browser_open' = 'web_fetch',
 ): Tool<{ url: string; max_length?: number }> {
-  return defineTool('web_fetch', {
-    description: 'Read one public HTML, text, or PDF page from a URL supplied by the user or returned by web_search. Returns bounded text and source provenance. Respect 403 responses; do not bypass them.',
-    overridesBuiltInTool: true,
+  return defineTool(name, {
+    description: 'Read public HTML, text, or PDF from an allowed URL. Returns bounded text, source provenance, and interactive browser refs. Respect 403 responses; do not bypass them.',
+    ...(name === 'web_fetch' ? { overridesBuiltInTool: true } : {}),
     skipPermission: true,
     defer: 'never',
     parameters: {
@@ -716,24 +737,7 @@ export function createPublicWebFetchTool(
           maxLength: args.max_length,
           signal: invocation.signal,
         });
-        const sourceId = activeContext.onSuccess?.(result);
-        activeContext.onRead?.(result.url, result.requestedUrl);
-        return {
-          resultType: 'success',
-          textResultForLlm: JSON.stringify({
-            ...(sourceId ? { sourceId } : {}),
-            title: result.title,
-            requestedUrl: result.requestedUrl,
-            url: result.url,
-            contentType: result.contentType,
-            retrievalMethod: result.retrievalMethod,
-            text: result.text,
-            truncated: result.truncated,
-            partial: result.partial,
-            ...(result.partialReason ? { partialReason: result.partialReason } : {}),
-            ...(activeContext.getProvenance?.(url) ?? {}),
-          }),
-        };
+        return publicPageToolResult(result, activeContext);
       } catch (error) {
         const code = error instanceof PublicFetchError ? error.code : 'fetch_failed';
         activeContext.onFailure?.(displayUrl(url), code);

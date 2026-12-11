@@ -8,7 +8,7 @@ const RESEARCH_BROWSER_VIEWPORT = { width: 412, height: 800 } as const;
 const stateLabels: Record<ResearchBrowserStatus['state'], string> = {
   loading: 'Opening source',
   reading: 'Reading source',
-  complete: 'Source read',
+  complete: 'Source open',
   partial: 'Partial read',
   error: 'Source unavailable',
 };
