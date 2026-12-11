@@ -55,6 +55,8 @@ type ActiveRead = {
   reason?: string;
   navigationError?: unknown;
   lastSnapshot: Snapshot | null;
+  // Set by a real mouse or key input after the read settles. Agent actions and captures clear it.
+  userInput: boolean;
   bounds: ResearchBrowserBounds | null;
   release: () => void;
   closeProxy: () => void;
@@ -176,6 +178,17 @@ export class EmbeddedResearchBrowser {
   // Aborted when practice starts so pending DNS, proxy, and navigation work stops.
   private setup = new AbortController();
   private setupScope: symbol | undefined;
+  // One reader per Setup conversation, so research and Setup turns share one browser view.
+  private setupReader?: {
+    id: string;
+    scope: symbol;
+    reader: {
+      read: BrowserPageReader;
+      interact: (action: BrowserAction, maxLength: number, caller?: AbortSignal) => Promise<PublicPageResult>;
+    };
+  };
+  // Receives the page the user settles on after clicks or navigation in a Setup conversation.
+  onExplore?: (conversationId: string, page: Snapshot & { url: string }) => void;
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -234,18 +247,22 @@ export class EmbeddedResearchBrowser {
     return this.setup.signal;
   }
 
-  forSetup() {
+  forSetup(conversationId?: string) {
     const signal = this.setupSignal;
     if (signal.aborted) return undefined;
+    const cached = this.setupReader;
+    if (conversationId && cached?.id === conversationId && cached.scope === this.setupScope) return cached.reader;
     const scope = Symbol();
     this.setupScope = scope;
     if (this.active && this.active.scope !== scope) this.dispose();
     const read: BrowserPageReader = (url, options) => this.enqueue(() => this.runRead(url, options, signal, scope));
-    return {
+    const reader = {
       read,
       interact: (action: BrowserAction, maxLength: number, caller?: AbortSignal) =>
         this.interact(action, maxLength, caller, scope),
     };
+    this.setupReader = conversationId ? { id: conversationId, scope, reader } : undefined;
+    return reader;
   }
 
   private dispose() {
@@ -391,6 +408,7 @@ export class EmbeddedResearchBrowser {
       title: '',
       state: 'loading',
       lastSnapshot: null,
+      userInput: false,
       bounds: null,
       release: () => clearTimeout(deadlineTimer),
       closeProxy: proxy.close,
@@ -546,12 +564,29 @@ export class EmbeddedResearchBrowser {
         active.pageUrl = '';
       }
     };
+    let exploreTimer: ReturnType<typeof setTimeout> | undefined;
+    // After the first read settles and the user acts in the page, capture the page once it is quiet.
+    const explore = () => {
+      if (!active.settled || !active.userInput || !this.onExplore) return;
+      clearTimeout(exploreTimer);
+      exploreTimer = setTimeout(() => {
+        void this.enqueue(() => this.captureExplored(active, options.maxLength)).catch(() => undefined);
+      }, 1_200);
+    };
     contents.on('did-navigate', (_event, pageUrl) => {
       active.title = contents.getTitle().trim().slice(0, 300);
       navigated(pageUrl);
     });
     contents.on('did-navigate-in-page', (_event, pageUrl, isMainFrame) => {
-      if (isMainFrame) navigated(pageUrl);
+      if (!isMainFrame) return;
+      navigated(pageUrl);
+      explore();
+    });
+    // Agent clicks run in page script and send no input event, so only the user sets userInput.
+    contents.on('input-event', (_event, input) => {
+      if ((input.type !== 'mouseUp' && input.type !== 'keyUp') || !active.settled) return;
+      active.userInput = true;
+      explore();
     });
     contents.on('page-title-updated', (_event, title) => {
       active.title = title.trim().slice(0, 300);
@@ -561,7 +596,10 @@ export class EmbeddedResearchBrowser {
       if (active.loaded) return;
       active.loaded = true;
       if (!active.settled) this.status(active, 'reading');
-      else if (active.pageUrl && !active.navigationError) this.status(active, 'complete');
+      else if (active.pageUrl && !active.navigationError) {
+        this.status(active, 'complete');
+        explore();
+      }
     };
     contents.on('dom-ready', markLoaded);
     contents.on('did-finish-load', markLoaded);
@@ -721,8 +759,23 @@ export class EmbeddedResearchBrowser {
       } catch (error) {
         if (wait.aborted) throw abortError(wait);
         throw error;
+      } finally {
+        // The page now shows the agent's result. Drop user input from before or during the action.
+        if (action.kind !== 'snapshot') active.userInput = false;
       }
     }), wait).finally(() => clearTimeout(timer));
+  }
+
+  private async captureExplored(active: ActiveRead, maxLength: number) {
+    const setup = this.setupReader;
+    if (this.active !== active || !active.userInput || !active.loaded || !active.pageUrl || !setup || !active.scope
+      || setup.scope !== active.scope || active.scope !== this.setupScope) return;
+    // One capture per user input. A later page change needs a new input.
+    active.userInput = false;
+    const snapshot = await this.readDom(active, maxLength);
+    if (this.active !== active || !snapshot || typeof snapshot !== 'object'
+      || snapshot.url !== active.pageUrl || !snapshot.text.trim()) return;
+    this.onExplore?.(setup.id, { ...snapshot, url: normalizePublicWebUrl(snapshot.url).href });
   }
 
   private assertSetupScope(scope?: symbol) {

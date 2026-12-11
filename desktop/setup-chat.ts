@@ -37,6 +37,7 @@ export type SetupReply = {
   optional: boolean;
   role: string;
   interviewType: string;
+  company?: string;
 };
 export type SetupRequest = {
   requestId: string;
@@ -51,6 +52,12 @@ export type SetupResult = (SetupReply & {
   activities?: readonly ActivityStep[];
   sources?: SetupSourceSummary;
 }) | { kind: 'error'; message: string; activities?: readonly ActivityStep[] };
+export type SetupResearchUpdate = {
+  conversationId: string;
+  status: 'running' | 'completed' | 'failed';
+  readUrls: string[];
+  unreadableUrls: string[];
+};
 
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -202,8 +209,11 @@ export function assertSetupRequest(value: unknown): asserts value is SetupReques
 
 export function assertSetupReply(value: unknown): asserts value is SetupReply {
   if (!record(value)) throw new SetupContractError('The setup reply must be an object.');
-  if (!optionalFields(value, ['kind', 'message', 'choices', 'optional', 'role', 'interviewType'], ['activities'])) {
+  if (!optionalFields(value, ['kind', 'message', 'choices', 'optional', 'role', 'interviewType'], ['activities', 'company'])) {
     throw new SetupContractError('The setup reply has missing or unsupported fields.');
+  }
+  if (value.company !== undefined && (typeof value.company !== 'string' || value.company.length > 200)) {
+    throw new SetupContractError('The setup reply company must be 200 characters or fewer.');
   }
   if (value.kind !== 'question' && value.kind !== 'plan') {
     throw new SetupContractError('The setup reply kind must be question or plan.');
@@ -242,12 +252,23 @@ export function assertSetupResult(value: unknown): asserts value is SetupResult 
     return;
   }
   if (!record(value)
-    || !optionalFields(value, ['kind', 'message', 'choices', 'optional', 'role', 'interviewType'], ['activities', 'sources'])
+    || !optionalFields(value, ['kind', 'message', 'choices', 'optional', 'role', 'interviewType'], ['activities', 'sources', 'company'])
     || !validSetupSources(value.sources)) {
     throw new Error('Invalid setup response.');
   }
   const { sources: _sources, ...replyPart } = value;
   assertSetupReply(replyPart);
+}
+
+export function assertSetupResearchUpdate(value: unknown): asserts value is SetupResearchUpdate {
+  if (!record(value)
+    || !exact(value, ['conversationId', 'status', 'readUrls', 'unreadableUrls'])
+    || !text(value.conversationId, 128) || !/^[A-Za-z0-9:_-]+$/.test(value.conversationId)
+    || !['running', 'completed', 'failed'].includes(String(value.status))
+    || !validSetupSourceList(value.readUrls, true)
+    || !validSetupSourceList(value.unreadableUrls, true)) {
+    throw new TypeError('Invalid Setup research update.');
+  }
 }
 
 function optionalFields(value: Record<string, unknown>, required: string[], optional: string[]): boolean {
@@ -273,6 +294,7 @@ export const setupSchema = {
     optional: { type: 'boolean' },
     role: { type: 'string', maxLength: 200 },
     interviewType: { type: 'string', maxLength: 80 },
+    company: { type: 'string', maxLength: 200 },
   },
   required: ['kind', 'message', 'choices', 'optional', 'role', 'interviewType'],
 };

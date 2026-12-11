@@ -32,6 +32,7 @@ import {
 import { AgentAssetStore, OPERATION_DEADLINES, type AgentProfileStatus } from './agent-assets';
 import type { ActivityName, ActivityRecorder, ActivityRunOptions, ActivityStep } from './activity';
 import { checkDecisionQuality, type DecisionQualityInput } from './decision-coverage';
+import { extractSetupUrls } from './setup-chat';
 import {
   COACH_APPROACH_MESSAGE,
   type CoachAskReply,
@@ -60,6 +61,7 @@ export type PrepareRequest = {
   providerSettings: ProviderSettings;
   maxFollowUpsPerQuestion?: number;
   setupConversationId?: string;
+  exploredSources?: readonly SourceExcerpt[];
   sample?: boolean;
   restore?: {
     bundleRevision: string;
@@ -238,7 +240,36 @@ type CachedSetupResearch = {
 type SetupResearchEntry = {
   fingerprint: string;
   promise: Promise<CachedSetupResearch>;
+  activities?: ActivityRecorder;
 };
+
+// User links first, then pages the user explored in Setup, then HTTPS links in packets.
+function withResearchLinks(request: PrepareRequest): PrepareRequest {
+  const links = new Set(request.publicLinks.map(({ url }) => url));
+  for (const { url } of request.exploredSources ?? []) if (url) links.add(url);
+  for (const url of extractSetupUrls(request.privateExcerpts.map(({ text }) => ({ role: 'user', text })))) {
+    links.add(url);
+  }
+  return { ...request, publicLinks: [...links].slice(0, 10).map((url) => ({ url })) };
+}
+
+function mirrorActivities(from: ActivityRecorder, to: ActivityRecorder, until: Promise<unknown>) {
+  const handles = new Map<string, ReturnType<ActivityRecorder['start']>>();
+  const copy = (step: ActivityStep) => {
+    let handle = handles.get(step.id);
+    if (!handle) {
+      handle = to.start(step.category, step.name, step.meta);
+      handles.set(step.id, handle);
+    } else if (step.status === 'running') {
+      handle.update(step.meta);
+    }
+    if (step.status === 'completed') handle.complete(step.meta);
+    if (step.status === 'failed') handle.fail(step.meta?.errorCode ?? 'unavailable', step.meta);
+  };
+  from.snapshot().forEach(copy);
+  const unsubscribe = from.subscribe?.(copy);
+  if (unsubscribe) void until.then(unsubscribe, unsubscribe);
+}
 
 function normalizedResearchInput(request: PrepareRequest) {
   const normalize = (value: string) => value.trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US');
@@ -268,6 +299,7 @@ function normalizedResearchInput(request: PrepareRequest) {
       extractionStatus: extractionStatus ?? 'complete',
       extractionReason: extractionReason ?? '',
     })),
+    exploredSources: (request.exploredSources ?? []).map(({ url, contentHash }) => [url, contentHash]),
   };
 }
 
@@ -653,9 +685,11 @@ export class AgentRuntime {
       entry = undefined;
     }
     if (!entry) {
-      const promise = this.performResearch(request, adapters, agent, activities);
-      entry = { fingerprint, promise };
+      const promise = this.performResearch(withResearchLinks(request), adapters, agent, activities);
+      entry = { fingerprint, promise, activities };
       if (conversationId) this.setupResearch.set(conversationId, entry);
+    } else if (activities && entry.activities && entry.activities !== activities) {
+      mirrorActivities(entry.activities, activities, entry.promise);
     }
     try {
       const cached = await entry.promise;

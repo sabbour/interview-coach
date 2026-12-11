@@ -1063,7 +1063,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
     });
     let sessionConfig: SessionConfig | undefined;
     const fetchResults: unknown[] = [];
-    const excerpts = ['Resume.', 'Role packet.', 'Interview notes.']
+    const packetUrl = 'https://jobs.example.test/role/9';
+    const excerpts = ['Resume.', `Role packet: ${packetUrl}`, 'Interview notes.']
       .map((text, index) => ({ id: `packet-${index + 1}`, name: `Packet ${index + 1}.txt`, text }));
     const packetText: string[] = [];
     const userUrl = 'https://example.test/hcmUI/jobs/350611?utm_medium=jobboard&utm_source=LinkedIn';
@@ -1076,7 +1077,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
         expect(packetFindings).toHaveLength(3);
         const fetchTool = sessionConfig?.tools?.find(({ name }) => name === 'web_fetch');
         if (!fetchTool?.handler) throw new Error('Missing setup fetch tool.');
-        for (const url of [userUrl, 'https://other.example/hcmUI/jobs/350611']) {
+        for (const url of [userUrl, 'https://other.example/hcmUI/jobs/350611', packetUrl]) {
           fetchResults.push(await fetchTool.handler({ url }, {
             sessionId: 'setup-session',
             toolCallId: `fetch-${fetchResults.length}`,
@@ -1141,13 +1142,81 @@ describe('Copilot SDK helpers and transport invariants', () => {
         apiKey: 'key',
       } as never);
       expect(fetchResults[0]).toMatchObject({ resultType: 'success' });
-      expect(result.sources?.readUrls).toEqual(['example.test/hcmUI/jobs/350611', 'example.test/hcmUI/jobs/350611/interview']);
+      expect(result.sources?.readUrls).toEqual([
+        'example.test/hcmUI/jobs/350611', 'jobs.example.test/role/9', 'example.test/hcmUI/jobs/350611/interview',
+      ]);
       expect(interact.mock.calls.map(([action]: unknown[]) => action)).toEqual([
         { kind: 'click', target: 'Read more' }, { kind: 'scroll', direction: 'down' },
       ]);
-      expect(readBrowserPage).toHaveBeenCalledOnce();
+      expect(readBrowserPage).toHaveBeenCalledTimes(2);
       expect(packetText.sort()).toEqual(excerpts.map(({ text }) => text).sort());
       expect(fetchResults[1]).toMatchObject({ resultType: 'failure', error: 'source_not_allowed' });
+      expect(fetchResults[2]).toMatchObject({ resultType: 'success' });
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('opens the research browser on first use, cites explored pages, and reports read sources', async () => {
+    const userDataPath = path.resolve('desktop', `.test-explored-research-${randomUUID()}`);
+    const exploredUrl = 'https://atoz.amazon.work/pmt-prep';
+    const jobUrl = 'https://amazon.jobs/en/jobs/123';
+    const prep = 'Bar raisers ask about customer obsession.';
+    const readBrowserPage = vi.fn<import('./web-fetch').BrowserPageReader>(async (url) => ({
+      kind: 'page', url: url.href, contentType: 'text/html', title: 'Job', text: 'Job details.',
+      truncated: false, redirects: 0,
+    }));
+    const getBrowser = vi.fn(() => ({ read: readBrowserPage, interact: vi.fn() }));
+    const runtime = new CopilotSdkRuntime({ userDataPath, getBrowser });
+    const onSource = vi.fn();
+    let prompt: { publicLinks: { sourceId: string; url: string; text?: string }[] } | undefined;
+    let submitResult: unknown;
+    const client = {
+      createSession: vi.fn(async (config: SessionConfig) => ({
+        on: () => () => {},
+        disconnect: async () => {},
+        sendAndWait: async (message: { prompt: string }) => {
+          prompt = JSON.parse(message.prompt);
+          expect(getBrowser).not.toHaveBeenCalled();
+          const tool = (name: string) => config.tools!.find((item) => item.name === name)!;
+          const invoke = { sessionId: 'research', toolCallId: 'call', signal: new AbortController().signal } as never;
+          expect(await tool('web_fetch').handler!({ url: jobUrl }, invoke)).toMatchObject({ resultType: 'success' });
+          submitResult = await tool('submit_role_brief').handler!({
+            roleScope: 'PM-T', seniority: 'L6', competencies: [],
+            employerClaims: [{ id: 'prep', sourceId: 'link-1', text: prep, quote: prep }],
+            frameworkClaims: [], suppliedClaims: [], generalSuggestions: [], gaps: [], sourceStatus: 'grounded',
+          }, invoke);
+          return { data: { content: '' } };
+        },
+      }) as unknown as CopilotSession),
+      deleteSession: vi.fn(async () => []),
+    };
+    (runtime as unknown as { ensureClient: () => Promise<unknown> }).ensureClient = async () => client;
+
+    try {
+      await (runtime as unknown as {
+        runResearchWithTools: (request: never, options: never) => Promise<unknown>;
+      }).runResearchWithTools({
+        instructions: '',
+        publicContext: { company: 'Amazon', role: 'PM-T' },
+        interviewType: 'Loop',
+        privateExcerpts: [],
+        publicLinks: [exploredUrl, jobUrl],
+        evidenceRevision: 'evidence-1',
+        outputSchema: JSON.parse(await fs.readFile(path.join('agent-assets', 'schemas', 'research.output.schema.json'), 'utf8')),
+      } as never, {
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1', deployment: 'model', apiKey: 'key',
+        conversationId: 'conv-1', onSource,
+        exploredSources: [{
+          id: 'explored-1', kind: 'employer_public', url: exploredUrl, locator: exploredUrl,
+          title: 'PM-T Interview Prep', text: prep, contentHash: 'x', retrievedAt: new Date().toISOString(),
+        }],
+      } as never);
+      expect(prompt?.publicLinks[0]).toMatchObject({ sourceId: 'link-1', url: exploredUrl, text: prep });
+      expect(prompt?.publicLinks[1]).not.toHaveProperty('text');
+      expect(getBrowser).toHaveBeenCalledWith('research', 'conv-1');
+      expect(onSource).toHaveBeenCalledWith(jobUrl, true);
+      expect(submitResult).toMatchObject({ resultType: 'success' });
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }

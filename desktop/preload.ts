@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
-import { assertSetupResult, assertSetupRequest } from './setup-chat';
+import { assertSetupResearchUpdate, assertSetupResult, assertSetupRequest } from './setup-chat';
 import {
   assertAgentStatusReply,
   assertAgentStatusRequest,
@@ -157,6 +157,18 @@ const api: InterviewCoachAPI = {
       const reply: unknown = await ipcRenderer.invoke('interview.setup', request);
       assertSetupResult(reply);
       return reply;
+    },
+    onSetupResearch: (listener) => {
+      const handler = (_event: IpcRendererEvent, update: unknown) => {
+        try {
+          assertSetupResearchUpdate(update);
+        } catch {
+          return;
+        }
+        listener(update);
+      };
+      ipcRenderer.on('setup.research', handler);
+      return () => ipcRenderer.removeListener('setup.research', handler);
     },
     clearSetup: async (request) => {
       assertClearSetupRequest(request);

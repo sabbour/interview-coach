@@ -254,12 +254,14 @@ async function setupResearchRuntime(
   await store.initialize();
   const fixture = createFixtureResponsesAdapter();
   let researchCalls = 0;
+  const researchInputs: string[] = [];
   const adapters = {
     ...createFixtureAgentAdapters(),
     responses: {
       create: async (input: ResponsesRequest) => {
         if (input.operation === 'research') {
           researchCalls += 1;
+          researchInputs.push(input.input);
           await beforeResearch?.(researchCalls);
         }
         return fixture.create(input);
@@ -271,6 +273,7 @@ async function setupResearchRuntime(
     adapters,
     runtime: new AgentRuntime(store, adapters, 'fixture'),
     researchCalls: () => researchCalls,
+    researchInputs,
   };
 }
 
@@ -499,29 +502,75 @@ describe('agent runtime acceptance', () => {
     const researchGate = new Promise<void>((resolve) => { releaseResearch = resolve; });
     const harness = await setupResearchRuntime('concurrent', () => researchGate);
     const startRequest = setupResearchRequest('start-concurrent', 'setup-concurrent');
+    const prewarmActivities = createActivityRecorder({ kind: 'prefetch', interviewId: 'setup-concurrent', sequence: 1 });
+    const startActivities = createActivityRecorder({ kind: 'prepare', interviewId: 'start-concurrent' });
     let prewarm: Promise<void> | undefined;
     try {
-      prewarm = harness.runtime.prewarmSetupResearch(startRequest, harness.adapters);
+      prewarm = harness.runtime.prewarmSetupResearch(startRequest, harness.adapters, prewarmActivities);
       await vi.waitFor(
         () => expect(harness.researchCalls()).toBe(1),
         { timeout: 30_000 },
       );
       let started = false;
-      const start = harness.runtime.prepare(startRequest).then((reply) => {
+      const start = harness.runtime.prepare(startRequest, startActivities).then((reply) => {
         started = true;
         return reply;
       });
       await new Promise((resolve) => setTimeout(resolve, 100));
       expect(started).toBe(false);
       expect(harness.researchCalls()).toBe(1);
-
+      await vi.waitFor(() => expect(startActivities.snapshot()).toContainEqual(expect.objectContaining({
+        name: 'interviewer/research', status: 'running',
+      })), { timeout: 30_000 });
+      expect(started).toBe(false);
       releaseResearch();
       await prewarm;
       expect((await start).questions).toHaveLength(1);
       expect(harness.researchCalls()).toBe(1);
+      expect(startActivities.snapshot()).toContainEqual(expect.objectContaining({
+        name: 'interviewer/research', status: 'completed',
+      }));
     } finally {
       releaseResearch();
       await prewarm?.catch(() => {});
+      await rm(harness.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('researches packet links and explored pages and reruns when an explored page changes', async () => {
+    const harness = await setupResearchRuntime('explored');
+    const explored = {
+      id: 'explored-1',
+      kind: 'employer_public' as const,
+      title: 'PM-T Interview Prep',
+      locator: 'https://atoz.amazon.work/pmt-prep',
+      url: 'https://atoz.amazon.work/pmt-prep',
+      text: 'Prepare two stories for each leadership principle.',
+      contentHash: 'a'.repeat(64),
+    };
+    const base = {
+      ...setupResearchRequest('start-explored', 'setup-explored'),
+      privateExcerpts: [{
+        id: 'packet-1', label: 'Invite', locator: 'Invite', text: 'Job: https://amazon.jobs/en/jobs/123 today.',
+      }],
+      exploredSources: [explored],
+    };
+    try {
+      await harness.runtime.prewarmSetupResearch(base, harness.adapters);
+      expect(JSON.parse(harness.researchInputs[0]).publicLinks).toEqual([
+        'https://careers.example.com/role',
+        'https://atoz.amazon.work/pmt-prep',
+        'https://amazon.jobs/en/jobs/123',
+      ]);
+      await harness.runtime.prewarmSetupResearch(base, harness.adapters);
+      expect(harness.researchCalls()).toBe(1);
+
+      await harness.runtime.prepare({
+        ...base,
+        exploredSources: [{ ...explored, text: 'Updated prep.', contentHash: 'b'.repeat(64) }],
+      });
+      expect(harness.researchCalls()).toBe(2);
+    } finally {
       await rm(harness.root, { recursive: true, force: true });
     }
   }, 60_000);

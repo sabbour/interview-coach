@@ -547,4 +547,52 @@ describe('research browser panel lifecycle', () => {
     await expect(current.interact({ kind: 'snapshot' }, 100))
       .resolves.toMatchObject({ text: 'Current role details' });
   });
+
+  it('keeps one browser per Setup conversation and captures only pages the user acts on', async () => {
+    onLoad = loadPage;
+    snapshot.mockResolvedValue({ url: startUrl, text: 'Role details', title: 'Role', truncated: false });
+    const explored = vi.fn();
+    host.onExplore = explored;
+    const setup = host.forSetup('conv-1')!;
+    await fetchPublicWebPage(startUrl, {}, { readBrowserPage: setup.read });
+    expect(host.forSetup('conv-1')).toBe(setup);
+    expect(childViews.size).toBe(1);
+
+    contents.emit('did-navigate-in-page', {}, startUrl, true);
+    await new Promise((resolve) => setTimeout(resolve, 1_400));
+    expect(explored).not.toHaveBeenCalled();
+
+    snapshot.mockResolvedValue({ url: startUrl, text: 'Prep details', title: 'PM-T Interview Prep', truncated: false });
+    contents.emit('input-event', {}, { type: 'mouseUp' });
+    await vi.waitFor(() => expect(explored).toHaveBeenCalledWith('conv-1', expect.objectContaining({
+      url: startUrl, title: 'PM-T Interview Prep', text: 'Prep details',
+    })), { timeout: 3_000 });
+
+    let page = { url: startUrl, text: 'Prep details', refs: [{ ref: 'agent-1', label: 'Next' }] };
+    snapshot.mockImplementation(async (code: string) => {
+      const action = JSON.parse(code.match(/const action = (.+);/)![1]);
+      if (action.kind === 'click') {
+        page = { ...page, text: 'Agent page' };
+        contents.emit('did-navigate-in-page', {}, startUrl, true);
+        return true;
+      }
+      return { ...page, title: 'Prep', truncated: false };
+    });
+    contents.emit('did-navigate-in-page', {}, startUrl, true);
+    await new Promise((resolve) => setTimeout(resolve, 1_400));
+    contents.emit('input-event', {}, { type: 'mouseUp' });
+    await expect(setup.interact({ kind: 'click', target: 'agent-1' }, 200)).resolves.toMatchObject({ text: 'Agent page' });
+    await new Promise((resolve) => setTimeout(resolve, 1_400));
+    expect(explored).toHaveBeenCalledOnce();
+
+    contents.emit('input-event', {}, { type: 'keyUp' });
+    await vi.waitFor(() => expect(explored).toHaveBeenLastCalledWith('conv-1', expect.objectContaining({
+      text: 'Agent page',
+    })), { timeout: 3_000 });
+    expect(explored).toHaveBeenCalledTimes(2);
+
+    expect(host.forSetup('conv-2')).not.toBe(setup);
+    expect(childViews.size).toBe(0);
+    await expect(setup.interact({ kind: 'snapshot' }, 100)).rejects.toMatchObject({ code: 'browser_unavailable' });
+  });
 });

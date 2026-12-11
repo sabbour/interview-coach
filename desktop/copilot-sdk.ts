@@ -2463,7 +2463,10 @@ export type CopilotSdkRuntimeOptions = {
   resourcesPath?: string;
   setupFailureLog?: (entry: FoundrySetupFailure) => void;
   readBrowserPage?: import('./web-fetch').BrowserPageReader;
-  getBrowser?: (operation: 'setup' | 'research') => Pick<EmbeddedResearchBrowser, 'read' | 'interact'> | undefined;
+  getBrowser?: (
+    operation: 'setup' | 'research',
+    conversationId?: string,
+  ) => Pick<EmbeddedResearchBrowser, 'read' | 'interact'> | undefined;
 };
 
 export type CopilotSetupTurnInput = {
@@ -2490,6 +2493,11 @@ export type CopilotAdapterOptions = {
   activities?: ActivityRecorder;
   privateExcerpts?: readonly PrivateExcerpt[];
   searchContext?: { company: string; role: string; interviewType: string };
+  // Setup conversation that owns the research browser view.
+  conversationId?: string;
+  // Pages the user explored in the Setup browser. Research cites them without a new fetch.
+  exploredSources?: readonly SourceExcerpt[];
+  onSource?: (url: string, read: boolean) => void;
   decider?: {
     scopeId: string;
     endpoint: string;
@@ -3169,6 +3177,7 @@ export class CopilotSdkRuntime {
       '- A `plan` reply must set non-empty `role` (up to 200 characters) and `interviewType` (up to 80 characters).',
       '- A `plan` reply must also set `choices` to `[]` and `optional` to `false`.',
       '- In a `plan` message, confirm only the company, role, and interview stage. Tell the user to start practice or change the stage.',
+      '- Set `company` to the target company when the user or a packet names it.',
       '- Never reveal future questions, scenarios, rubric areas, competencies, or focus topics.',
       '- Write a short reply in plain English. Skip praise, filler, and needless caveats.',
       'Do not start practice yourself. Apply later user changes directly.',
@@ -3243,13 +3252,12 @@ export class CopilotSdkRuntime {
   }
 
   async runSetupTurn(input: CopilotSetupTurnInput): Promise<CopilotSetupTurnOutput> {
-    const browser = this.options.getBrowser?.('setup');
     const convKey = input.conversationId?.trim();
-    if (!convKey) return this.executeSetupTurn(input, browser);
+    if (!convKey) return this.executeSetupTurn(input);
     const epoch = this.setupEpochs.get(convKey) ?? 0;
     this.setupEpochs.set(convKey, epoch);
     const previous = this.setupLocks.get(convKey) ?? Promise.resolve();
-    const current = previous.catch(() => {}).then(() => this.executeSetupTurn(input, browser, epoch));
+    const current = previous.catch(() => {}).then(() => this.executeSetupTurn(input, epoch));
     const tracked = current.then(() => {}, () => {});
     this.setupLocks.set(convKey, tracked);
     try {
@@ -3270,7 +3278,6 @@ export class CopilotSdkRuntime {
 
   private async executeSetupTurn(
     input: CopilotSetupTurnInput,
-    browser: ReturnType<NonNullable<CopilotSdkRuntimeOptions['getBrowser']>>,
     setupEpoch?: number,
   ): Promise<CopilotSetupTurnOutput> {
     const conversationId = input.conversationId?.trim() || undefined;
@@ -3325,12 +3332,13 @@ export class CopilotSdkRuntime {
       && entry.committedMessages.every((msg, idx) =>
         sanitizedMessages[idx]?.role === msg.role && sanitizedMessages[idx]?.text === msg.text),
     );
-    const rawUserUrls = extractSetupUrls(
-      isIncrementalContinuation ? input.messages.slice(-1) : input.messages,
-      10,
-    ).slice(-3);
+    const packetUrls = extractSetupUrls(packets.map(({ text }) => ({ role: 'user' as const, text })), 10);
+    const rawUserUrls = [...new Set([
+      ...(isIncrementalContinuation ? [] : packetUrls),
+      ...extractSetupUrls(isIncrementalContinuation ? input.messages.slice(-1) : input.messages, 10),
+    ])].slice(-3);
     const candidateSourceUrls = new Map<string, string>();
-    for (const rawUrl of extractSetupUrls(input.messages, 10)) {
+    for (const rawUrl of [...packetUrls, ...extractSetupUrls(input.messages, 10)]) {
       const displayUrl = sanitizeUrlForPrompt(rawUrl);
       const key = publicWebUrlKey(displayUrl);
       if (key) candidateSourceUrls.set(key, displayUrl);
@@ -3488,6 +3496,10 @@ export class CopilotSdkRuntime {
     };
     this.requestHandler.registerSession(sessionId, sessionCtx);
 
+    let setupBrowser: ReturnType<NonNullable<CopilotSdkRuntimeOptions['getBrowser']>> | null | undefined;
+    // The browser opens on the first browser tool call, not when the turn starts.
+    const browserFor = () => setupBrowser ??= this.options.getBrowser?.('setup', conversationId) ?? null;
+    const fallbackRead = this.options.readBrowserPage;
     const turnState: SetupTurnHookState = {
       packets,
       searchTracker: {
@@ -3495,8 +3507,8 @@ export class CopilotSdkRuntime {
         deployment: input.deployment,
         apiKey: input.apiKey,
         fetch: input.fetch,
-        browser,
-        readBrowserPage: browser?.read ?? this.options.readBrowserPage,
+        get browser() { return browserFor() ?? undefined; },
+        get readBrowserPage() { return browserFor()?.read ?? fallbackRead; },
         callCount: 0,
         maxCalls: SETUP_WEB_SEARCH_CALLS,
         lastUrlCount: 0,
@@ -3729,7 +3741,6 @@ export class CopilotSdkRuntime {
     request: ToolResearchRequest,
     options: CopilotAdapterOptions,
     deadlineMs = OPERATION_DEADLINES.research,
-    browser = this.options.getBrowser?.('research') ?? null,
   ) {
     normalizeFoundryEndpoint(options.endpoint);
     if (!options.deployment.trim() || options.deployment.length > 128) {
@@ -3759,15 +3770,19 @@ export class CopilotSdkRuntime {
       .map(sanitizeHttpsUrl)
       .filter((url): url is string => Boolean(url))
       .map(sanitizeUrlForPrompt);
+    let browser: ReturnType<NonNullable<CopilotSdkRuntimeOptions['getBrowser']>> | null | undefined;
+    // The browser opens on the first browser tool call, not when research starts.
+    const browserFor = () => browser ??= this.options.getBrowser?.('research', options.conversationId) ?? null;
+    const fallbackRead = this.options.readBrowserPage;
     const searchTracker: WebSearchTracker = {
       endpoint: options.endpoint,
       deployment: options.deployment,
       apiKey: options.apiKey,
       fetch: options.fetch,
-      browser: browser ?? undefined,
-      readBrowserPage: browser?.read ?? this.options.readBrowserPage,
+      get browser() { return browserFor() ?? undefined; },
+      get readBrowserPage() { return browserFor()?.read ?? fallbackRead; },
       // Each returned excerpt must fit the public evidence budget even after a full turn of actions.
-      browserTextLimit: browser ? Math.floor(MAX_TOTAL_CHARACTERS / MAX_BROWSER_ACTIONS) : undefined,
+      browserTextLimit: this.options.getBrowser ? Math.floor(MAX_TOTAL_CHARACTERS / MAX_BROWSER_ACTIONS) : undefined,
       callCount: 0,
       maxCalls: RESEARCH_WEB_SEARCH_CALLS,
       lastUrlCount: 0,
@@ -3782,6 +3797,17 @@ export class CopilotSdkRuntime {
       warnings: [],
       typedFailures: [],
     };
+    const exploredByUrl = new Map((options.exploredSources ?? [])
+      .map((source) => [publicWebUrlKey(source.url ?? source.locator), source] as const));
+    for (const [url, id] of searchTracker.sourceIdsByUrl) {
+      const key = publicWebUrlKey(url);
+      const source = key ? exploredByUrl.get(key) : undefined;
+      if (!source) continue;
+      const text = source.text.slice(0, searchTracker.browserTextLimit ?? MAX_EXCERPT_CHARACTERS);
+      searchTracker.sources.set(id, {
+        ...source, id, text, contentHash: createHash('sha256').update(text).digest('hex'),
+      });
+    }
     for (const analysis of packetAnalyses) {
       if (['failed', 'timed_out', 'limit', 'partial'].includes(analysis.status)) {
         addWarning(searchTracker, {
@@ -3809,7 +3835,10 @@ export class CopilotSdkRuntime {
     let packetDirectory: string | undefined;
     const tools: Tool<any>[] = [
       createWebSearchTool(searchTracker),
-      ...createBrowserTools(() => createWebFetchContext(searchTracker)),
+      ...createBrowserTools(() => createWebFetchContext(searchTracker, {
+        onRead: (url) => options.onSource?.(url, true),
+        onFailure: (url) => options.onSource?.(url, false),
+      })),
       defineTool('submit_role_brief', {
       description: 'Submit the research RoleBrief JSON object after you read the available sources.',
       skipPermission: true,
@@ -3865,6 +3894,7 @@ export class CopilotSdkRuntime {
       '- Derive competencies from stage_prep focus areas, then official stage guidance, then target_role responsibilities. Never derive them from candidate_experience. Preserve expected questions and cases as sourced findings, not your own recommendations.',
       '- If the schema includes employerClaims[].stageGuidance, set it to true only for guidance published by the target company for this round. Leave generic search results, third-party advice, and guidance for another round unmarked.',
       '- Open only `web_search` URLs or supplied `publicLinks`. Use browser refs to explore the current page; cite the sourceId returned with the updated text.',
+      '- A `publicLinks` entry with `text` is a page the user read in Setup. Cite its sourceId without a new fetch.',
       '- Use `web_fetch` errors to select another result or refine a remaining search. Respect HTTP 403 and do not retry or bypass it; move on after 404, DNS failures, or timeouts.',
       '- Cite only public sources returned by web tools. When no public sources are available, set `employerClaims` and `frameworkClaims` to `[]` and record explicit unanswered questions in `gaps`.',
       '- Finish by calling `submit_role_brief` with the complete RoleBrief object.',
@@ -3906,7 +3936,14 @@ export class CopilotSdkRuntime {
       const promptInput = {
         publicContext: request.publicContext,
         stage: request.interviewType,
-        publicLinks: promptPublicLinks.map((url, index) => ({ sourceId: `link-${index + 1}`, url })),
+        publicLinks: promptPublicLinks.map((url, index) => {
+          const explored = searchTracker.sources.get(`link-${index + 1}`);
+          return {
+            sourceId: `link-${index + 1}`,
+            url,
+            ...(explored ? { title: explored.title, text: explored.text } : {}),
+          };
+        }),
         packetFindings: packetPromptFindings(packetAnalyses),
         evidenceRevision: request.evidenceRevision,
       };
@@ -4302,7 +4339,6 @@ export class CopilotSdkRuntime {
   }
 
   createAgentAdapters(options: CopilotAdapterOptions): AgentAdapters {
-    const browser = this.options.getBrowser?.('research') ?? null;
     const stableOptions: CopilotAdapterOptions = {
       ...options,
       ...(options.searchContext
@@ -4314,7 +4350,7 @@ export class CopilotSdkRuntime {
     const researchWithTools: ToolResearchAdapter = {
       research: (request) => this.retryProviderOperation(
         'research',
-        (deadlineMs) => this.runResearchWithTools(request, stableOptions, deadlineMs, browser),
+        (deadlineMs) => this.runResearchWithTools(request, stableOptions, deadlineMs),
       ),
     };
     const responses: AgentAdapters['responses'] = {

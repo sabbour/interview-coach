@@ -127,6 +127,7 @@ import {
   type SetupExcerpt,
   type SetupMessage as ProviderSetupMessage,
   type SetupReply,
+  type SetupResearchUpdate,
   type SetupSourceSummary,
 } from '../desktop/setup-chat';
 import {
@@ -270,6 +271,13 @@ function nextUnansweredIndex(item: InterviewSession) {
     (question, index) => index >= item.currentIndex && !item.answers[question.id],
   );
   return nextIndex < 0 ? item.currentIndex : nextIndex;
+}
+
+function setupResearchLabel(update: SetupResearchUpdate) {
+  if (update.status === 'running') return 'Researching role\u2026';
+  if (update.status === 'failed') return 'Research failed. Start practice runs it again.';
+  const count = update.readUrls.length;
+  return `Research captured ${count} source${count === 1 ? '' : 's'}.`;
 }
 
 function urlsFromText(value: string) {
@@ -449,6 +457,7 @@ function App() {
   >(null);
   const [activitySteps, setActivitySteps] = useState<ActivityStep[]>([]);
   const [researchBrowserStatus, setResearchBrowserStatus] = useState<ResearchBrowserStatus | null>(null);
+  const [setupResearch, setSetupResearch] = useState<SetupResearchUpdate | null>(null);
   const setupChatGeneration = useRef(0);
   const setupConversationIdRef = useRef<string>(crypto.randomUUID());
   const setupChatPendingRef = useRef(false);
@@ -680,6 +689,14 @@ function App() {
     });
   }, []);
 
+  useEffect(() => {
+    const interview = window.interviewCoach?.interview;
+    if (!interview?.onSetupResearch) return;
+    return interview.onSetupResearch((update) => {
+      if (update.conversationId === setupConversationIdRef.current) setSetupResearch(update);
+    });
+  }, []);
+
   const isSetupScreen = screen === 'setup';
   useEffect(() => {
     if (!isSetupScreen) setResearchBrowserStatus(null);
@@ -765,6 +782,14 @@ function App() {
       step.target,
       { kind: 'prepare', interviewId: prepareInterviewId },
     ));
+  const setupResearchSteps = setupResearch === null
+    ? []
+    : activitySteps.filter(({ target }) => target.kind === 'prefetch'
+      && target.interviewId === setupResearch.conversationId);
+  const latestSetupPlanIndex = setupMessages.reduce(
+    (found, message, index) => (message.role === 'assistant' && message.planRole ? index : found),
+    -1,
+  );
   const unsentPackets = packet.filter((item) => !item.id || !sentPacketIds.includes(item.id));
   const submittedPackets = packet.filter((item) => Boolean(item.id && sentPacketIds.includes(item.id)));
   const packetExtracting = packetExtractingCount > 0;
@@ -2739,6 +2764,7 @@ function App() {
       advanceSetupEpoch(setupChatGeneration);
       setupConversationIdRef.current = crypto.randomUUID();
       setupCompanyRef.current = null;
+      setSetupResearch(null);
       setSetupMessages([]);
       setSetupReply(null);
       setSetupChatFailed(false);
@@ -2784,7 +2810,8 @@ function App() {
       const userText = wireMessages.filter((message) => message.role === 'user')
         .map((message) => message.text).join('\n');
       const urls = urlsFromText(userText);
-      const company = companyFromText(userText, '', urls);
+      const textCompany = companyFromText(userText, '', urls);
+      const company = textCompany !== 'Not specified' ? textCompany : setupCompanyRef.current ?? textCompany;
       setupCompanyRef.current = company;
       const { excerpts, packetSources } = await buildPacketExcerpts(activePackets);
       if (generation !== setupChatGeneration.current) return;
@@ -2806,6 +2833,7 @@ function App() {
         return;
       }
       const finalPacketSources = finalizePacketSources(packetSources, reply.sources?.packetStatuses);
+      if (reply.company) setupCompanyRef.current = reply.company;
       setSetupActivityTarget(null);
       setSetupReply(reply);
       setSetupMessages([...turns, {
@@ -2844,6 +2872,7 @@ function App() {
     const isCurrentClear = () => isCurrentSetupEpoch(setupChatGeneration, generation);
     setupConversationIdRef.current = crypto.randomUUID();
     setupCompanyRef.current = null;
+    setSetupResearch(null);
     const startingInterviewId = startingInterviewIdRef.current;
     startingInterviewIdRef.current = null;
     setupStartOwnerRef.current = null;
@@ -4424,6 +4453,26 @@ function App() {
                         </div>
                       )}
                       <SetupSourceSummaryRows sources={message.sources} packets={message.packetSources} />
+                      {index === latestSetupPlanIndex && setupResearch && (
+                        <div className="setup-research">
+                          <p className="setup-chat-wait" role="status">
+                            {setupResearchLabel(setupResearch)}
+                          </p>
+                          <ActivityTrace label="Setup research" steps={setupResearchSteps} />
+                          {(setupResearch.readUrls.length > 0 || setupResearch.unreadableUrls.length > 0) && (
+                            <div className="setup-sources" aria-label="Sources read">
+                              {setupResearch.readUrls.map((url) => (
+                                <span className="setup-source" key={`read-${url}`}>Read: {url}</span>
+                              ))}
+                              {setupResearch.unreadableUrls.map((url) => (
+                                <span className="setup-source setup-source--unreadable" key={`unreadable-${url}`}>
+                                  Cannot read: {url}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
                       {inlineSetupActions
                         && index === setupMessages.length - 1
                         && message.role === 'assistant'

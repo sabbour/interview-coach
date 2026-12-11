@@ -144,6 +144,7 @@ export type ActivityRecorder = {
     options?: ActivityRunOptions<T>,
   ) => Promise<T>;
   snapshot: () => readonly ActivityStep[];
+  subscribe?: (listener: (step: ActivityStep) => void) => () => void;
 };
 
 export function createActivityRecorder(
@@ -152,6 +153,11 @@ export function createActivityRecorder(
 ): ActivityRecorder {
   const scopeId = randomUUID();
   const steps: ActivityStep[] = [];
+  const listeners = new Set<(step: ActivityStep) => void>();
+  const send = (step: ActivityStep) => {
+    emit?.(step);
+    for (const listener of listeners) listener(step);
+  };
   let seq = 0;
 
   const start = (category: ActivityCategory, name: ActivityName, meta: ActivityMeta | null = null) => {
@@ -173,13 +179,13 @@ export function createActivityRecorder(
       meta: safeActivityMeta(target, name, meta),
     };
     const index = steps.push(step) - 1;
-    emit?.(step);
+    send(step);
     let active = true;
     const update = (nextMeta: ActivityMeta | null) => {
       if (!active) throw new Error('Activity step is already complete.');
       const updated = { ...step, meta: safeActivityMeta(target, name, nextMeta) };
       steps[index] = updated;
-      emit?.(updated);
+      send(updated);
       return updated;
     };
     const finish = (status: 'completed' | 'failed', finalMeta: ActivityMeta | null) => {
@@ -192,7 +198,7 @@ export function createActivityRecorder(
         meta: safeActivityMeta(target, name, finalMeta),
       };
       steps[index] = completed;
-      emit?.(completed);
+      send(completed);
       return completed;
     };
     return {
@@ -228,6 +234,10 @@ export function createActivityRecorder(
     run,
     snapshot: () => steps.slice(-MAX_SNAPSHOT_STEPS)
       .map((step) => ({ ...step, target: { ...step.target }, meta: step.meta && { ...step.meta } })),
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
   };
 }
 

@@ -63,7 +63,6 @@ import {
   assertSpeechSynthesizeRequest,
   assertSubmitTurnRequest,
   SUBMIT_TURN_FAILED_MESSAGE,
-  type PrepareRequest,
   type ProbeReply,
   type ProviderSettings,
   type SpeechSettings,
@@ -82,6 +81,7 @@ import {
   AgentRuntime,
   PRESENTATION_PROBE_DEADLINE_MS,
   type CoachOperationDiagnostic,
+  type PrepareRequest,
 } from './agent-runtime';
 import { createFixtureAgentAdapters } from './fixture-responses';
 import { CopilotSdkRuntime } from './copilot-sdk';
@@ -97,6 +97,8 @@ import {
   assertSetupReply,
   assertSetupRequest,
   assertSetupResult,
+  sanitizeSetupUrlDisplay,
+  type SetupResearchUpdate,
 } from './setup-chat';
 import { createActivityRecorder, runDeciderActivity, type ActivityTarget } from './activity';
 import { replyWithValidActivities, submitTurnFailureReason, validSubmitTurnReply } from './ipc-replies';
@@ -114,7 +116,7 @@ import {
   testSpeechConnection,
 } from './provider-connections';
 import { WindowsCredentialSecretStore, type SecretStore } from './secret-store';
-import { AgentAdapterError, type AgentAdapters } from '@agent-core';
+import { AgentAdapterError, type AgentAdapters, type SourceExcerpt } from '@agent-core';
 import {
   FoundryLocalSpeechClient,
   type FoundryLocalWorkerProcess,
@@ -238,6 +240,14 @@ const smokeSpeechRequests: {
 const activeConnectionSecrets = new Map<string, ActiveConnectionSecrets>();
 const decisionCoverageCache = createDecisionCoverageCache();
 const turnActivityRecorders = new Map<string, ReturnType<typeof createActivityRecorder>>();
+// Live Setup research per conversation: status, source URLs, and pages the user explored.
+const setupResearchState = new Map<string, {
+  status: SetupResearchUpdate['status'];
+  run?: symbol;
+  read: Set<string>;
+  unreadable: Set<string>;
+  explored: Map<string, { title: string; text: string; truncated: boolean }>;
+}>();
 const smokePrefetches: {
   afterQuestionId: string;
   sequence: number;
@@ -465,6 +475,47 @@ function createActivities(target: ActivityTarget) {
   });
 }
 
+function setupResearchFor(conversationId: string) {
+  let state = setupResearchState.get(conversationId);
+  if (!state) {
+    state = { status: 'completed', read: new Set(), unreadable: new Set(), explored: new Map() };
+    setupResearchState.set(conversationId, state);
+  }
+  return state;
+}
+
+function sendSetupResearch(conversationId: string) {
+  const state = setupResearchState.get(conversationId);
+  if (!state || !mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+  const labels = (urls: Set<string>) => [...new Set([...urls]
+    .map((url) => sanitizeSetupUrlDisplay(url))
+    .filter((label) => !/[?#@]/.test(label)))].slice(-10);
+  const update: SetupResearchUpdate = {
+    conversationId,
+    status: state.status,
+    readUrls: labels(state.read),
+    unreadableUrls: labels(state.unreadable),
+  };
+  mainWindow.webContents.send('setup.research', update);
+}
+
+function exploredSourcesFor(conversationId: string | undefined): SourceExcerpt[] {
+  const explored = conversationId ? setupResearchState.get(conversationId)?.explored : undefined;
+  return [...explored ?? []].map(([url, page], index) => {
+    const text = page.text.slice(0, 12_000);
+    return {
+      id: `explored-${index + 1}`,
+      kind: 'employer_public',
+      title: page.title || new URL(url).hostname,
+      locator: url,
+      url,
+      text,
+      contentHash: createHash('sha256').update(text).digest('hex'),
+      partial: page.truncated || text.length < page.text.length,
+    };
+  });
+}
+
 function activitiesForTurn(interviewId: string, turnId: string) {
   const key = `${interviewId}:${turnId}`;
   let activities = turnActivityRecorders.get(key);
@@ -595,6 +646,7 @@ function registerIpcHandlers() {
     }
     await agentRuntimeReady;
     agentRuntime.clearSetupResearch(request.conversationId);
+    setupResearchState.delete(request.conversationId);
     await copilotSdkRuntime?.clearSetupConversation(request.conversationId);
     const reply = { cleared: true as const };
     assertClearSetupReply(reply);
@@ -670,8 +722,10 @@ function registerIpcHandlers() {
         fetch: smokeFetch,
       });
       assertSetupReply(reply);
+      const company = reply.company?.trim() || request.company?.trim() || 'Not specified';
       if (!smokeMode && !setupSignal?.aborted
         && request.conversationId && reply.kind === 'plan' && reply.role.trim()) {
+        const conversationId = request.conversationId;
         const userText = request.messages
           .filter(({ role }) => role === 'user')
           .map(({ text }) => text)
@@ -686,10 +740,10 @@ function registerIpcHandlers() {
           ...(excerpt.extractionReason ? { extractionReason: excerpt.extractionReason } : {}),
         }));
         const researchRequest: PrepareRequest = {
-          interviewId: request.conversationId,
-          setupConversationId: request.conversationId,
+          interviewId: conversationId,
+          setupConversationId: conversationId,
           publicContext: {
-            company: request.company ?? 'Not specified',
+            company,
             role: reply.role,
           },
           interviewType: reply.interviewType,
@@ -697,32 +751,56 @@ function registerIpcHandlers() {
           questionCount: 1,
           publicLinks: extractSetupUrls(request.messages).map((url) => ({ url })),
           privateExcerpts,
+          exploredSources: exploredSourcesFor(conversationId),
           providerSettings: {
             ...defaultProviderSettings,
             responsesEndpoint: request.endpoint,
             responsesDeployment: request.deployment,
           },
         };
-        const prefetchActivities = createActivityRecorder({
-          kind: 'prefetch', interviewId: request.conversationId, sequence: userTurnCount,
+        const prefetchActivities = createActivities({
+          kind: 'prefetch', interviewId: conversationId, sequence: userTurnCount,
         });
+        const research = setupResearchFor(conversationId);
+        const run = Symbol();
+        research.run = run;
+        research.status = 'running';
+        sendSetupResearch(conversationId);
         const researchAdapters = copilotSdkRuntime.createAgentAdapters({
           endpoint: request.endpoint,
           deployment: request.deployment,
           apiKey,
           activities: prefetchActivities,
           privateExcerpts,
+          conversationId,
+          exploredSources: researchRequest.exploredSources,
+          onSource: (url, read) => {
+            if (read) {
+              research.read.add(url);
+              research.unreadable.delete(url);
+            } else if (!research.read.has(url)) {
+              research.unreadable.add(url);
+            }
+            sendSetupResearch(conversationId);
+          },
           searchContext: {
             company: researchRequest.publicContext.company,
             role: researchRequest.publicContext.role,
             interviewType: researchRequest.interviewType,
           },
         });
+        const settle = (status: SetupResearchUpdate['status']) => {
+          if (research.run !== run) return;
+          research.status = status;
+          sendSetupResearch(conversationId);
+        };
         void agentRuntime.prewarmSetupResearch(researchRequest, researchAdapters, prefetchActivities, setupSignal)
-          .catch(() => {});
+          .then(() => settle('completed'), () => settle('failed'));
       }
+      const { company: _replyCompany, ...replyFields } = reply;
       const result = {
-        ...reply,
+        ...replyFields,
+        ...(company !== 'Not specified' ? { company } : {}),
         activities: activities.snapshot(),
         ...(sources ? { sources } : {}),
       };
@@ -755,10 +833,14 @@ function registerIpcHandlers() {
       captured = await captureInterviewSecrets(request.providerSettings, connectionKeys);
       if (setupSignal?.aborted) throw new Error('Setup closed.');
       activeConnectionSecrets.set(request.interviewId, captured);
-      const reply = await agentRuntime.prepare(request, activities);
+      const reply = await agentRuntime.prepare({
+        ...request,
+        exploredSources: exploredSourcesFor(request.setupConversationId),
+      }, activities);
       assertPrepareReply(reply, request);
       if (request.setupConversationId) {
         agentRuntime.clearSetupResearch(request.setupConversationId);
+        setupResearchState.delete(request.setupConversationId);
       }
       if (!request.restore && !setupSignal?.aborted) {
         await copilotSdkRuntime?.clearSetupConversations();
@@ -2662,7 +2744,7 @@ async function initializeAgentRuntime() {
     packaged: app.isPackaged,
     resourcesPath: process.resourcesPath,
     setupFailureLog,
-    getBrowser: () => researchBrowser?.forSetup(),
+    getBrowser: (_operation, conversationId) => researchBrowser?.forSetup(conversationId),
   });
   if ((smokeMode && !verificationScreenshotsMode) || foundrySmokeMode) {
     await copilotSdkRuntime.warmup();
@@ -2685,6 +2767,8 @@ async function initializeAgentRuntime() {
           apiKey: captured?.key ?? (foundrySmokeMode ? process.env.INTERVIEW_COACH_FOUNDRY_API_KEY ?? '' : ''),
           activities,
           privateExcerpts: request.privateExcerpts,
+          conversationId: request.setupConversationId,
+          exploredSources: request.exploredSources,
           searchContext: {
             company: request.publicContext.company,
             role: request.publicContext.role,
@@ -2863,6 +2947,15 @@ async function createWindow() {
     },
   });
   researchBrowser = new EmbeddedResearchBrowser(mainWindow);
+  researchBrowser.onExplore = (conversationId, page) => {
+    const research = setupResearchFor(conversationId);
+    research.explored.delete(page.url);
+    research.explored.set(page.url, { title: page.title, text: page.text, truncated: page.truncated });
+    if (research.explored.size > 10) research.explored.delete(research.explored.keys().next().value!);
+    research.read.add(page.url);
+    research.unreadable.delete(page.url);
+    sendSetupResearch(conversationId);
+  };
 
   const contents = mainWindow.webContents;
   const readyToShow = new Promise<void>((resolve) => {

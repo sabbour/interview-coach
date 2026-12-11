@@ -1,4 +1,4 @@
-import type { SetupRequest, SetupResult } from './setup-chat';
+import type { SetupRequest, SetupResearchUpdate, SetupResult } from './setup-chat';
 import type { ActivityMeta, ActivityStep } from './activity';
 import type {
   ResearchBrowserBounds,
@@ -414,6 +414,7 @@ export type InterviewCoachAPI = {
   };
   interview: {
     setup: (request: SetupRequest) => Promise<SetupResult>;
+    onSetupResearch: (listener: (update: SetupResearchUpdate) => void) => () => void;
     clearSetup: (request: ClearSetupRequest) => Promise<ClearSetupReply>;
     extractPacket: (request: PacketExtractRequest) => Promise<PacketExtractReply>;
     prepare: (request: PrepareRequest) => Promise<PrepareReply>;
