@@ -317,7 +317,8 @@ button:disabled {
 
 .setup-screen--research {
   width: 100%;
-  grid-template-columns: minmax(0, 720px) minmax(340px, 430px);
+  grid-template-columns: minmax(0, 720px) var(--research-browser-width);
+  overflow-x: clip;
   justify-content: center;
   align-items: stretch;
   gap: 28px;
@@ -1254,18 +1255,23 @@ button:disabled {
   height: 100%;
   min-height: 0;
   overflow: hidden;
-  grid-template-columns: minmax(0, 1.75fr) minmax(340px, 0.9fr);
+  grid-template-columns: minmax(0, 1.2fr) minmax(300px, 0.85fr) minmax(340px, 1fr);
 }
 
-.call-screen--research {
-  grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.82fr) minmax(340px, 0.9fr);
+:root {
+  --research-browser-viewport-width: 412px;
+  --research-browser-viewport-height: 800px;
+  --research-browser-header-height: 82px;
+  --research-browser-width: calc(var(--research-browser-viewport-width) + 2px);
 }
 
+/* Fixed size on every state. The native page view is placed over the viewport at 412x800. */
 .research-browser {
   display: flex;
-  min-width: 0;
-  min-height: 360px;
-  height: 100%;
+  width: var(--research-browser-width);
+  height: calc(var(--research-browser-header-height) + var(--research-browser-viewport-height) + 2px);
+  flex: none;
+  align-self: start;
   flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--line-strong);
@@ -1276,7 +1282,9 @@ button:disabled {
 
 .research-browser__header {
   display: flex;
-  min-height: 82px;
+  height: var(--research-browser-header-height);
+  flex: none;
+  overflow: hidden;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
@@ -1325,25 +1333,14 @@ button:disabled {
 
 .research-browser__viewport {
   position: relative;
-  min-height: 280px;
-  flex: 1;
+  width: var(--research-browser-viewport-width);
+  height: var(--research-browser-viewport-height);
+  flex: none;
   overflow: hidden;
   background: var(--workspace);
 }
 
-.research-browser__message {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  align-content: center;
-  justify-items: center;
-  padding: 24px;
-  color: var(--muted);
-  line-height: 1.5;
-  text-align: center;
-}
-
-.research-browser__message--error {
+.research-browser__state--error {
   color: var(--danger);
 }
 
@@ -1507,7 +1504,19 @@ button:disabled {
   background: var(--surface);
 }
 
-.answer-pane .activity-trace {
+.guide-pane {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 34px 24px;
+  border-left: 1px solid var(--divider);
+  background: var(--surface);
+}
+
+.answer-pane .activity-trace,
+.guide-pane .activity-trace {
   --activity-surface: var(--surface);
   margin: 18px 0;
 }
@@ -1822,12 +1831,31 @@ button:disabled {
 .coach-approach {
   display: flex;
   grid-column: 1 / -1;
+  flex-wrap: wrap;
   justify-content: flex-end;
+  gap: 8px;
 }
 
 .coach-approach button {
   flex: 0 0 auto;
   white-space: nowrap;
+}
+
+.coach-approach-text {
+  grid-column: 1 / -1;
+  padding: 12px 14px;
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  background: var(--field);
+  line-height: 1.45;
+}
+
+.coach-approach-text[hidden] {
+  display: none;
+}
+
+.coach-approach-text p {
+  margin: 0;
 }
 
 .coach-audio-note {
@@ -2992,23 +3020,34 @@ button:disabled {
 
 @media (max-width: 1100px) {
   .setup-screen--research {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     align-items: start;
   }
 
-  .call-screen--research {
-    height: auto;
-    min-height: 100%;
-    overflow: visible;
-    grid-template-columns: 1fr;
+  .setup-screen--research .research-browser {
+    justify-self: center;
   }
 
-  .call-screen--research .interview-stage {
-    min-height: 520px;
+  .call-screen {
+    grid-template-columns: minmax(0, 1fr) minmax(340px, 0.95fr);
+    grid-template-rows: minmax(0, 1.1fr) minmax(0, 1fr);
   }
 
-  .call-screen--research .research-browser {
-    height: min(70dvh, 620px);
+  .interview-stage {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .guide-pane {
+    grid-column: 1;
+    grid-row: 2;
+    border-top: 1px solid var(--divider);
+    border-left: 0;
+  }
+
+  .answer-pane {
+    grid-column: 2;
+    grid-row: 1 / span 2;
   }
 }
 
@@ -3254,25 +3293,28 @@ button:disabled {
     height: auto;
     min-height: 100%;
     overflow: visible;
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+  }
+
+  .interview-stage,
+  .guide-pane,
+  .answer-pane {
+    grid-column: auto;
+    grid-row: auto;
+  }
+
+  .guide-pane {
+    height: auto;
+    overflow: visible;
+    padding: 28px 20px;
   }
 
   .setup-screen--research {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     align-items: start;
     gap: 20px;
     padding: 24px 18px 56px;
-  }
-
-  .call-screen--research {
-    grid-template-columns: 1fr;
-  }
-
-  .research-browser {
-    min-height: 460px;
-    border-right: 0;
-    border-left: 0;
-    border-radius: 0;
   }
 
   .interview-stage {

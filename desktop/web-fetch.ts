@@ -207,9 +207,26 @@ export function normalizePublicWebUrl(rawUrl: string) {
   return url;
 }
 
+const UNRESERVED_ESCAPE = /^[A-Za-z0-9\-._~!$'()*,;:@]$/;
+
+function canonicalEscapes(value: string) {
+  return value.replace(/%([0-9a-f]{2})/gi, (escape, hex: string) => {
+    const char = String.fromCharCode(Number.parseInt(hex, 16));
+    return UNRESERVED_ESCAPE.test(char) ? char : `%${hex.toUpperCase()}`;
+  });
+}
+
+// Search results, citations, and model-typed URLs differ only in safe percent-encoding
+// and tracking parameters, so provenance compares this canonical form.
 export function publicWebUrlKey(rawUrl: string) {
   try {
     const url = normalizePublicWebUrl(rawUrl);
+    for (const key of [...url.searchParams.keys()]) {
+      if (/^utm_/i.test(key)) url.searchParams.delete(key);
+    }
+    if (url.search === '?') url.search = '';
+    url.pathname = canonicalEscapes(url.pathname);
+    url.search = canonicalEscapes(url.search);
     return url.href;
   } catch {
     return null;
@@ -679,8 +696,9 @@ export function createPublicWebFetchTool(
         };
       }
       const url = normalizedUrl.href;
+      const urlKey = publicWebUrlKey(url);
       const isAllowed = activeContext.allowedUrls.has(url)
-        || [...activeContext.allowedUrls].some((candidate) => publicWebUrlKey(candidate) === url);
+        || [...activeContext.allowedUrls].some((candidate) => publicWebUrlKey(candidate) === urlKey);
       if (!isAllowed) {
         activeContext.onFailure?.(displayUrl(url), 'source_not_allowed');
         return {

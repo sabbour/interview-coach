@@ -4,6 +4,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { ActivityStep } from '../desktop/activity';
+import type { ResearchBrowserStatus } from '../desktop/browser-page-reader';
 import type {
   CoachAskReply,
   CoachAskRequest,
@@ -165,7 +166,20 @@ async function startCall({
   savedAttempt = null as attempts.SavedAttempt | null,
   prefetch = undefined as InterviewCoachAPI['interview']['prefetch'] | undefined,
   openCapture = undefined as InterviewCoachAPI['speech']['openCapture'] | undefined,
+  beforeStart = undefined as ((browser: {
+    emit: (status: ResearchBrowserStatus) => void;
+    container: Element;
+  }) => Promise<void>) | undefined,
 } = {}) {
+  let browserListener: ((status: ResearchBrowserStatus) => void) | null = null;
+  const researchBrowser = {
+    onStatus: vi.fn((listener: (status: ResearchBrowserStatus) => void) => {
+      browserListener = listener;
+      return () => { browserListener = null; };
+    }),
+    setBounds: vi.fn(async () => ({ ok: true })),
+    close: vi.fn(async () => ({ ok: true })),
+  };
   const synthesized: string[] = [];
   const heldSpeech = new Map<string, Deferred<void>>();
   const coachRequests: { request: CoachAskRequest; reply: Deferred<string> }[] = [];
@@ -208,6 +222,7 @@ async function startCall({
         return () => { activityListener = null; };
       },
     },
+    researchBrowser,
     connections: { defaults: () => Promise.reject(new Error('Not used.')) },
     foundryLocal: { status: () => Promise.reject(new Error('Not used.')) },
     interview: {
@@ -274,6 +289,10 @@ async function startCall({
     await waitFor(() => Boolean(resume()), 'Resume saved interview');
     await act(async () => resume()!.click());
   } else {
+    await beforeStart?.({
+      emit: (status) => act(() => browserListener?.(status)),
+      container,
+    });
     await act(async () => container.querySelector<HTMLButtonElement>('.sample-button')!.click());
   }
 
@@ -295,6 +314,8 @@ async function startCall({
     submittedTurns,
     played: FakeAudio.played,
     coachRequests,
+    researchBrowser,
+    emitBrowserStatus: (status: ResearchBrowserStatus) => act(() => browserListener?.(status)),
     questionTitle,
     coachTurns,
     coachActivity,
@@ -844,4 +865,95 @@ it('blocks feedback and reply autoplay while explicit Hear controls play them', 
     () => call.played.filter((text) => text === FEEDBACK).length === 1,
     'explicit Hear feedback',
   );
+});
+
+it('lays out the question, answer guide, and response with Coach as three ordered columns', async () => {
+  const call = await startCall();
+  const screen = call.container.querySelector('.call-screen')!;
+  expect([...screen.children].map((child) => child.className)).toEqual([
+    'interview-stage',
+    'guide-pane',
+    'answer-pane',
+  ]);
+  const guide = screen.querySelector('.guide-pane')!;
+  expect(guide.getAttribute('aria-label')).toBe('Answer guide and approach');
+  expect(guide.querySelector('.answer-points')).not.toBeNull();
+  expect([...guide.querySelectorAll('.coach-approach button')].map((button) => button.textContent?.trim()))
+    .toEqual(['Hear approach', 'Read approach']);
+  const answer = screen.querySelector('.answer-pane')!;
+  expect(answer.getAttribute('aria-label')).toBe('Your response and Coach');
+  expect(answer.querySelector('.answer-composer #answer-draft')).not.toBeNull();
+  expect(call.container.querySelector('.research-browser')).toBeNull();
+});
+
+it('reads the approach inline without any audio request', async () => {
+  const call = await startCall();
+  const read = () => buttonNamed(call.container, 'Read approach');
+  const text = () => call.container.querySelector<HTMLElement>('#coach-approach-text')!;
+  await waitFor(() => !read().disabled, 'Read approach');
+  expect(read().type).toBe('button');
+  expect(read().getAttribute('aria-controls')).toBe(text().id);
+  expect(read().getAttribute('aria-expanded')).toBe('false');
+  expect(text().hidden).toBe(true);
+  const playedBefore = call.played.length;
+
+  await act(async () => read().click());
+  expect(read().getAttribute('aria-expanded')).toBe('true');
+  expect(text().hidden).toBe(false);
+  await waitFor(() => call.coachRequests.length === 1, 'the approach text request');
+  expect(text().textContent).toContain('Preparing approach…');
+  await act(async () => call.coachRequests[0].reply.resolve(APPROACH));
+  await waitFor(() => text().textContent?.includes(APPROACH) ?? false, 'the inline approach');
+  await settle();
+  expect(call.synthesized).not.toContain(APPROACH);
+  expect(call.played.slice(playedBefore)).toEqual([]);
+
+  await act(async () => read().click());
+  expect(read().getAttribute('aria-expanded')).toBe('false');
+  expect(text().hidden).toBe(true);
+  await act(async () => read().click());
+  expect(text().textContent).toContain(APPROACH);
+  expect(call.coachRequests).toHaveLength(1);
+});
+
+it('reads an approach the candidate already heard without asking Coach again', async () => {
+  const call = await startCall();
+  const approach = await call.askApproach();
+  await act(async () => approach.reply.resolve(APPROACH));
+  await waitFor(() => call.played.includes(APPROACH), 'approach playback');
+
+  await act(async () => buttonNamed(call.container, 'Read approach').click());
+  expect(call.container.querySelector('#coach-approach-text')?.textContent).toContain(APPROACH);
+  expect(call.coachRequests).toHaveLength(1);
+});
+
+it('removes the Setup research browser when practice starts and keeps it out of Interview', async () => {
+  const page: ResearchBrowserStatus = {
+    readId: 'read-1',
+    state: 'complete',
+    url: 'https://amazon.jobs/en/jobs/1/role',
+    title: 'Software Development Engineer',
+    progress: null,
+  };
+  let panelInSetup = false;
+  const call = await startCall({
+    beforeStart: async ({ emit, container }) => {
+      await emit({ ...page, state: 'loading', progress: 'indeterminate' });
+      await emit(page);
+      panelInSetup = container.querySelector('.setup-screen .research-browser')?.textContent
+        ?.includes('Software Development Engineer') ?? false;
+    },
+  });
+  expect(panelInSetup).toBe(true);
+  expect(call.container.querySelector('.research-browser')).toBeNull();
+  expect(call.researchBrowser.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({
+    readId: 'read-1',
+    visible: false,
+  }));
+
+  const boundsCalls = call.researchBrowser.setBounds.mock.calls.length;
+  await call.emitBrowserStatus({ ...page, readId: 'read-2', state: 'loading', progress: 'indeterminate' });
+  await settle();
+  expect(call.container.querySelector('.research-browser')).toBeNull();
+  expect(call.researchBrowser.setBounds).toHaveBeenCalledTimes(boundsCalls);
 });

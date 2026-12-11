@@ -2,7 +2,9 @@ import { EventEmitter } from 'node:events';
 import { BrowserWindow as ElectronBrowserWindow } from 'electron';
 import type { OnBeforeRequestListenerDetails, OnHeadersReceivedListenerDetails, WebRequest } from 'electron';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { EmbeddedResearchBrowser, readBrowserPage } from './browser-page-reader';
+import {
+  EmbeddedResearchBrowser, readBrowserPage, RESEARCH_BROWSER_VIEWPORT, type ResearchBrowserStatus,
+} from './browser-page-reader';
 import { fetchPublicWebPage, type BrowserPageReader } from './web-fetch';
 
 type BeforeRequest = NonNullable<Parameters<WebRequest['onBeforeRequest']>[0]>;
@@ -14,6 +16,13 @@ let headersReceived: HeadersReceived | null;
 let onLoad: (page: EventEmitter) => void | Promise<void>;
 let panel: EventEmitter & { destroy: () => void };
 let reader: BrowserPageReader;
+let host: EmbeddedResearchBrowser;
+const childViews = new Set<unknown>();
+const viewBounds = vi.fn();
+const viewVisible = vi.fn();
+const stopPage = vi.fn();
+let statuses: ResearchBrowserStatus[] = [];
+let onStatus: (status: ResearchBrowserStatus) => void = () => {};
 const closePage = vi.fn();
 const snapshot = vi.fn();
 const loadedPage = vi.fn();
@@ -29,7 +38,10 @@ vi.mock('electron', () => ({
   screen: {},
   BrowserWindow: class extends EventEmitter {
     constructor() { super(); panel = this; }
-    contentView = { addChildView() {}, removeChildView() {} };
+    contentView = {
+      addChildView(view: unknown) { childViews.add(view); },
+      removeChildView(view: unknown) { childViews.delete(view); },
+    };
     webContents = { send() {}, isDestroyed() { return false; } };
     getContentBounds() { return { width: 480, height: 360 }; }
     loadURL = async () => {};
@@ -44,9 +56,10 @@ vi.mock('electron', () => ({
       isLoadingMainFrame: () => false,
       isDestroyed: () => false,
       close: closePage,
+      stop: stopPage,
     });
-    setBounds() {}
-    setVisible() {}
+    setBounds(bounds: unknown) { viewBounds(bounds); }
+    setVisible(visible: boolean) { viewVisible(visible); }
   },
   session: {
     fromPartition: () => Object.assign(new EventEmitter(), {
@@ -76,16 +89,25 @@ function response(statusCode: number, responseHeaders: Record<string, readonly s
 beforeEach(() => {
   loadedPage.mockClear();
   closePage.mockClear();
+  stopPage.mockClear();
+  viewBounds.mockClear();
+  viewVisible.mockClear();
+  childViews.clear();
   snapshot.mockReset();
   onLoad = () => {};
   proxyDelay = 0;
   const owner = new ElectronBrowserWindow({} as never);
-  const host = new EmbeddedResearchBrowser(owner);
+  statuses = [];
+  onStatus = () => {};
+  host = new EmbeddedResearchBrowser(owner, (status) => {
+    statuses.push(status);
+    onStatus(status);
+  });
   reader = (url, options) => readBrowserPage(url, options, host);
 });
 
 describe('isolated research browser', () => {
-  it('settles rendered text after load and closes the page contents', async () => {
+  it('settles rendered text after load and keeps the page on screen', async () => {
     onLoad = async (page) => {
       await request(startUrl);
       response(200, { 'Content-Type': ['text/html'] });
@@ -96,7 +118,9 @@ describe('isolated research browser', () => {
     }).mockResolvedValueOnce({ url: startUrl, text: 'Loading…', title: 'Title', truncated: false });
     await expect(fetchPublicWebPage(startUrl, {}, { readBrowserPage: reader }))
       .resolves.toMatchObject({ title: 'Rendered title', text: 'Role details', retrievalMethod: 'browser' });
-    expect(closePage).toHaveBeenCalledOnce();
+    expect(closePage).not.toHaveBeenCalled();
+    expect(stopPage).toHaveBeenCalledOnce();
+    expect(childViews.size).toBe(1);
   });
 
   it.each([
@@ -113,7 +137,7 @@ describe('isolated research browser', () => {
     if (status === 403) await expect(result).rejects.toMatchObject(expected);
     else await expect(result).resolves.toMatchObject(expected);
     expect(snapshot).not.toHaveBeenCalled();
-    expect(closePage).toHaveBeenCalledOnce();
+    expect(closePage).not.toHaveBeenCalled();
   });
 
   it('blocks private subrequests and fails a private top-level redirect', async () => {
@@ -130,7 +154,7 @@ describe('isolated research browser', () => {
       .rejects.toMatchObject({ code: 'private_network_blocked' });
     expect(subrequest).toEqual({ cancel: true });
     expect(redirect).toEqual({ cancel: true });
-    expect(closePage).toHaveBeenCalledOnce();
+    expect(closePage).not.toHaveBeenCalled();
   });
 
   it('stops after four redirects', async () => {
@@ -143,10 +167,10 @@ describe('isolated research browser', () => {
     };
     await expect(fetchPublicWebPage(startUrl, {}, { readBrowserPage: reader }))
       .rejects.toMatchObject({ code: 'redirect_limit' });
-    expect(closePage).toHaveBeenCalledOnce();
+    expect(closePage).not.toHaveBeenCalled();
   });
 
-  it.each(['close', 'cancel', 'timeout'] as const)('destroys page contents on %s', async (action) => {
+  it.each(['close', 'cancel', 'timeout'] as const)('ends the read on %s and destroys contents only on window close', async (action) => {
     const controller = new AbortController();
     onLoad = () => {
       if (action === 'close') panel.destroy();
@@ -156,7 +180,7 @@ describe('isolated research browser', () => {
       readBrowserPage: reader, timeoutMs: action === 'timeout' ? 100 : 2_000,
     })).rejects.toMatchObject({ code: action === 'timeout' ? 'timeout' : 'cancelled' });
     expect(loadedPage).toHaveBeenCalledOnce();
-    expect(closePage).toHaveBeenCalledOnce();
+    expect(closePage).toHaveBeenCalledTimes(action === 'close' ? 1 : 0);
   });
 
   it('does not turn a loaded blank page into evidence', async () => {
@@ -168,7 +192,7 @@ describe('isolated research browser', () => {
     snapshot.mockResolvedValue({ url: startUrl, text: '', title: '', truncated: false });
     await expect(fetchPublicWebPage(startUrl, {}, { readBrowserPage: reader, timeoutMs: 550 }))
       .rejects.toMatchObject({ code: 'empty_page' });
-    expect(closePage).toHaveBeenCalledOnce();
+    expect(closePage).not.toHaveBeenCalled();
   });
 
   it('returns the last accepted text as partial at the outer deadline', async () => {
@@ -193,7 +217,7 @@ describe('isolated research browser', () => {
       partialReason: 'deadline',
       retrievalMethod: 'browser',
     });
-    expect(closePage).toHaveBeenCalledOnce();
+    expect(closePage).not.toHaveBeenCalled();
   });
 
   it('includes proxy setup in the browser deadline', async () => {
@@ -241,6 +265,111 @@ describe('isolated research browser', () => {
 
     await expect(first).resolves.toMatchObject({ text: 'First' });
     await expect(second).resolves.toMatchObject({ text: 'Second' });
-    expect(closePage).toHaveBeenCalledTimes(2);
+    expect(closePage).toHaveBeenCalledOnce();
+    expect(childViews.size).toBe(1);
+  });
+});
+
+describe('research browser panel lifecycle', () => {
+  const loadPage = async (page: EventEmitter) => {
+    await request(startUrl);
+    response(200, { 'content-type': ['text/html'] });
+    page.emit('did-finish-load');
+  };
+
+  it('keeps the loaded page, title, and URL after the read until the user closes it', async () => {
+    onLoad = loadPage;
+    snapshot.mockResolvedValue({ url: startUrl, text: 'Role details', title: 'Rendered title', truncated: false });
+    await expect(fetchPublicWebPage(startUrl, {}, { readBrowserPage: reader }))
+      .resolves.toMatchObject({ text: 'Role details' });
+
+    const last = statuses.at(-1)!;
+    expect(last).toMatchObject({ state: 'complete', url: startUrl, title: 'Rendered title' });
+    expect(host.isActive(last.readId)).toBe(true);
+    expect(host.setBounds(last.readId, { x: 4, y: 8, width: 412, height: 800, visible: true })).toBe(true);
+    expect(viewVisible).toHaveBeenLastCalledWith(true);
+    expect(childViews.size).toBe(1);
+    expect(closePage).not.toHaveBeenCalled();
+    expect(statuses.filter((status) => status.readId === last.readId).at(-1)).toEqual(last);
+    expect(await request(`${startUrl}/after-read`, 'xhr')).toEqual({ cancel: true });
+
+    expect(host.close(last.readId)).toBe(true);
+    expect(closePage).toHaveBeenCalledOnce();
+    expect(childViews.size).toBe(0);
+    expect(viewVisible).toHaveBeenLastCalledWith(false);
+    expect(host.isActive(last.readId)).toBe(false);
+  });
+
+  it.each([
+    ['complete', { text: 'Role details' }, 2_000],
+    ['partial', { changing: true }, 375],
+    ['error', { text: '' }, 550],
+  ] as const)('keeps one fixed 412x800 view through loading, reading, and %s', async (final, page, timeoutMs) => {
+    onLoad = loadPage;
+    let read = 0;
+    snapshot.mockImplementation(async () => ({
+      url: startUrl,
+      text: 'changing' in page ? `Changing ${read += 1}` : page.text,
+      title: 'Rendered title',
+      truncated: false,
+    }));
+    let size = 100;
+    onStatus = (status) => {
+      size += 137;
+      host.setBounds(status.readId, { x: 10, y: 20, width: size, height: size * 2, visible: true });
+      panel.emit('resize');
+    };
+    await fetchPublicWebPage(startUrl, {}, { readBrowserPage: reader, timeoutMs }).catch(() => undefined);
+
+    expect(new Set(statuses.map((status) => status.state))).toEqual(new Set(['loading', 'reading', final]));
+    expect(viewBounds.mock.calls.length).toBeGreaterThan(3);
+    for (const [bounds] of viewBounds.mock.calls) {
+      expect(bounds).toEqual({ x: 10, y: 20, ...RESEARCH_BROWSER_VIEWPORT });
+    }
+    expect(RESEARCH_BROWSER_VIEWPORT).toEqual({ width: 412, height: 800 });
+    expect(childViews.size).toBe(1);
+  });
+
+  it('removes the Setup view and stops all browser work when practice starts', async () => {
+    onLoad = loadPage;
+    snapshot.mockResolvedValue({ url: startUrl, text: 'Role details', title: 'Rendered title', truncated: false });
+    await fetchPublicWebPage(startUrl, {}, { readBrowserPage: reader });
+    host.setBounds(statuses.at(-1)!.readId, { x: 0, y: 0, width: 412, height: 800, visible: true });
+    expect(childViews.size).toBe(1);
+
+    host.endSetup();
+    expect(childViews.size).toBe(0);
+    expect(closePage).toHaveBeenCalledOnce();
+    expect(viewVisible).toHaveBeenLastCalledWith(false);
+    expect(beforeRequest).toBeNull();
+
+    loadedPage.mockClear();
+    await expect(fetchPublicWebPage('https://public.example/next', {}, { readBrowserPage: reader }))
+      .rejects.toMatchObject({ code: 'browser_unavailable' });
+    expect(loadedPage).not.toHaveBeenCalled();
+    expect(childViews.size).toBe(0);
+  });
+
+  it('cancels a pending navigation when practice starts', async () => {
+    let navigating!: () => void;
+    const started = new Promise<void>((resolve) => { navigating = resolve; });
+    onLoad = () => {
+      navigating();
+      return new Promise<void>(() => {});
+    };
+    const pending = fetchPublicWebPage(startUrl, {}, { readBrowserPage: reader });
+    await started;
+    expect(childViews.size).toBe(1);
+
+    host.endSetup();
+    await expect(pending).rejects.toMatchObject({ code: 'browser_unavailable' });
+    expect(childViews.size).toBe(0);
+    expect(closePage).toHaveBeenCalledOnce();
+
+    host.beginSetup();
+    onLoad = loadPage;
+    snapshot.mockResolvedValue({ url: startUrl, text: 'Next setup', title: 'Next', truncated: false });
+    await expect(fetchPublicWebPage(startUrl, {}, { readBrowserPage: reader }))
+      .resolves.toMatchObject({ text: 'Next setup' });
   });
 });

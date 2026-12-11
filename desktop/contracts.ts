@@ -516,7 +516,7 @@ function isActivityMeta(value: unknown): value is ActivityMeta | null {
         'kind', 'code', ...(value.failureCause.httpStatus !== undefined ? ['httpStatus'] : []),
         ...(value.failureCause.providerCode !== undefined ? ['providerCode'] : []), 'retryable',
       ])
-      && ['http', 'timeout', 'transport', 'cancelled', 'limit', 'configuration', 'provider'].includes(String(value.failureCause.kind))
+      && ['http', 'timeout', 'transport', 'cancelled', 'limit', 'configuration', 'provider', 'query'].includes(String(value.failureCause.kind))
       && string(value.failureCause.code, 1, 64) && /^[a-z0-9_-]+$/i.test(value.failureCause.code)
       && (value.failureCause.httpStatus === undefined || (Number.isInteger(value.failureCause.httpStatus)
         && Number(value.failureCause.httpStatus) >= 400 && Number(value.failureCause.httpStatus) <= 599))

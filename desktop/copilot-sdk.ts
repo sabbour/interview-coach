@@ -99,6 +99,7 @@ const WEB_SEARCH_MIN_TOKENS = 2_048;
 const MAX_SETUP_SESSIONS = 5;
 const SETUP_WEB_SEARCH_CALLS = 3;
 const RESEARCH_WEB_SEARCH_CALLS = 5;
+const MAX_SEARCH_RESULT_URLS = 10;
 const MAX_SUBMIT_FAILURES = 4;
 const CLIENT_STOP_TIMEOUT_MS = 3_000;
 const MAX_PACKET_WORKERS = 3;
@@ -938,6 +939,7 @@ export type PacketAnalysisStatus =
   | 'retrieval'
   | 'partial'
   | 'failed'
+  | 'timed_out'
   | 'duplicate'
   | 'limit'
   | 'empty';
@@ -958,6 +960,22 @@ function packetFileName(packet: PacketItem, index: number) {
   return `${index + 1}-${safeName}.txt`;
 }
 
+// Bump when the packet worker prompt or findings contract changes.
+const PACKET_ANALYSIS_REVISION = 'packet-worker-v1';
+
+function packetAnalysisKey(
+  packet: PacketItem,
+  options: Pick<CopilotAdapterOptions, 'endpoint' | 'deployment'>,
+) {
+  return createHash('sha256').update(JSON.stringify([
+    PACKET_ANALYSIS_REVISION,
+    options.endpoint,
+    options.deployment,
+    packet.extractionStatus === 'partial' ? 'partial' : 'complete',
+    createHash('sha256').update(packet.text).digest('hex'),
+  ])).digest('hex');
+}
+
 type WebSearchTracker = {
   endpoint: string;
   deployment: string;
@@ -973,7 +991,7 @@ type WebSearchTracker = {
   sourceProvenanceByUrl: Map<string, { searchQuery: string; searchAttempt: number }>;
   userSuppliedUrls?: ReadonlySet<string>;
   warnings: AgentIssue[];
-  typedFailures: Array<{ query: string; cause: SearchFailureCause }>;
+  typedFailures: Array<{ query: string; toolCallId?: string; cause: SearchFailureCause }>;
   haltedCause?: SearchFailureCause;
   privateTexts?: readonly string[];
 };
@@ -1096,7 +1114,7 @@ function containsPrivateSearchText(query: string, privateTexts: readonly string[
   for (const value of privateTexts) {
     const rawValue = value.slice(0, 24_000);
     for (const match of rawValue.matchAll(
-      /(?:[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.[\p{L}]{2,}|(?:\+?\d[\d ()-]{7,}\d)|\b[A-Z][A-Z0-9_-]{4,}\b)/gu,
+      /(?:[\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.[\p{L}]{2,}|(?:\+?\d[\d ()-]{7,}\d)|\b(?=[A-Z0-9_-]*[0-9_])[A-Z][A-Z0-9_-]{4,}\b)/gu,
     )) {
       const sensitive = match[0].toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
       if (sensitive && normalizedQuery.includes(` ${sensitive} `)) return true;
@@ -1121,7 +1139,10 @@ function createWebFetchContext(
 ) {
   const context: PublicWebFetchToolContext = {
     allowedUrls: tracker.discoveredUrls,
-    getProvenance: (url) => tracker.sourceProvenanceByUrl.get(url),
+    getProvenance: (url) => {
+      const key = publicWebUrlKey(url);
+      return key ? tracker.sourceProvenanceByUrl.get(key) : undefined;
+    },
     fetchPage: (url, options) => {
       const key = publicWebUrlKey(url);
       const searchDerived = Boolean(key
@@ -1218,16 +1239,23 @@ async function executeFoundryWebSearch(
   const urls: string[] = [];
   const summaryParts: string[] = [];
   const sources: JsonRecord[] = [];
+  const seenKeys = new Set<string>();
+  const addSource = (source: JsonRecord, rawUrl: unknown) => {
+    if (typeof rawUrl !== 'string' || urls.length >= MAX_SEARCH_RESULT_URLS) return;
+    const clean = sanitizeHttpsUrl(rawUrl);
+    if (!clean || isSearchBlockedHost(clean)) return;
+    const url = sanitizeUrlForPrompt(clean);
+    const key = publicWebUrlKey(url);
+    if (!key || seenKeys.has(key)) return;
+    seenKeys.add(key);
+    urls.push(url);
+    sources.push({ ...source, url });
+  };
   for (const item of payload.output) {
     if (!isRecord(item)) continue;
     if (item.type === 'web_search_call' && isRecord(item.action) && Array.isArray(item.action.sources)) {
       for (const source of item.action.sources) {
-        if (!isRecord(source) || typeof source.url !== 'string') continue;
-        const clean = sanitizeHttpsUrl(source.url);
-        if (!clean || isSearchBlockedHost(clean)) continue;
-        if (!urls.includes(clean)) urls.push(clean);
-        sources.push({ ...source, url: clean });
-        if (urls.length >= 5) break;
+        if (isRecord(source)) addSource(source, source.url);
       }
     }
     if (item.type === 'message' || item.type === 'output_message') {
@@ -1235,7 +1263,7 @@ async function executeFoundryWebSearch(
       if (text.trim()) summaryParts.push(text.trim().slice(0, 1500));
     }
   }
-  return { urls: urls.slice(0, 5), summary: summaryParts.join('\n').slice(0, 1500), sources };
+  return { urls, summary: summaryParts.join('\n').slice(0, 1500), sources };
 }
 
 export async function searchFoundryPublicWeb(options: {
@@ -1280,44 +1308,35 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
       required: ['query'],
     },
     handler: async (args, invocation): Promise<ToolResultObject> => {
+      const fail = (query: string, cause: SearchFailureCause, textResultForLlm: string) => {
+        tracker.typedFailures.push({ query, toolCallId: invocation.toolCallId, cause });
+        return { resultType: 'failure', textResultForLlm, error: cause.code, failure: cause } as ToolResultObject;
+      };
       if (!isRecord(args) || typeof args.query !== 'string' || !args.query.trim()) {
-        return {
-          resultType: 'failure',
-          textResultForLlm: 'Provide a non-empty query string.',
-          error: 'invalid_query',
-        };
+        return fail('', { kind: 'query', code: 'invalid_query', retryable: true }, 'Provide a non-empty query string.');
       }
       const rawQuery = args.query.replace(/\s+/g, ' ').trim().slice(0, 200);
       const query = rawQuery;
       if (tracker.haltedCause) {
-        tracker.typedFailures.push({ query, cause: tracker.haltedCause });
-        return {
-          resultType: 'failure',
-          textResultForLlm: 'Public web search stopped because Foundry configuration rejected it. Report the remaining gaps.',
-          error: tracker.haltedCause.code,
-          failure: tracker.haltedCause,
-        } as ToolResultObject;
+        return fail(
+          query,
+          tracker.haltedCause,
+          'Public web search stopped because Foundry configuration rejected it. Report the remaining gaps.',
+        );
       }
       if (containsPrivateSearchText(query, tracker.privateTexts ?? [])) {
-        return {
-          resultType: 'failure',
-          textResultForLlm: 'Search queries must contain only public company, role, stage, or interview-research terms. Remove private resume or packet text.',
-          error: 'private_data_query',
-        };
+        return fail(
+          query,
+          { kind: 'query', code: 'private_data_query', retryable: true },
+          'Search queries must contain only public company, role, stage, or interview-research terms. Remove private resume or packet text.',
+        );
       }
       if (tracker.callCount >= tracker.maxCalls) {
-        const failure: SearchFailureCause = {
-          kind: 'limit',
-          code: 'search_limit_reached',
-          retryable: false,
-        };
-        tracker.typedFailures.push({ query, cause: failure });
-        return {
-          resultType: 'failure',
-          textResultForLlm: `web_search call limit (${tracker.maxCalls}) reached for this turn. Do not treat missing results as evidence; report the remaining gaps.`,
-          error: 'search_limit_reached',
-          failure,
-        } as ToolResultObject;
+        return fail(
+          query,
+          { kind: 'limit', code: 'search_limit_reached', retryable: false },
+          `web_search call limit (${tracker.maxCalls}) reached for this turn. Do not treat missing results as evidence; report the remaining gaps.`,
+        );
       }
       tracker.callCount += 1;
       try {
@@ -1325,22 +1344,14 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
         const allowedUrls = result.urls;
         const callSources: JsonRecord[] = [];
         for (const source of result.sources) {
-          if (typeof source.url !== 'string' || isSearchBlockedHost(source.url)) continue;
+          if (typeof source.url !== 'string') continue;
           const text = typeof source.snippet === 'string' ? source.snippet
             : typeof source.content === 'string' ? source.content : '';
-          if (!text.trim()) continue;
-          const url = sanitizeUrlForPrompt(source.url);
-          const provenanceUrl = publicWebUrlKey(url);
-          if (provenanceUrl) {
-            tracker.sourceProvenanceByUrl.set(provenanceUrl, {
-              searchQuery: query,
-              searchAttempt: tracker.callCount,
-            });
-          }
           callSources.push({
-            title: typeof source.title === 'string' ? source.title.slice(0, 300) : source.url,
-            url,
-            preview: text.slice(0, 2_000),
+            title: typeof source.title === 'string' && source.title.trim()
+              ? source.title.slice(0, 300) : source.url,
+            url: source.url,
+            ...(text.trim() ? { preview: text.slice(0, 2_000) } : {}),
             fetchRequired: true,
             searchQuery: query,
             searchAttempt: tracker.callCount,
@@ -1372,23 +1383,21 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
         };
       } catch (error) {
         const failure = searchFailureCause(error, invocation.signal);
-        tracker.typedFailures.push({ query, cause: failure });
         if (failure.kind === 'configuration') tracker.haltedCause = failure;
         addWarning(tracker, {
           code: 'source_unavailable',
           message: 'Public web search is unavailable.',
           retryable: failure.retryable,
         });
-        return {
-          resultType: 'failure',
-          textResultForLlm: failure.kind === 'configuration'
+        return fail(
+          query,
+          failure,
+          failure.kind === 'configuration'
             ? 'Public web search stopped because Foundry configuration rejected it. Report the remaining gaps; do not retry this provider configuration.'
             : failure.kind === 'timeout'
               ? 'This web_search attempt timed out. Use a remaining attempt with a different query or scope.'
               : 'This web_search attempt could not reach Foundry. Use a remaining attempt with a different query or scope.',
-          error: failure.code,
-          failure,
-        } as ToolResultObject;
+        );
       }
     },
   });
@@ -1484,14 +1493,62 @@ export function parseReasoningSummary(text: string): { heading: string; body: st
   return sections.length ? sections : [{ heading: 'Thinking', body: content.slice(0, 12_000) }];
 }
 
+function searchCauseFromCode(code: string): SearchFailureCause | undefined {
+  const status = code.match(/^(?:search_unavailable_)?http_(\d{3})$/)?.[1];
+  if (status) return { kind: 'http', code: `http_${status}`, httpStatus: Number(status), retryable: false };
+  switch (code) {
+    case 'timeout':
+    case 'deadline':
+    case 'search_unavailable_timeout':
+      return { kind: 'timeout', code, retryable: true };
+    case 'transport_error':
+    case 'search_unavailable_transport':
+      return { kind: 'transport', code, retryable: true };
+    case 'cancelled':
+      return { kind: 'cancelled', code, retryable: false };
+    case 'search_limit_reached':
+      return { kind: 'limit', code, retryable: false };
+    case 'private_data_query':
+    case 'invalid_query':
+      return { kind: 'query', code, retryable: true };
+    default:
+      return undefined;
+  }
+}
+
+// Activity reason codes keep their established names. failureCause keeps the exact code.
+const searchReasonCodes: Readonly<Record<string, string>> = {
+  timeout: 'timed_out',
+  deadline: 'timed_out',
+  search_unavailable_timeout: 'timed_out',
+  search_unavailable_transport: 'transport_error',
+  search_limit_reached: 'limit_reached',
+};
+
+function toolArguments(args: unknown): unknown {
+  if (typeof args !== 'string') return args;
+  try {
+    return JSON.parse(args) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 function consumeTypedSearchFailure(
   tracker: WebSearchTracker,
   toolName: string,
   args: unknown,
+  toolCallId?: string,
 ) {
-  if (toolName !== 'web_search' || !isRecord(args) || typeof args.query !== 'string') return undefined;
-  const normalized = args.query.replace(/\s+/g, ' ').trim().slice(0, 200);
-  const index = tracker.typedFailures.findIndex((entry) => entry.query === normalized);
+  if (toolName !== 'web_search') return undefined;
+  let index = toolCallId
+    ? tracker.typedFailures.findIndex((entry) => entry.toolCallId === toolCallId)
+    : -1;
+  const parsed = toolArguments(args);
+  if (index < 0 && isRecord(parsed) && typeof parsed.query === 'string') {
+    const normalized = parsed.query.replace(/\s+/g, ' ').trim().slice(0, 200);
+    index = tracker.typedFailures.findIndex((entry) => entry.query === normalized);
+  }
   if (index < 0) return undefined;
   return tracker.typedFailures.splice(index, 1)[0]?.cause;
 }
@@ -1504,7 +1561,7 @@ export function attachActivityBridge(
   urlStatusCollector?: (url: string, success: boolean) => void,
   packetNames?: ReadonlyMap<string, string>,
   hideReasoningBody = false,
-  typedFailure?: (toolName: string, args: unknown) => SearchFailureCause | undefined,
+  typedFailure?: (toolName: string, args: unknown, toolCallId: string) => SearchFailureCause | undefined,
 ) {
   const openHandles = new Map<string, {
     handle?: ReturnType<ActivityRecorder['start']>;
@@ -1584,9 +1641,13 @@ export function attachActivityBridge(
                 ? 'Transport error'
                 : failureCause.kind === 'limit'
                   ? 'Limit reached'
-                  : 'Search failed';
+                  : failureCause.kind === 'query'
+                    ? failureCause.code === 'private_data_query' ? 'Query had private details' : 'Invalid search query'
+                    : failureCause.kind === 'provider'
+                      ? 'Search rate limited'
+                      : 'Search failed';
       return {
-        reasonCode: failureCause.code,
+        reasonCode: searchReasonCodes[failureCause.code] ?? failureCause.code,
         failureReason: reason,
         failureCause,
       };
@@ -1606,6 +1667,12 @@ export function attachActivityBridge(
       return webFetchFailures[knownCode ?? 'fetch_failed'];
     }
     if (toolName === 'web_search') {
+      const errorCode = isRecord(error) && typeof error.code === 'string' ? error.code : '';
+      const exactCode = [errorCode, message.trim()]
+        .map((value) => value.trim().toLowerCase())
+        .find((value) => /^[a-z0-9_]+$/.test(value));
+      const exactCause = exactCode ? searchCauseFromCode(exactCode) : undefined;
+      if (exactCause) return toolFailure(toolName, undefined, exactCause);
       const code = message.match(/\bsearch_unavailable_http_(\d{3})\b/i)?.[1]
         ?? httpStatusFromMessage(message);
       if (code) return { reasonCode: `http_${code}`, failureReason: `HTTP ${code}` };
@@ -1691,7 +1758,8 @@ export function attachActivityBridge(
     if (event.type === 'tool.execution_start') {
       const toolName = event.data.toolName;
       if (toolName === 'skill' || toolName.startsWith('submit_')) return;
-      const argumentsRecord = isRecord(event.data.arguments) ? event.data.arguments : undefined;
+      const parsedArguments = toolArguments(event.data.arguments);
+      const argumentsRecord = isRecord(parsedArguments) ? parsedArguments : undefined;
       const readPath = ['path', 'filePath', 'file_path', 'fileName']
         .map((key) => argumentsRecord?.[key])
         .find((value): value is string => typeof value === 'string' && Boolean(value.trim()))
@@ -1701,7 +1769,7 @@ export function attachActivityBridge(
       const normalizedSkillName = skillName ? normalizeSkillName(skillName) : '';
       const meta = skillName
         ? { toolName: 'skill', skillName }
-        : toolActivityMeta(toolName, event.data.arguments, packetNames);
+        : toolActivityMeta(toolName, parsedArguments, packetNames);
       const rawUrl = toolName === 'web_fetch' && argumentsRecord
         && typeof argumentsRecord.url === 'string'
         ? argumentsRecord.url.trim()
@@ -1719,7 +1787,7 @@ export function attachActivityBridge(
           toolName,
           meta,
           ...(rawUrl ? { url: rawUrl } : {}),
-          args: event.data.arguments,
+          args: parsedArguments,
         });
       }
       return;
@@ -1738,7 +1806,7 @@ export function attachActivityBridge(
         const failure = toolFailure(
           active.toolName,
           (event.data as unknown as { error?: unknown }).error,
-          typedFailure?.(active.toolName, active.args),
+          typedFailure?.(active.toolName, active.args, event.data.toolCallId),
         );
         const updatedMeta: ActivityMeta = {
           ...active.meta,
@@ -2226,6 +2294,7 @@ export class CopilotSdkRuntime {
   private readonly setupEpochs = new Map<string, number>();
   private readonly privateSetupTexts = new Map<string, Set<string>>();
   private readonly packetFindingsCache = new Map<string, Readonly<PacketAnalysis>>();
+  private readonly packetAnalysesInFlight = new Map<string, Promise<Readonly<PacketAnalysis>>>();
 
   constructor(private readonly options: CopilotSdkRuntimeOptions) {
     this.runtimeDataDir = path.join(options.userDataPath, 'copilot-runtime');
@@ -2434,52 +2503,66 @@ export class CopilotSdkRuntime {
         const index = packets.findIndex((candidate) => candidate === packet
           || (candidate.contentHash ?? createHash('sha256').update(candidate.text).digest('hex'))
             === packet.contentHash && candidate.id === packet.id);
-        const hash = packet.contentHash!;
-        const cached = this.packetFindingsCache.get(hash);
+        const cacheKey = packetAnalysisKey(packet, options);
+        const reuse = (stored: Readonly<PacketAnalysis>) => results.set(index, {
+          ...stored,
+          id: packet.id,
+          name: packet.name,
+          ...(packet.extractionStatus === 'partial' && stored.status === 'analyzed'
+            ? {
+                status: 'partial' as const,
+                reason: packet.extractionReason ?? 'File extraction was partial.',
+              }
+            : {}),
+          findings: stored.findings?.map((finding, findingIndex) => ({
+            ...finding,
+            id: `${packet.id}-finding-${findingIndex + 1}`,
+            sourceId: packet.id,
+          })),
+        });
+        const cached = this.packetFindingsCache.get(cacheKey);
         if (cached) {
-          results.set(index, {
-            ...cached,
-            id: packet.id,
-            name: packet.name,
-            ...(packet.extractionStatus === 'partial'
-              ? {
-                  status: 'partial' as const,
-                  reason: packet.extractionReason ?? 'File extraction was partial.',
-                }
-              : {}),
-            findings: cached.findings?.map((finding, findingIndex) => ({
-              ...finding,
-              id: `${packet.id}-finding-${findingIndex + 1}`,
-              sourceId: packet.id,
-            })),
-          });
+          reuse(cached);
+          continue;
+        }
+        const pending = this.packetAnalysesInFlight.get(cacheKey);
+        if (pending) {
+          reuse(await pending);
           continue;
         }
         const deadlineMs = Math.min(PACKET_WORKER_DEADLINE_MS, deadlineAt - Date.now());
         if (deadlineMs <= 0) {
-          results.set(index, {
+          const timedOut = Object.freeze({
             id: packet.id,
             name: packet.name,
-            status: 'failed',
+            status: 'timed_out' as const,
             reason: 'Packet analysis timed out.',
           });
+          this.packetFindingsCache.set(cacheKey, timedOut);
+          results.set(index, timedOut);
           continue;
         }
-        try {
-          const analysis = await this.runPacketWorker(packet, options, deadlineMs);
-          results.set(index, analysis);
-          if (['analyzed', 'partial', 'empty'].includes(analysis.status)) {
-            this.packetFindingsCache.set(hash, Object.freeze({ ...analysis, findings: analysis.findings?.slice() }));
-          }
-        } catch (error) {
-          const timeout = error instanceof AgentAdapterError && error.code === 'deadline';
-          results.set(index, {
-            id: packet.id,
-            name: packet.name,
-            status: 'failed',
-            reason: timeout ? 'Packet analysis timed out.' : 'Packet analysis failed.',
-          });
-        }
+        const work = this.runPacketWorker(packet, options, deadlineMs)
+          .then((analysis) => ({ analysis, cacheable: true }))
+          .catch((error): { analysis: PacketAnalysis; cacheable: boolean } => {
+            const timeout = error instanceof AgentAdapterError && error.code === 'deadline';
+            const retryable = error instanceof AgentAdapterError && error.retryable && !timeout;
+            return {
+              analysis: {
+                id: packet.id,
+                name: packet.name,
+                status: timeout ? 'timed_out' : 'failed',
+                reason: timeout ? 'Packet analysis timed out.' : 'Packet analysis failed.',
+              },
+              cacheable: !retryable,
+            };
+          }).then(({ analysis, cacheable }) => {
+            const stored = Object.freeze({ ...analysis, findings: analysis.findings?.slice() });
+            if (cacheable) this.packetFindingsCache.set(cacheKey, stored);
+            return stored;
+          }).finally(() => this.packetAnalysesInFlight.delete(cacheKey));
+        this.packetAnalysesInFlight.set(cacheKey, work);
+        results.set(index, { ...(await work), id: packet.id, name: packet.name });
       }
     };
     await Promise.all(Array.from({ length: Math.min(MAX_PACKET_WORKERS, unique.length) }, runOne));
@@ -3250,7 +3333,7 @@ export class CopilotSdkRuntime {
           },
           packetDisplayNames(packets),
           false,
-          (toolName, args) => consumeTypedSearchFailure(turnState.searchTracker, toolName, args),
+          (toolName, args, toolCallId) => consumeTypedSearchFailure(turnState.searchTracker, toolName, args, toolCallId),
         );
         let errorCode: string | undefined;
         try {
@@ -3584,7 +3667,7 @@ export class CopilotSdkRuntime {
         undefined,
         packetDisplayNames(packets),
         false,
-        (toolName, args) => consumeTypedSearchFailure(searchTracker, toolName, args),
+        (toolName, args, toolCallId) => consumeTypedSearchFailure(searchTracker, toolName, args, toolCallId),
       );
       bridge.dispose = liveBridge.dispose;
 

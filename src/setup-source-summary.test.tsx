@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { SetupSourceSummaryRows } from './setup-source-summary';
+import { SetupSourceSummaryRows, finalizePacketSources } from './setup-source-summary';
 
 describe('Setup source summary', () => {
   it('keeps packet names without repeating fetched or unreadable URLs below the reply', () => {
@@ -31,5 +31,20 @@ describe('Setup source summary', () => {
     expect(markup).toContain('Resume.txt — 100 characters used, 20 omitted; file extraction reached its limit');
     expect(markup).toContain('Copy.txt — omitted (duplicate file)');
     expect(markup).toContain('Extra.txt — omitted (10-packet limit)');
+  });
+  it('ends every packet row with one final status and no queue narration', () => {
+    const reading = ['Resume.txt', 'Role.txt', 'Notes.txt', 'Lost.txt'].map((name, index) => ({
+      id: `packet-${index + 1}`, name, includedChars: 10, omittedChars: 0, status: 'retrieval' as const,
+    }));
+    const markup = renderToStaticMarkup(<SetupSourceSummaryRows packets={finalizePacketSources(reading, [
+      { id: 'packet-1', name: 'Resume.txt', status: 'analyzed', reason: '' },
+      { id: 'packet-2', name: 'Role.txt', status: 'analyzed', reason: '' },
+      { id: 'packet-3', name: 'Notes.txt', status: 'timed_out', reason: 'Packet analysis timed out.' },
+    ])} />);
+    expect(markup).toContain('Resume.txt — analyzed');
+    expect(markup).toContain('Role.txt — analyzed');
+    expect(markup).toContain('Notes.txt — timed out: Packet analysis timed out.');
+    expect(markup).toContain('Lost.txt — failed');
+    expect(markup).not.toMatch(/queued|reading|packet worker/i);
   });
 });

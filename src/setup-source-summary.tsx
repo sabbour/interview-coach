@@ -6,7 +6,7 @@ export type PacketSourceStatus = {
   includedChars: number;
   omittedChars: number;
   extractionTruncated?: boolean;
-  status?: 'analyzed' | 'retrieval' | 'partial' | 'failed' | 'duplicate' | 'limit' | 'empty';
+  status?: 'analyzed' | 'retrieval' | 'partial' | 'failed' | 'timed_out' | 'duplicate' | 'limit' | 'empty';
   reason?: string;
   omission?: 'duplicate' | 'packet_limit' | 'empty' | 'budget';
 };
@@ -20,13 +20,28 @@ const omissionLabels = {
 
 const statusLabels = {
   analyzed: 'analyzed',
-  retrieval: 'retrieval queued',
+  retrieval: 'reading',
   partial: 'partial',
   failed: 'failed',
+  timed_out: 'timed out',
   duplicate: 'duplicate',
   limit: 'packet limit',
   empty: 'no readable text',
 };
+
+// Every packet row ends with one final status once the setup turn returns.
+export function finalizePacketSources(
+  packets: readonly PacketSourceStatus[],
+  statuses: SetupSourceSummary['packetStatuses'],
+): PacketSourceStatus[] {
+  return packets.map((source) => {
+    const final = statuses?.find(({ id }) => id === source.id);
+    if (final) return { ...source, status: final.status, reason: final.reason };
+    return source.status === 'retrieval'
+      ? { ...source, status: 'failed', reason: 'No result came back for this file.' }
+      : source;
+  });
+}
 
 export function SetupSourceSummaryRows({ sources, packets }: {
   sources?: SetupSourceSummary;

@@ -26,7 +26,7 @@ export type SetupSourceSummary = {
   packetStatuses?: readonly {
     id: string;
     name: string;
-    status: 'analyzed' | 'retrieval' | 'partial' | 'failed' | 'duplicate' | 'limit' | 'empty';
+    status: 'analyzed' | 'retrieval' | 'partial' | 'failed' | 'timed_out' | 'duplicate' | 'limit' | 'empty';
     reason: string;
   }[];
 };
@@ -171,7 +171,7 @@ function validSetupSources(value: unknown): value is SetupSourceSummary {
           && exact(item, ['id', 'name', 'status', 'reason'])
           && text(item.id, 128)
           && text(item.name, 300)
-          && ['analyzed', 'retrieval', 'partial', 'failed', 'duplicate', 'limit', 'empty']
+          && ['analyzed', 'retrieval', 'partial', 'failed', 'timed_out', 'duplicate', 'limit', 'empty']
             .includes(String(item.status))
           && typeof item.reason === 'string' && item.reason.length <= 200)));
 }

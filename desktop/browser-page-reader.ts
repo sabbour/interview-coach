@@ -53,8 +53,14 @@ function cleanReason(error: unknown) {
   return error instanceof PublicFetchError ? error.code : 'fetch_failed';
 }
 
+// One fixed, phone-like CSS-pixel viewport. Page events never resize the native view.
+export const RESEARCH_BROWSER_VIEWPORT = Object.freeze({ width: 412, height: 800 });
+
 export class EmbeddedResearchBrowser {
+  // The current read. It stays displayed after it settles until close, endSetup, or the next read.
   private active: ActiveRead | null = null;
+  // Aborted when practice starts so pending DNS, proxy, and navigation work stops.
+  private setup = new AbortController();
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -68,16 +74,16 @@ export class EmbeddedResearchBrowser {
     owner.on('resize', () => this.reposition());
     owner.on('maximize', () => this.reposition());
     owner.on('unmaximize', () => this.reposition());
-    owner.once('closed', () => this.closeActive('cancelled'));
+    owner.once('closed', () => this.dispose());
   }
 
   isActive(readId: string) {
-    return this.active?.id === readId && !this.active.settled;
+    return this.active?.id === readId;
   }
 
   setBounds(readId: string, bounds: ResearchBrowserBounds) {
     const active = this.active;
-    if (!active || active.id !== readId || active.settled) return false;
+    if (!active || active.id !== readId) return false;
     active.bounds = {
       x: Number(bounds.x),
       y: Number(bounds.y),
@@ -91,7 +97,7 @@ export class EmbeddedResearchBrowser {
 
   close(readId: string) {
     if (!this.isActive(readId)) return false;
-    this.closeActive('cancelled');
+    this.dispose();
     return true;
   }
 
@@ -102,6 +108,30 @@ export class EmbeddedResearchBrowser {
     this.fail(active, abortError(active.controller.signal));
   }
 
+  // Setup owns the browser. Start practice cancels pending reads and removes the view.
+  endSetup() {
+    this.setup.abort(new PublicFetchError('browser_unavailable'));
+    this.dispose();
+  }
+
+  beginSetup() {
+    if (this.setup.signal.aborted) this.setup = new AbortController();
+  }
+
+  private dispose() {
+    const active = this.active;
+    if (!active) return;
+    this.closeActive('cancelled');
+    this.active = null;
+    active.view.setVisible(false);
+    if (!active.view.webContents.isDestroyed()) {
+      active.view.webContents.close({ waitForBeforeUnload: false });
+    }
+    this.owner.contentView.removeChildView(active.view);
+    active.session.webRequest.onBeforeRequest(null);
+    active.session.webRequest.onHeadersReceived(null);
+  }
+
   read: BrowserPageReader = (url, options) => {
     const read = this.queue.then(() => this.runRead(url, options));
     this.queue = read.catch(() => undefined);
@@ -109,9 +139,10 @@ export class EmbeddedResearchBrowser {
   };
 
   private runRead: BrowserPageReader = async (url, options) => {
-    if (this.owner.isDestroyed()) throw new PublicFetchError('browser_unavailable');
+    const setupSignal = this.setup.signal;
+    if (this.owner.isDestroyed() || setupSignal.aborted) throw new PublicFetchError('browser_unavailable');
     if (options.signal.aborted) throw abortError(options.signal);
-    if (this.active && !this.active.settled) this.closeActive();
+    this.dispose();
 
     const deadline = options.deadlineMs && options.deadlineMs > 0
       ? options.deadlineMs
@@ -141,12 +172,19 @@ export class EmbeddedResearchBrowser {
       options.signal,
       controller.signal,
       deadlineController.signal,
+      setupSignal,
     ]);
     const { session, WebContentsView } = await import('electron');
     const readId = randomUUID();
     const ses = session.fromPartition(`research-${readId}`, { cache: false });
-    await raceWithSignal(ses.setProxy({ mode: 'direct' }), runtimeSignal);
-    await resolvePublicAddress(url, runtimeSignal);
+    try {
+      await raceWithSignal(ses.setProxy({ mode: 'direct' }), runtimeSignal);
+      await resolvePublicAddress(url, runtimeSignal);
+      if (runtimeSignal.aborted) throw abortError(runtimeSignal);
+    } catch (error) {
+      clearTimeout(deadlineTimer);
+      throw error;
+    }
     const view = new WebContentsView({
       webPreferences: {
         session: ses,
@@ -198,9 +236,12 @@ export class EmbeddedResearchBrowser {
 
     const cleanupCaller = () => this.fail(active!, abortError(options.signal));
     options.signal.addEventListener('abort', cleanupCaller, { once: true });
+    const cleanupSetup = () => this.fail(active!, abortError(setupSignal));
+    setupSignal.addEventListener('abort', cleanupSetup, { once: true });
     active.release = () => {
       clearTimeout(deadlineTimer);
       options.signal.removeEventListener('abort', cleanupCaller);
+      setupSignal.removeEventListener('abort', cleanupSetup);
     };
 
     ses.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
@@ -398,22 +439,17 @@ export class EmbeddedResearchBrowser {
     active.reject(error instanceof PublicFetchError ? error : new PublicFetchError('fetch_failed'));
   }
 
+  // Settling ends extraction only. The request handlers keep cancelling all traffic, and the
+  // loaded page stays visible until dispose().
   private beginSettle(active: ActiveRead) {
     if (active.settled || this.active !== active) return false;
     active.settled = true;
     active.release();
-    active.view.setVisible(false);
-    if (!active.view.webContents.isDestroyed()) {
-      active.view.webContents.close({ waitForBeforeUnload: false });
-    }
-    this.owner.contentView.removeChildView(active.view);
-    active.session.webRequest.onBeforeRequest(null);
-    active.session.webRequest.onHeadersReceived(null);
+    if (!active.view.webContents.isDestroyed()) active.view.webContents.stop();
     void Promise.allSettled([
       active.session.clearStorageData(),
       active.session.closeAllConnections(),
     ]);
-    this.active = null;
     return true;
   }
 
@@ -423,14 +459,12 @@ export class EmbeddedResearchBrowser {
 
   private applyBounds(active: ActiveRead) {
     const requested = active.bounds;
-    if (!requested || active.settled) return;
+    if (!requested) return;
     const content = this.owner.getContentBounds();
     const x = Math.max(0, Math.min(content.width - 1, Math.floor(requested.x)));
     const y = Math.max(0, Math.min(content.height - 1, Math.floor(requested.y)));
-    const width = Math.max(1, Math.min(content.width - x, Math.floor(requested.width)));
-    const height = Math.max(1, Math.min(content.height - y, Math.floor(requested.height)));
-    active.view.setBounds({ x, y, width, height });
-    active.view.setVisible(requested.visible && Number.isFinite(width + height));
+    active.view.setBounds({ x, y, ...RESEARCH_BROWSER_VIEWPORT });
+    active.view.setVisible(requested.visible && Number.isFinite(x + y));
   }
 }
 

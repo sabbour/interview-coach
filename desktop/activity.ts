@@ -42,7 +42,7 @@ export type ActivityMeta = {
   errorCode?: string;
   failureReason?: string;
   failureCause?: {
-    kind: 'http' | 'timeout' | 'transport' | 'cancelled' | 'limit' | 'configuration' | 'provider';
+    kind: 'http' | 'timeout' | 'transport' | 'cancelled' | 'limit' | 'configuration' | 'provider' | 'query';
     code: string;
     httpStatus?: number;
     providerCode?: string;

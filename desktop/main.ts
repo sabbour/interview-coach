@@ -532,9 +532,7 @@ function registerIpcHandlers() {
   ipcMain.handle('researchBrowser.close', (event, request: unknown) => {
     requireTrustedFrame(event);
     assertResearchBrowserCloseRequest(request);
-    if (!researchBrowser?.close(request.readId)) {
-      throw new Error('Research browser read is no longer active.');
-    }
+    researchBrowser?.close(request.readId);
     const reply = { closed: true as const };
     assertResearchBrowserReply(reply);
     return reply;
@@ -585,6 +583,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview:clear-setup', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertClearSetupRequest(request);
+    researchBrowser?.endSetup();
     await agentRuntimeReady;
     agentRuntime.clearSetupResearch(request.conversationId);
     await copilotSdkRuntime?.clearSetupConversation(request.conversationId);
@@ -596,6 +595,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.setup', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSetupRequest(request);
+    researchBrowser?.beginSetup();
     await agentRuntimeReady;
     let activities: ReturnType<typeof createActivityRecorder> | undefined;
     try {
@@ -670,6 +670,9 @@ function registerIpcHandlers() {
           label: excerpt.name,
           locator: excerpt.name,
           text: excerpt.text,
+          ...(excerpt.contentHash ? { contentHash: excerpt.contentHash } : {}),
+          ...(excerpt.extractionStatus ? { extractionStatus: excerpt.extractionStatus } : {}),
+          ...(excerpt.extractionReason ? { extractionReason: excerpt.extractionReason } : {}),
         }));
         const researchRequest: PrepareRequest = {
           interviewId: request.conversationId,
@@ -727,6 +730,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.prepare', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertPrepareRequest(request);
+    researchBrowser?.endSetup();
     await agentRuntimeReady;
     const activities = createActivities({ kind: 'prepare', interviewId: request.interviewId });
     let captured: ActiveConnectionSecrets;

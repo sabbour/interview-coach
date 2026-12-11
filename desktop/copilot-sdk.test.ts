@@ -500,8 +500,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
       } as never, Date.now() - 1);
       expect(client.createSession).not.toHaveBeenCalled();
       expect(results).toEqual([
-        expect.objectContaining({ id: 'packet-1', status: 'failed', reason: 'Packet analysis timed out.' }),
-        expect.objectContaining({ id: 'packet-2', status: 'failed', reason: 'Packet analysis timed out.' }),
+        expect.objectContaining({ id: 'packet-1', status: 'timed_out', reason: 'Packet analysis timed out.' }),
+        expect.objectContaining({ id: 'packet-2', status: 'timed_out', reason: 'Packet analysis timed out.' }),
       ]);
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
@@ -957,6 +957,351 @@ describe('Copilot SDK helpers and transport invariants', () => {
     }
   });
 
+  it('registers every Foundry search source URL for fetch and refuses annotation-only or invented URLs', async () => {
+    const userDataPath = path.resolve('desktop', `.test-search-provenance-${randomUUID()}`);
+    const readBrowserPage = vi.fn<import('./web-fetch').BrowserPageReader>(async (url) => ({
+      kind: 'page',
+      url: url.hostname === 'amazon.jobs' ? 'https://www.amazon.jobs/en/jobs/2913~sde/role' : url.href,
+      contentType: 'text/html',
+      title: 'Role',
+      text: 'Role details.',
+      truncated: false,
+      redirects: url.hostname === 'amazon.jobs' ? 1 : 0,
+    }));
+    const runtime = new CopilotSdkRuntime({ userDataPath, readBrowserPage });
+    const sourceUrls = [
+      'https://amazon.jobs/en/jobs/2913%7esde/role?utm_source=search&team=a%2db',
+      ...Array.from({ length: 6 }, (_, index) => `https://careers.example/guide-${index + 1}`),
+    ];
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(JSON.stringify({
+      output: [{
+        type: 'web_search_call',
+        status: 'completed',
+        action: {
+          type: 'search',
+          query: 'Amazon SDE interview',
+          sources: sourceUrls.map((url) => ({ type: 'url', url })),
+        },
+      }, {
+        type: 'message',
+        role: 'assistant',
+        content: [{
+          type: 'output_text',
+          text: 'See https://annotation-only.example/role for more.',
+          annotations: [{
+            type: 'url_citation',
+            url: 'https://annotation-only.example/role',
+            title: 'Annotation only',
+            start_index: 4,
+            end_index: 40,
+          }],
+        }],
+      }],
+    }), { status: 200 }));
+    let sessionConfig: SessionConfig | undefined;
+    let searchResult: { urls: string[]; sources: { url: string }[] } | undefined;
+    const fetchResults = new Map<string, unknown>();
+    const session = {
+      on: () => () => {},
+      disconnect: vi.fn(async () => {}),
+      sendAndWait: vi.fn(async () => {
+        const tool = (name: string) => sessionConfig?.tools?.find((candidate) => candidate.name === name);
+        const invocation = (toolCallId: string) => ({
+          sessionId: 'research', toolCallId, signal: new AbortController().signal,
+        } as never);
+        const search = await tool('web_search')!.handler!({ query: 'Amazon SDE interview' }, invocation('search-1'));
+        searchResult = JSON.parse((search as { textResultForLlm: string }).textResultForLlm);
+        for (const url of [
+          'https://amazon.jobs/en/jobs/2913~sde/role?team=a-b',
+          ...searchResult!.urls.slice(1),
+          'https://annotation-only.example/role',
+          'https://invented.example/role',
+        ]) {
+          fetchResults.set(url, await tool('web_fetch')!.handler!({ url }, invocation(`fetch-${fetchResults.size}`)));
+        }
+        return { data: { content: '' } };
+      }),
+    };
+    const client = {
+      createSession: vi.fn(async (config: SessionConfig) => {
+        sessionConfig = config;
+        return session as unknown as CopilotSession;
+      }),
+      deleteSession: vi.fn(async () => []),
+    };
+    (runtime as unknown as { ensureClient: () => Promise<unknown> }).ensureClient = async () => client;
+
+    try {
+      await expect((runtime as unknown as {
+        runResearchWithTools: (request: never, options: never) => Promise<unknown>;
+      }).runResearchWithTools({
+        instructions: '',
+        publicContext: { company: 'Amazon', role: 'SDE' },
+        interviewType: 'Loop',
+        privateExcerpts: [],
+        publicLinks: [],
+        evidenceRevision: 'evidence-1',
+        bundleRevision: 'a'.repeat(64),
+        outputSchema: { type: 'object', properties: {} },
+      } as never, {
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'model',
+        apiKey: 'key',
+        fetch,
+      } as never)).rejects.toThrow('Foundry returned no completed research output.');
+
+      expect(searchResult?.urls).toHaveLength(7);
+      expect(searchResult?.sources.map(({ url }) => url)).toEqual(searchResult?.urls);
+      expect(searchResult?.urls).not.toContain('https://annotation-only.example/role');
+      const results = [...fetchResults.values()] as { resultType: string; error?: string }[];
+      expect(results.slice(0, 7).map(({ resultType }) => resultType)).toEqual(Array(7).fill('success'));
+      expect(readBrowserPage.mock.calls[0]?.[1]?.blockedRedirectHosts).toEqual(
+        expect.arrayContaining(['glassdoor.com']),
+      );
+      expect(results.slice(7)).toEqual([
+        expect.objectContaining({ resultType: 'failure', error: 'source_not_allowed' }),
+        expect.objectContaining({ resultType: 'failure', error: 'source_not_allowed' }),
+      ]);
+      expect(readBrowserPage).toHaveBeenCalledTimes(7);
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('reports the typed web_search cause through the live activity bridge', async () => {
+    const userDataPath = path.resolve('desktop', `.test-typed-search-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const recorder = createActivityRecorder({ kind: 'prepare', interviewId: 'typed-search' });
+    const listeners: ((event: SessionEvent) => void)[] = [];
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(
+      JSON.stringify({ error: { message: 'raw secret provider detail' } }),
+      { status: 503 },
+    ));
+    let sessionConfig: SessionConfig | undefined;
+    const packet = {
+      id: 'packet-1',
+      label: 'Notes.md',
+      text: 'AMAZON\nCandidate led the payments migration project at Contoso.',
+    };
+    const session = {
+      on: (listener: (event: SessionEvent) => void) => {
+        listeners.push(listener);
+        return () => {};
+      },
+      disconnect: vi.fn(async () => {}),
+      sendAndWait: vi.fn(async () => {
+        const search = sessionConfig?.tools?.find(({ name }) => name === 'web_search');
+        for (const [toolCallId, query] of [
+          ['search-1', 'Amazon Software Development Engineer interview loop'],
+          ['search-2', 'led the payments migration project interview'],
+        ]) {
+          for (const listener of listeners) {
+            listener({
+              type: 'tool.execution_start',
+              data: { toolCallId, toolName: 'web_search', arguments: JSON.stringify({ query }) },
+            } as unknown as SessionEvent);
+          }
+          await search!.handler!({ query }, {
+            sessionId: 'research', toolCallId, signal: new AbortController().signal,
+          } as never);
+          for (const listener of listeners) {
+            listener({
+              type: 'tool.execution_complete',
+              data: { toolCallId, success: false, error: { message: 'Search failed' } },
+            } as unknown as SessionEvent);
+          }
+        }
+        return { data: { content: '' } };
+      }),
+    };
+    const client = {
+      createSession: vi.fn(async (config: SessionConfig) => {
+        if (config.sessionId?.startsWith('packet-')) {
+          return {
+            on: () => () => {},
+            disconnect: async () => {},
+            sendAndWait: async () => {
+              await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
+                fileId: packet.id,
+                summary: 'Notes',
+                findings: [{ text: 'Payments migration', quote: 'Candidate led the payments migration project' }],
+              }, {} as never);
+              return { data: { content: '' } };
+            },
+          } as unknown as CopilotSession;
+        }
+        sessionConfig = config;
+        return session as unknown as CopilotSession;
+      }),
+      deleteSession: vi.fn(async () => []),
+    };
+    (runtime as unknown as { ensureClient: () => Promise<unknown> }).ensureClient = async () => client;
+
+    try {
+      await expect((runtime as unknown as {
+        runResearchWithTools: (request: never, options: never) => Promise<unknown>;
+      }).runResearchWithTools({
+        instructions: '',
+        publicContext: { company: 'Amazon', role: 'SDE' },
+        interviewType: 'Loop',
+        privateExcerpts: [packet],
+        publicLinks: [],
+        evidenceRevision: 'evidence-1',
+        bundleRevision: 'a'.repeat(64),
+        outputSchema: { type: 'object', properties: {} },
+      } as never, {
+        endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+        deployment: 'model',
+        apiKey: 'key',
+        fetch,
+        activities: recorder,
+      } as never)).rejects.toThrow();
+
+      const searches = recorder.snapshot()
+        .filter(({ meta }) => meta?.toolName === 'web_search')
+        .map(({ meta }) => [meta?.failureReason, meta?.errorCode, meta?.failureCause?.code]);
+      expect(searches).toEqual([
+        ['HTTP 503', 'http_503', 'http_503'],
+        ['Query had private details', 'private_data_query', 'private_data_query'],
+      ]);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(JSON.stringify(recorder.snapshot())).not.toContain('raw secret provider detail');
+      expect(isActivitySteps(recorder.snapshot())).toBe(true);
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('stores terminal packet results so a later Coach research pass starts no packet sessions', async () => {
+    const userDataPath = path.resolve('desktop', `.test-packet-idempotency-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const files = ['Resume.', 'Role packet.', 'Interview notes.']
+      .map((text, index) => ({ id: `packet-${index + 1}`, name: `Packet ${index + 1}.md`, label: `Packet ${index + 1}.md`, text }));
+    const packetSessions: string[] = [];
+    let researchPrompt: { packetFindings: { fileId: string; status: string }[] } | undefined;
+    const client = {
+      createSession: vi.fn(async (config: SessionConfig) => {
+        if (config.sessionId?.startsWith('packet-')) {
+          packetSessions.push(config.sessionId);
+          return {
+            on: () => () => {},
+            disconnect: async () => {},
+            sendAndWait: async ({ prompt }: { prompt: string }) => {
+              const { candidateFile } = JSON.parse(prompt) as { candidateFile: { fileId: string } };
+              if (candidateFile.fileId === 'packet-3') {
+                throw new AgentAdapterError('deadline', 'Packet worker timed out.', true);
+              }
+              const source = files.find(({ id }) => id === candidateFile.fileId)!;
+              await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
+                fileId: source.id,
+                summary: source.text,
+                findings: [{ text: source.text, quote: source.text }],
+              }, {} as never);
+              return { data: { content: '' } };
+            },
+          } as unknown as CopilotSession;
+        }
+        return {
+          on: () => () => {},
+          disconnect: async () => {},
+          sendAndWait: async ({ prompt }: { prompt: string }) => {
+            researchPrompt = JSON.parse(prompt);
+            return { data: { content: '' } };
+          },
+        } as unknown as CopilotSession;
+      }),
+      deleteSession: vi.fn(async () => []),
+    };
+    const internals = runtime as unknown as {
+      ensureClient: () => Promise<unknown>;
+      analyzePacketFiles: (packets: typeof files, options: never) => Promise<{ id: string; status: string }[]>;
+      runResearchWithTools: (request: never, options: never) => Promise<unknown>;
+    };
+    internals.ensureClient = async () => client;
+    const options = {
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'model',
+      apiKey: 'key',
+    } as never;
+
+    try {
+      const first = await internals.analyzePacketFiles(files, options);
+      expect(first.map(({ id, status }) => [id, status])).toEqual([
+        ['packet-1', 'analyzed'],
+        ['packet-2', 'analyzed'],
+        ['packet-3', 'timed_out'],
+      ]);
+      expect(packetSessions).toHaveLength(3);
+
+      await expect(internals.runResearchWithTools({
+        instructions: '',
+        publicContext: { company: 'Acme', role: 'Engineer' },
+        interviewType: 'Loop',
+        privateExcerpts: files,
+        publicLinks: [],
+        evidenceRevision: 'evidence-1',
+        bundleRevision: 'a'.repeat(64),
+        outputSchema: { type: 'object', properties: {} },
+      } as never, options)).rejects.toThrow();
+      expect(packetSessions).toHaveLength(3);
+      expect(researchPrompt?.packetFindings.map(({ fileId, status }) => [fileId, status])).toEqual([
+        ['packet-1', 'analyzed'],
+        ['packet-2', 'analyzed'],
+        ['packet-3', 'timed_out'],
+      ]);
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
+  it('retries a transient packet worker failure instead of caching it forever', async () => {
+    const userDataPath = path.resolve('desktop', `.test-packet-retryable-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath });
+    const packet = { id: 'packet-1', name: 'One.md', text: 'Candidate evidence.' };
+    let attempts = 0;
+    const client = {
+      createSession: vi.fn(async (config: SessionConfig) => ({
+        on: () => () => {},
+        disconnect: async () => {},
+        sendAndWait: async () => {
+          attempts += 1;
+          if (attempts === 1) {
+            throw new AgentAdapterError('provider_unavailable', 'Temporary provider failure.', true);
+          }
+          await config.tools?.find(({ name }) => name === 'submit_packet_findings')?.handler?.({
+            fileId: packet.id,
+            summary: packet.text,
+            findings: [{ text: packet.text, quote: packet.text }],
+          }, {} as never);
+          return { data: { content: '' } };
+        },
+      } as unknown as CopilotSession)),
+      deleteSession: vi.fn(async () => []),
+    };
+    const internals = runtime as unknown as {
+      ensureClient: () => Promise<unknown>;
+      analyzePacketFiles: (
+        packets: readonly typeof packet[],
+        options: never,
+      ) => Promise<{ status: string }[]>;
+    };
+    internals.ensureClient = async () => client;
+    const options = {
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'model',
+      apiKey: 'key',
+    } as never;
+    try {
+      await expect(internals.analyzePacketFiles([packet], options))
+        .resolves.toEqual([expect.objectContaining({ status: 'failed' })]);
+      await expect(internals.analyzePacketFiles([packet], options))
+        .resolves.toEqual([expect.objectContaining({ status: 'analyzed' })]);
+      expect(client.createSession).toHaveBeenCalledTimes(2);
+    } finally {
+      await fs.rm(userDataPath, { recursive: true, force: true });
+    }
+  });
+
   it('awaits setup-session deletion when a multi-turn packet refresh fails', async () => {
     const userDataPath = path.resolve('desktop', `.test-setup-packet-failure-${randomUUID()}`);
     const runtime = new CopilotSdkRuntime({ userDataPath });
@@ -1053,7 +1398,8 @@ describe('Copilot SDK helpers and transport invariants', () => {
         apiKey: 'key',
       } as never)).rejects.toThrow('Packet refresh failed.');
       expect(disconnected).toBe(true);
-      expect(client.deleteSession).toHaveBeenCalledTimes(3);
+      // The unchanged packet reuses its stored analysis, so only the first turn starts a packet worker.
+      expect(client.deleteSession).toHaveBeenCalledTimes(2);
       expect(internals.setupSessions.has('setup-conversation')).toBe(false);
       await expect(fs.access(packetDirectory)).rejects.toThrow();
     } finally {

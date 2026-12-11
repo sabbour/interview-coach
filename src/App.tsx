@@ -63,7 +63,7 @@ import {
   pendingSetupActivitySteps,
   recordLocalActivity,
 } from './activity-trace';
-import { SetupSourceSummaryRows, type PacketSourceStatus } from './setup-source-summary';
+import { SetupSourceSummaryRows, finalizePacketSources, type PacketSourceStatus } from './setup-source-summary';
 import { WindowControls } from './WindowControls';
 import { ResearchBrowserPanel } from './research-browser';
 import type { ResearchBrowserStatus } from '../desktop/browser-page-reader';
@@ -399,8 +399,8 @@ export async function buildPacketExcerpts(packets: readonly Packet[], _legacyBud
     source.omittedChars = 0;
     source.status = packet.extractionTruncated ? 'partial' : 'retrieval';
     source.reason = packet.extractionTruncated
-      ? 'File extraction reached its size limit. The packet worker will use the extracted text.'
-      : 'Queued for its own packet worker.';
+      ? 'File extraction reached its size limit.'
+      : undefined;
     excerpts.push({
       id,
       name: source.name.slice(0, 200),
@@ -543,7 +543,8 @@ function App() {
   const coachResultRequestsRef = useRef(new Set<string>());
   const [coachAudioNote, setCoachAudioNote] = useState('');
   const [coachPlayingKey, setCoachPlayingKey] = useState('');
-  const [coachRequestKind, setCoachRequestKind] = useState<'message' | 'approach'>('message');
+  const [coachRequestKind, setCoachRequestKind] = useState<'message' | 'approach' | 'approach-read'>('message');
+  const [approachReadOpen, setApproachReadOpen] = useState(false);
   const [spokenTurn, setSpokenTurn] = useState(false);
   const [speakerState, setSpeakerState] = useState(false);
   const [audioNote, setAudioNote] = useState('');
@@ -670,12 +671,17 @@ function App() {
     const browser = window.interviewCoach?.researchBrowser;
     if (!browser) return;
     return browser.onStatus((status) => {
+      if (screenRef.current !== 'setup') return;
       setResearchBrowserStatus((current) => {
         if (current?.readId === status.readId) return status;
         return status.state === 'loading' ? status : current;
       });
     });
   }, []);
+
+  useEffect(() => {
+    if (screen !== 'setup') setResearchBrowserStatus(null);
+  }, [screen]);
 
   useEffect(() => {
     setSetupCommandIndex(0);
@@ -744,6 +750,8 @@ function App() {
     && setupQuery !== null
     && dismissedSetupCommandQuery !== setupQuery;
   const latestCoachKey = [...coachThread].reverse().find(({ role }) => role === 'coach')?.key ?? '';
+  const latestApproach = coachThread.filter((turn, index) => turn.role === 'coach'
+    && coachThread[index - 1]?.role === 'user' && coachThread[index - 1].text === COACH_APPROACH_MESSAGE).at(-1);
   const setupActivitySteps = pendingSetupActivitySteps(
     activitySteps,
     setupActivityTarget,
@@ -805,6 +813,13 @@ function App() {
     ? selectCoachEvaluationSteps(activitySteps, coachEvaluation)
     : [];
   const runtimeFeedback = session ? usesRuntimeFeedback(session) : false;
+  const approachRequestBlocked = !isDesktopApp
+    || !currentQuestion?.rubricAnchors
+    || coachRequestPending
+    || assessmentPending
+    || pausePending
+    || listening
+    || speechCapturePending;
   const evaluatedAnswer = session && coachEvaluation?.interviewId === session.id
     ? session.answers[coachEvaluation.questionId]
     : undefined;
@@ -965,6 +980,8 @@ function App() {
     if (!window.interviewCoach) throw new Error('Desktop bridge is unavailable.');
     const urls = urlsFromText(brief);
     const { excerpts: packetExcerpts } = await buildPacketExcerpts(selectedPacket);
+    // The research browser belongs to Setup. Main closes its view when prepare starts.
+    setResearchBrowserStatus(null);
     return window.interviewCoach.interview.prepare({
       interviewId,
       publicContext: {
@@ -2067,7 +2084,7 @@ function App() {
     });
   };
 
-  const askCoachWith = async (kind: 'message' | 'approach') => {
+  const askCoachWith = async (kind: 'message' | 'approach', { speak = true } = {}) => {
     if (!session || !currentQuestion || coachRequestRef.current || pausePendingRef.current
       || speechCapturePending || !window.interviewCoach) return;
     if (kind === 'message'
@@ -2080,7 +2097,7 @@ function App() {
     };
     coachRequestRef.current = request;
     setCoachRequestPending(true);
-    setCoachRequestKind(kind);
+    setCoachRequestKind(kind === 'approach' && !speak ? 'approach-read' : kind);
     const questionKey = `${session.id}:${currentQuestion.id}`;
     const ownsRequest = () => coachRequestRef.current?.id === request.id
       && coachConversationKeyRef.current === questionKey;
@@ -2139,6 +2156,7 @@ function App() {
         if (turn) {
           updateCoachThread([...coachThreadRef.current, turn]);
           if (kind === 'approach'
+            && speak
             && screenRef.current === 'call'
             && !pausePendingRef.current
             && !assessmentPendingRef.current
@@ -2159,6 +2177,17 @@ function App() {
   };
 
   const sendCoachMessage = () => askCoachWith('message');
+
+  // Read approach shows the latest approach text inline. It asks Coach for text only when none
+  // exists yet, and it never requests audio.
+  const toggleReadApproach = () => {
+    if (approachReadOpen) {
+      setApproachReadOpen(false);
+      return;
+    }
+    setApproachReadOpen(true);
+    if (!latestApproach) void askCoachWith('approach', { speak: false });
+  };
 
   const hearCoachReply = async (turn: CoachTurn) => {
     if (!turn.key || !session || !currentQuestion) return;
@@ -2319,6 +2348,7 @@ function App() {
     setCoachRequestPending(Boolean(coach?.request));
     setCoachRequestError('');
     setCoachRequestKind(coach?.request?.kind ?? 'message');
+    setApproachReadOpen(false);
     setCoachAudioNote('');
   };
 
@@ -2744,14 +2774,7 @@ function App() {
         setSetupMessage(reply.message);
         return;
       }
-      const finalPacketSources = reply.sources?.packetStatuses?.length
-        ? packetSources.map((source) => {
-            const analyzed = reply.sources!.packetStatuses!.find(({ id }) => id === source.id);
-            return analyzed
-              ? { ...source, status: analyzed.status, reason: analyzed.reason }
-              : source;
-          })
-        : packetSources;
+      const finalPacketSources = finalizePacketSources(packetSources, reply.sources?.packetStatuses);
       setSetupActivityTarget(null);
       setSetupReply(reply);
       setSetupMessages([...turns, {
@@ -2820,6 +2843,7 @@ function App() {
     setSetupAnnouncement('');
     setPrepareInterviewId(null);
     setSetupActivityTarget(null);
+    setResearchBrowserStatus(null);
     setActivitySteps([]);
     setSetupDictationListening(false);
     setSetupDictationPending(false);
@@ -4663,7 +4687,7 @@ function App() {
       )}
 
       {screen === 'call' && session && currentQuestion && (
-        <main className={`call-screen${researchBrowserStatus ? ' call-screen--research' : ''}`}>
+        <main className="call-screen">
           <section className="interview-stage" aria-labelledby="question-title">
             <div className="stage-context">
               <span>{session.role}</span>
@@ -4714,15 +4738,136 @@ function App() {
             </div>
           </section>
 
-          {researchBrowserStatus && (
-            <ResearchBrowserPanel
-              status={researchBrowserStatus}
-              visible={!settingsOpen}
-              onDismiss={() => setResearchBrowserStatus(null)}
-            />
-          )}
+          <section className="guide-pane" aria-label="Answer guide and approach">
+            <div className="pane-heading">
+              <h2>Answer guide</h2>
+              <span>{liveCovered.length} of {currentQuestion.points.length} covered</span>
+            </div>
+            {savedAnswer?.coverageStatus && (
+              <p className="coverage-status" role="status">
+                {savedAnswer.coverageStatus === 'pending'
+                  ? 'Coach is checking coverage…'
+                  : savedAnswer.coverageStatus === 'decision'
+                    ? 'Decision-1 assessed coverage'
+                    : savedAnswer.coverageStatus === 'coach'
+                      ? 'Coach assessed coverage'
+                      : 'Coach coverage is unavailable'}
+              </p>
+            )}
+            <ol className="answer-points">
+              {currentQuestion.points.map((point) => {
+                const covered = liveCovered.includes(point.id);
+                return (
+                  <li key={point.id} className={covered ? 'covered' : ''}>
+                    <span className="point-state">
+                      {covered && <Icon name="check" size={14} />}
+                    </span>
+                    <span>{point.label}</span>
+                    <strong>{covered ? 'Covered' : 'Open'}</strong>
+                  </li>
+                );
+              })}
+            </ol>
+            <ActivityTrace label="Interview activity" steps={callActivitySteps} />
+            <div className={`feedback-cue${feedbackPlaying || feedbackPlaybackPending
+              ? ' feedback-cue--speaking'
+              : ''}`}
+            >
+              <div className="coach-identity">
+                <span className="coach-avatar">
+                  <img src="/coach-avatar.jpg" alt="" />
+                  <span className="coach-voice-bars" aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                </span>
+                <span className="coach-role">
+                  <strong>Coach</strong>
+                  <span aria-live="polite">
+                    {feedbackPlaying ? 'Speaking' : feedbackPlaybackPending ? 'Preparing' : 'Ready'}
+                  </span>
+                </span>
+              </div>
+              <div className="feedback-cue-copy">
+                <span>{playingLastAnswerFeedback ? 'From your previous answer' : 'For this question'}</span>
+                <strong>
+                  {playingLastAnswerFeedback
+                    ? 'Feedback on your last answer'
+                    : runtimeFeedback
+                    ? 'Want a suggested approach?'
+                    : feedback.pending ? 'Feedback waits until you finish your answer' : 'Hear feedback when you are ready'}
+                </strong>
+              </div>
+              {runtimeFeedback ? (
+                <div className="coach-approach">
+                  <button
+                    type="button"
+                    onClick={() => void askCoachWith('approach')}
+                    disabled={approachRequestBlocked}
+                  >
+                    <Icon name="play" size={16} />
+                    {coachRequestPending && coachRequestKind === 'approach' ? 'Preparing approach…' : 'Hear approach'}
+                  </button>
+                  <button
+                    type="button"
+                    aria-expanded={approachReadOpen}
+                    aria-controls="coach-approach-text"
+                    onClick={toggleReadApproach}
+                    disabled={!approachReadOpen && !latestApproach && approachRequestBlocked}
+                  >
+                    <Icon name="document" size={16} />
+                    Read approach
+                  </button>
+                </div>
+              ) : (
+                <div className="feedback-actions">
+                  {feedback.pending ? (
+                    <span className="feedback-queued" role="status">Feedback queued</span>
+                  ) : (!feedback.answerActive || feedbackPlaying || feedbackPlaybackPending) ? (
+                    <button
+                      type="button"
+                      aria-pressed={feedbackPlaying || feedbackPlaybackPending}
+                      disabled={assessmentPending
+                        || (feedback.played && !feedbackPlaying && !feedbackPlaybackPending)}
+                      onClick={feedbackPlaying || feedbackPlaybackPending ? stopAudio : chooseFeedback}
+                    >
+                      <Icon name={feedbackPlaying || feedbackPlaybackPending ? 'stop' : 'play'} size={16} />
+                      {feedbackPlaying || feedbackPlaybackPending ? 'Stop feedback' : 'Hear feedback'}
+                    </button>
+                  ) : null}
+                </div>
+              )}
+              {runtimeFeedback && (
+                <div
+                  id="coach-approach-text"
+                  className="coach-approach-text"
+                  role="region"
+                  aria-label="Suggested approach"
+                  hidden={!approachReadOpen}
+                >
+                  {latestApproach ? (
+                    <MarkdownText text={latestApproach.text} />
+                  ) : coachRequestPending && coachRequestKind === 'approach-read' ? (
+                    <p role="status">Preparing approach…</p>
+                  ) : (
+                    <p>{coachRequestError || 'Coach has not suggested an approach yet.'}</p>
+                  )}
+                </div>
+              )}
+              {coachAudioNote && (
+                <p className="coach-audio-note" role="status">{coachAudioNote}</p>
+              )}
+            </div>
+            {!runtimeFeedback && savedAnswer && feedback.played && (
+              <div className="answer-feedback" aria-live="polite">
+                <strong>Coach note</strong>
+                <MarkdownText text={currentQuestion.feedback} />
+              </div>
+            )}
+          </section>
 
-          <aside className="answer-pane" aria-label="Interview and Coach">
+          <aside className="answer-pane" aria-label="Your response and Coach">
             <div
               className="answer-content"
               ref={answerContentRef}
@@ -4735,36 +4880,6 @@ function App() {
                 );
               }}
             >
-              <div className="pane-heading">
-                <h2>Answer guide</h2>
-                <span>{liveCovered.length} of {currentQuestion.points.length} covered</span>
-              </div>
-              {savedAnswer?.coverageStatus && (
-                <p className="coverage-status" role="status">
-                  {savedAnswer.coverageStatus === 'pending'
-                    ? 'Coach is checking coverage…'
-                    : savedAnswer.coverageStatus === 'decision'
-                      ? 'Decision-1 assessed coverage'
-                      : savedAnswer.coverageStatus === 'coach'
-                        ? 'Coach assessed coverage'
-                        : 'Coach coverage is unavailable'}
-                </p>
-              )}
-              <ol className="answer-points">
-                {currentQuestion.points.map((point) => {
-                  const covered = liveCovered.includes(point.id);
-                  return (
-                    <li key={point.id} className={covered ? 'covered' : ''}>
-                      <span className="point-state">
-                        {covered && <Icon name="check" size={14} />}
-                      </span>
-                      <span>{point.label}</span>
-                      <strong>{covered ? 'Covered' : 'Open'}</strong>
-                    </li>
-                  );
-                })}
-              </ol>
-              <ActivityTrace label="Interview activity" steps={callActivitySteps} />
               {coachEvaluation?.interviewId === session.id && (
                 <div className="coach-evaluation" aria-label="Coach evaluation">
                   <div className="coach-evaluation-heading">
@@ -4843,81 +4958,6 @@ function App() {
                       End practice
                     </button>
                   </div>
-                </div>
-              )}
-              <div className={`feedback-cue${feedbackPlaying || feedbackPlaybackPending
-                ? ' feedback-cue--speaking'
-                : ''}`}
-              >
-                <div className="coach-identity">
-                  <span className="coach-avatar">
-                    <img src="/coach-avatar.jpg" alt="" />
-                    <span className="coach-voice-bars" aria-hidden="true">
-                      <i />
-                      <i />
-                      <i />
-                    </span>
-                  </span>
-                  <span className="coach-role">
-                    <strong>Coach</strong>
-                    <span aria-live="polite">
-                      {feedbackPlaying ? 'Speaking' : feedbackPlaybackPending ? 'Preparing' : 'Ready'}
-                    </span>
-                  </span>
-                </div>
-                <div className="feedback-cue-copy">
-                  <span>{playingLastAnswerFeedback ? 'From your previous answer' : 'For this question'}</span>
-                  <strong>
-                    {playingLastAnswerFeedback
-                      ? 'Feedback on your last answer'
-                      : runtimeFeedback
-                      ? 'Want a suggested approach?'
-                      : feedback.pending ? 'Feedback waits until you finish your answer' : 'Hear feedback when you are ready'}
-                  </strong>
-                </div>
-                {runtimeFeedback ? (
-                  <div className="coach-approach">
-                    <button
-                      type="button"
-                      onClick={() => void askCoachWith('approach')}
-                      disabled={!isDesktopApp
-                        || !currentQuestion.rubricAnchors
-                        || coachRequestPending
-                        || assessmentPending
-                        || pausePending
-                        || listening
-                        || speechCapturePending}
-                    >
-                      <Icon name="play" size={16} />
-                      {coachRequestPending && coachRequestKind === 'approach' ? 'Preparing approach…' : 'Hear approach'}
-                    </button>
-                  </div>
-                ) : (
-                  <div className="feedback-actions">
-                    {feedback.pending ? (
-                      <span className="feedback-queued" role="status">Feedback queued</span>
-                    ) : (!feedback.answerActive || feedbackPlaying || feedbackPlaybackPending) ? (
-                      <button
-                        type="button"
-                        aria-pressed={feedbackPlaying || feedbackPlaybackPending}
-                        disabled={assessmentPending
-                          || (feedback.played && !feedbackPlaying && !feedbackPlaybackPending)}
-                        onClick={feedbackPlaying || feedbackPlaybackPending ? stopAudio : chooseFeedback}
-                      >
-                        <Icon name={feedbackPlaying || feedbackPlaybackPending ? 'stop' : 'play'} size={16} />
-                        {feedbackPlaying || feedbackPlaybackPending ? 'Stop feedback' : 'Hear feedback'}
-                      </button>
-                    ) : null}
-                  </div>
-                )}
-                {coachAudioNote && (
-                  <p className="coach-audio-note" role="status">{coachAudioNote}</p>
-                )}
-              </div>
-              {!runtimeFeedback && savedAnswer && feedback.played && (
-                <div className="answer-feedback" aria-live="polite">
-                  <strong>Coach note</strong>
-                  <MarkdownText text={currentQuestion.feedback} />
                 </div>
               )}
               <section className="coach-thread" aria-label="Coach conversation for this question">
