@@ -177,7 +177,7 @@ function connectionErrorCopy(code: ConnectionErrorCode) {
     case 'store_unavailable': return 'Windows Credential Manager is unavailable.';
     case 'access_denied': return 'Windows denied access to the saved key.';
     case 'rate_limited': return 'The service is rate limited. Try again shortly.';
-    case 'timeout': return 'The connection test timed out.';
+    case 'timeout': return 'The request timed out. Try again.';
     case 'redirect_rejected': return 'The service redirect was rejected.';
     case 'provider_unavailable': return 'The service is unavailable. Check the endpoint and deployment.';
   }

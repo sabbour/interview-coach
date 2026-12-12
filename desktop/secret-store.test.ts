@@ -77,22 +77,53 @@ describe('Windows Credential Manager store', () => {
     await expect(read).resolves.toBe('synthetic-value');
   });
 
-  it('kills a hung helper process tree and lets the next operation run', async () => {
+  it('retries one timed-out read without reporting the key as missing', async () => {
     const store = new WindowsCredentialSecretStore('store.ps1', 'win32');
-    const hung = store.get(target('foundry'));
-    const hungResult = expect(hung).rejects.toMatchObject({ code: 'timeout' });
-    const next = store.get(target('decision'));
+    const read = store.get(target('foundry'));
     await vi.advanceTimersByTimeAsync(20_000);
-    await hungResult;
 
     expect(killers).toHaveLength(1);
     expect(killers[0].args).toEqual(['/PID', String(children[0].pid), '/T', '/F']);
     expect(children[0].kill).not.toHaveBeenCalled();
     killers[0].child.emit('exit', 0);
     expect(children[0].kill).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(children).toHaveLength(2);
+    children[1].reply({ ok: true, found: true, secret: 'synthetic-value' });
+    await expect(read).resolves.toBe('synthetic-value');
+  });
+
+  it('rejects after a second timeout and lets queued operations run', async () => {
+    const store = new WindowsCredentialSecretStore('store.ps1', 'win32');
+    const hung = store.get(target('foundry'));
+    const hungResult = expect(hung).rejects.toMatchObject({ code: 'timeout' });
+    const next = store.get(target('decision'));
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(killers).toHaveLength(1);
+    killers[0].child.emit('exit', 0);
+    await vi.advanceTimersByTimeAsync(0);
 
     expect(children).toHaveLength(2);
     children[1].reply({ ok: true, found: false });
     await expect(next).resolves.toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(children).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await hungResult;
+    expect(killers).toHaveLength(2);
+  });
+
+  it('does not retry non-timeout store errors', async () => {
+    const store = new WindowsCredentialSecretStore('store.ps1', 'win32');
+    const read = store.get(target('foundry'));
+    await vi.advanceTimersByTimeAsync(0);
+
+    children[0].reply({ ok: false, error: 'access_denied' });
+
+    await expect(read).rejects.toMatchObject({ code: 'access_denied' });
+    expect(children).toHaveLength(1);
   });
 });

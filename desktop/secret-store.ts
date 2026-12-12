@@ -53,7 +53,13 @@ export class WindowsCredentialSecretStore implements SecretStore {
   ) {}
 
   async get(target: string) {
-    const reply = await this.invoke('read', target);
+    let reply: StoreReply & { ok: true };
+    try {
+      reply = await this.invoke('read', target);
+    } catch (error) {
+      if (!(error instanceof SecretStoreError) || error.code !== 'timeout') throw error;
+      reply = await this.invoke('read', target);
+    }
     if (!reply.found) return null;
     if (typeof reply.secret !== 'string') throw new SecretStoreError('store_unavailable');
     return reply.secret;

@@ -876,10 +876,14 @@ function App() {
     providerSettings,
     connectionKeyStatuses.foundry,
   );
+  const foundryKeyStatusUnavailable = connectionKeyStatuses.foundry.endpoint
+    === providerSettings.responsesEndpoint
+    && connectionKeyStatuses.foundry.error !== undefined;
   const showFoundrySetupCue = isDesktopApp
     && screen === 'setup'
     && providerSettingsHydrated
     && foundryKeyStatusHydrated
+    && !foundryKeyStatusUnavailable
     && !foundryConfigured;
 
   useEffect(() => {
