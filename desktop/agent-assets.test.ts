@@ -254,14 +254,57 @@ describe('editable agent assets', () => {
         properties: Record<string, unknown>;
         required: string[];
       };
-      expect(migratedCustomProbeSchema.properties.localPolicyNote).toEqual({ type: 'string' });
-      expect(migratedCustomProbeSchema).toEqual(customizedProbeSchema);
+      expect(migratedCustomProbeSchema.properties.localPolicyNote).toBeUndefined();
+      expect(migratedCustomProbeSchema).toEqual(defaultProbeSchema);
       const migratedCustomObserveSchema = JSON.parse(await readFile(observeSchemaPath, 'utf8')) as {
         properties: Record<string, unknown>;
         required: string[];
       };
-      expect(migratedCustomObserveSchema.properties.localCoachNote).toEqual({ type: 'string' });
-      expect(migratedCustomObserveSchema).toEqual(customizedObserveSchema);
+      expect(migratedCustomObserveSchema.properties.localCoachNote).toBeUndefined();
+      expect(await readFile(observeSchemaPath, 'utf8')).toBe(
+        await readFile(path.join(defaultRoot, 'schemas', 'observe.input.schema.json'), 'utf8'),
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('replaces a stale prepare contract that rejected packet research', async () => {
+    const root = path.resolve('desktop', `.test-stale-prepare-schema-${randomUUID()}`);
+    const localRoot = path.join(root, 'profile');
+    const store = new AgentAssetStore(defaultRoot, localRoot);
+    try {
+      await store.initialize();
+      const schemaPath = path.join(localRoot, 'schemas', 'prepare.input.schema.json');
+      const stale = JSON.parse(await readFile(schemaPath, 'utf8')) as {
+        properties: { company?: unknown };
+        definitions: {
+          roleBrief: { properties: { stage?: unknown; frameworkClaims?: unknown } };
+          claim: { properties: { packetKind?: unknown; packetField?: unknown } };
+        };
+      };
+      delete stale.properties.company;
+      delete stale.definitions.roleBrief.properties.stage;
+      delete stale.definitions.roleBrief.properties.frameworkClaims;
+      delete stale.definitions.claim.properties.packetKind;
+      delete stale.definitions.claim.properties.packetField;
+      await writeFile(schemaPath, `${JSON.stringify(stale, null, 2)}\n`, 'utf8');
+
+      const bundle = await store.loadCurrent();
+      const definitions = bundle.schemas['prepare.input'].definitions as {
+        roleBrief: { properties: Record<string, unknown> };
+        claim: { properties: Record<string, unknown> };
+      };
+      const roleBrief = definitions.roleBrief;
+      const claim = definitions.claim;
+
+      expect(roleBrief.properties.stage).toEqual({ type: 'string', minLength: 1, maxLength: 200 });
+      expect(roleBrief.properties.frameworkClaims).toBeDefined();
+      expect(claim.properties.packetKind).toBeDefined();
+      expect(claim.properties.packetField).toBeDefined();
+      expect(await readFile(schemaPath, 'utf8')).toBe(
+        await readFile(path.join(defaultRoot, 'schemas', 'prepare.input.schema.json'), 'utf8'),
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -399,6 +399,7 @@ export class AgentAssetStore {
         const historicalHash = Buffer.from(currentText).equals(current)
           ? hash(currentText.replace(/\r\n/g, '\n')) : currentHash;
         if (restore
+          || relativePath.startsWith('schemas/')
           || (isRecord(previous) && Object.hasOwn(previous, relativePath) && previous[relativePath] === currentHash)
           || (Object.hasOwn(HISTORICAL_DEFAULT_HASHES, relativePath)
             && HISTORICAL_DEFAULT_HASHES[relativePath].includes(historicalHash))) {

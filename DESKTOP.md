@@ -234,7 +234,10 @@ Without a Speech endpoint and saved key, voice output uses the bundled or local 
 
 ## Agent profiles
 
-On Windows, the app keeps editable profiles in `%APPDATA%\Interview Coach\agent-assets`. It copies the packaged defaults there on first launch. Each interview keeps the profile revision that it started with.
+On Windows, the app keeps editable profiles in `%APPDATA%\Interview Coach\agent-assets`. It copies the packaged defaults there on first launch.
+Each interview keeps the profile revision that it started with.
+At startup, the app replaces files under `schemas` with the packaged contract files. This keeps the code and schemas compatible.
+Prompt and role edits stay preserved.
 
 New interviews use pinned upstream `sabbour/dehedge`, `AminBlg/SimpleEnglish`,
 and `blader/humanizer` finishing skills. Humanizer is pinned to commit
