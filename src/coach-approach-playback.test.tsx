@@ -58,12 +58,20 @@ const ROLE_BRIEF: PrepareReply['roleBrief'] = {
   sourceStatus: 'general_only',
 };
 
-type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void };
+type Deferred<T> = {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason: unknown) => void;
+};
 
 function deferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
 }
 
 class FakeAudio {
@@ -442,6 +450,8 @@ it('preserves the Coach conversation and unsent draft while pausing and resuming
   expect(thread()).toEqual(messages);
   await act(async () => buttonNamed(call.container, 'Read approach').click());
   expect(call.approachText()).toContain(APPROACH);
+  expect(call.container.querySelector('#coach-approach-text')?.closest('.coach-thread')).not.toBeNull();
+  expect(call.container.querySelector('#coach-approach-text')?.closest('.guide-pane')).toBeNull();
   expect(call.coachRequests).toHaveLength(2);
   expect(call.container.querySelector<HTMLTextAreaElement>('#answer-draft')?.value).toBe(draft);
 });
@@ -907,10 +917,12 @@ it('lays out the question, answer guide, and response with Coach as three ordere
   expect(call.container.querySelector('.research-browser')).toBeNull();
 });
 
-it('reads the approach inline without any audio request', async () => {
+it('reads the approach in Coach without adding a turn or requesting audio', async () => {
   const call = await startCall();
   const read = () => buttonNamed(call.container, 'Read approach');
   const text = () => call.container.querySelector<HTMLElement>('#coach-approach-text')!;
+  const scrollIntoView = vi.fn();
+  text().scrollIntoView = scrollIntoView;
   await waitFor(() => !read().disabled, 'Read approach');
   expect(read().type).toBe('button');
   expect(read().getAttribute('aria-controls')).toBe(text().id);
@@ -921,13 +933,20 @@ it('reads the approach inline without any audio request', async () => {
   await act(async () => read().click());
   expect(read().getAttribute('aria-expanded')).toBe('true');
   expect(text().hidden).toBe(false);
+  expect(text().closest('.coach-thread')).not.toBeNull();
+  expect(text().closest('.guide-pane')).toBeNull();
+  expect(text().getAttribute('aria-live')).toBeNull();
+  expect(scrollIntoView).toHaveBeenCalledWith({ block: 'start' });
+  expect(document.activeElement).toBe(text());
+  expect(call.container.querySelector('.coach-thread-empty')).toBeNull();
   await waitFor(() => call.coachRequests.length === 1, 'the approach text request');
   expect(text().textContent).toContain('Preparing approach…');
+  expect(text().querySelector('[role="status"]')?.textContent).toContain('Preparing approach…');
   await act(async () => call.coachRequests[0].reply.resolve(APPROACH));
   await waitFor(() => text().textContent?.includes(APPROACH) ?? false, 'the inline approach');
+  expect(text().querySelector('[role="status"]')?.textContent).toContain('Suggested approach is ready.');
   expect(call.coachTurns()).toEqual([]);
   expect(call.coachActivity()).not.toContain(call.coachRequests[0].request.message);
-  expect(call.coachActivity()).not.toContain(APPROACH);
   await settle();
   expect(call.synthesized).not.toContain(APPROACH);
   expect(call.played.slice(playedBefore)).toEqual([]);
@@ -938,6 +957,62 @@ it('reads the approach inline without any audio request', async () => {
   await act(async () => read().click());
   expect(text().textContent).toContain(APPROACH);
   expect(call.coachRequests).toHaveLength(1);
+});
+
+it('renders a failed Read approach request in the Coach region', async () => {
+  const call = await startCall();
+  const read = () => buttonNamed(call.container, 'Read approach');
+  const region = () => call.container.querySelector<HTMLElement>('#coach-approach-text')!;
+
+  await act(async () => read().click());
+  await waitFor(() => call.coachRequests.length === 1, 'the approach text request');
+  await act(async () => call.coachRequests[0].reply.reject(new Error('fixture failure')));
+  await waitFor(
+    () => region().textContent?.includes('Coach could not suggest an approach. Try again.') ?? false,
+    'the approach error',
+  );
+
+  expect(region().closest('.coach-thread')).not.toBeNull();
+  expect(region().closest('.guide-pane')).toBeNull();
+  expect(region().querySelector('[role="status"]')?.textContent)
+    .toContain('Coach could not suggest an approach. Try again.');
+  expect(call.coachTurns()).toEqual([]);
+  expect(call.played).not.toContain(APPROACH);
+});
+
+it('does not scroll or focus the approach region for Hear approach', async () => {
+  const call = await startCall();
+  const hear = buttonNamed(call.container, 'Hear approach');
+  const region = call.container.querySelector<HTMLElement>('#coach-approach-text')!;
+  const scrollIntoView = vi.fn();
+  region.scrollIntoView = scrollIntoView;
+  hear.focus();
+
+  await act(async () => hear.click());
+  await waitFor(() => call.coachRequests.length === 1, 'the spoken approach request');
+
+  expect(region.hidden).toBe(false);
+  expect(scrollIntoView).not.toHaveBeenCalled();
+  expect(document.activeElement).not.toBe(region);
+});
+
+it('keeps Coach from bottom-pinning away from an open approach', async () => {
+  const call = await startCall();
+  const read = buttonNamed(call.container, 'Read approach');
+  const region = call.container.querySelector<HTMLElement>('#coach-approach-text')!;
+  const content = call.container.querySelector<HTMLElement>('.answer-content')!;
+  region.scrollIntoView = vi.fn();
+  Object.defineProperty(content, 'scrollHeight', { configurable: true, value: 600 });
+  content.scrollTop = 0;
+
+  await act(async () => read.click());
+  await waitFor(() => call.coachRequests.length === 1, 'the approach text request');
+  content.scrollTop = 0;
+  await act(async () => call.coachRequests[0].reply.resolve(APPROACH));
+  await waitFor(() => region.textContent?.includes(APPROACH) ?? false, 'the ready approach');
+
+  expect(document.activeElement).toBe(region);
+  expect(content.scrollTop).toBe(0);
 });
 
 it('reads an approach the candidate already heard without asking Coach again', async () => {

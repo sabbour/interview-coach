@@ -1858,6 +1858,10 @@ button:disabled {
   margin: 0;
 }
 
+.coach-thread > .coach-approach-text {
+  margin-top: 18px;
+}
+
 .coach-audio-note {
   grid-column: 1 / -1;
   margin: 0;

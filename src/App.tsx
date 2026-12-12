@@ -620,9 +620,19 @@ function App() {
   const composerDestinationIntentRef = useRef<ComposerDestination>('interviewer');
   const coachRequestRef = useRef<CoachRequestIdentity | null>(null);
   const coachThreadRef = useRef<CoachTurn[]>([]);
+  const approachReadRegionRef = useRef<HTMLDivElement>(null);
+  const focusApproachReadRef = useRef(false);
   sessionRef.current = session;
   screenRef.current = screen;
   composerDestinationRef.current = composerDestination;
+
+  useLayoutEffect(() => {
+    if (!approachReadOpen || !focusApproachReadRef.current) return;
+    focusApproachReadRef.current = false;
+    const region = approachReadRegionRef.current;
+    region?.scrollIntoView({ block: 'start' });
+    region?.focus({ preventScroll: true });
+  }, [approachReadOpen]);
 
   const updateSessionState = (
     update: (current: InterviewSession | null) => InterviewSession | null,
@@ -2234,6 +2244,7 @@ function App() {
       setApproachReadOpen(false);
       return;
     }
+    focusApproachReadRef.current = true;
     setApproachReadOpen(true);
     if (!latestApproach) void askCoachWith('approach', { speak: false });
   };
@@ -2494,7 +2505,8 @@ function App() {
 
   useLayoutEffect(() => {
     const content = answerContentRef.current;
-    if (content && answerScrollNearBottomRef.current) {
+    if (content && answerScrollNearBottomRef.current
+      && !approachReadRegionRef.current?.contains(document.activeElement)) {
       content.scrollTop = content.scrollHeight;
     }
   }, [
@@ -4925,23 +4937,6 @@ function App() {
                   ) : null}
                 </div>
               )}
-              {runtimeFeedback && (
-                <div
-                  id="coach-approach-text"
-                  className="coach-approach-text"
-                  role="region"
-                  aria-label="Suggested approach"
-                  hidden={!approachReadOpen}
-                >
-                  {latestApproach ? (
-                    <MarkdownText text={latestApproach.text} />
-                  ) : coachRequestPending && coachRequestKind !== 'message' ? (
-                    <p role="status">Preparing approach…</p>
-                  ) : (
-                    <p>{(coachRequestKind !== 'message' && coachRequestError) || 'Coach has not suggested an approach yet.'}</p>
-                  )}
-                </div>
-              )}
               {coachAudioNote && (
                 <p className="coach-audio-note" role="status">{coachAudioNote}</p>
               )}
@@ -5055,6 +5050,31 @@ function App() {
                 <p className="coach-pane-copy">
                   Ask Coach about this question or the guide. Your answer draft stays unchanged.
                 </p>
+                {runtimeFeedback && (
+                  <div
+                    id="coach-approach-text"
+                    className="coach-approach-text"
+                    role="region"
+                    aria-label="Suggested approach"
+                    tabIndex={-1}
+                    ref={approachReadRegionRef}
+                    hidden={!approachReadOpen}
+                  >
+                    {latestApproach ? (
+                      <>
+                        <p className="sr-only" role="status">Suggested approach is ready.</p>
+                        <MarkdownText text={latestApproach.text} />
+                      </>
+                    ) : coachRequestPending && coachRequestKind !== 'message' ? (
+                      <p role="status">Preparing approach…</p>
+                    ) : (
+                      <p role="status">
+                        {(coachRequestKind !== 'message' && coachRequestError)
+                          || 'Coach has not suggested an approach yet.'}
+                      </p>
+                    )}
+                  </div>
+                )}
                 {coachRequestPending && coachRequestKind === 'message' && (
                   <div className="coach-request-status" role="status">
                     <span className="activity-trace__spinner" aria-hidden="true" />
@@ -5064,7 +5084,8 @@ function App() {
                 {coachRequestError && coachRequestKind === 'message' && (
                   <p className="assessment-error" role="alert">{coachRequestError}</p>
                 )}
-                {coachThread.length === 0 && !(coachRequestPending && coachRequestKind === 'message') && (
+                {coachThread.length === 0 && !approachReadOpen
+                  && !(coachRequestPending && coachRequestKind === 'message') && (
                   <p className="coach-thread-empty">Your conversation with Coach will appear here.</p>
                 )}
                 {coachThread.map((turn, index) => (
