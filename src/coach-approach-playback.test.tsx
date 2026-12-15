@@ -47,6 +47,7 @@ const PRACTICE_QUESTION = {
   followUpIntent: null,
   anchors: ANCHORS,
 };
+const ALIGNED_QUESTION = QUESTION;
 const ROLE_BRIEF: PrepareReply['roleBrief'] = {
   roleScope: 'Product manager',
   seniority: 'Senior',
@@ -175,8 +176,11 @@ type SetupBrowserTestControls = {
 
 async function startCall({
   feedback = null as string | null, holdTurn = false, rejectTurns = 0, failFirstProbe = false,
-  feedbackOnce = false, noFollowUp = false,
+  feedbackOnce = false, noFollowUp = false, singleFollowUp = false, rejectReplacement = false,
+  missedOpportunities = [] as { anchorId: string; text: string; claimId?: string }[],
   savedAttempt = null as attempts.SavedAttempt | null,
+  savedLaunch = 'resume' as 'resume' | 'fresh',
+  beforeSavedLaunch = undefined as ((container: Element) => Promise<void>) | undefined,
   prefetch = undefined as InterviewCoachAPI['interview']['prefetch'] | undefined,
   openCapture = undefined as InterviewCoachAPI['speech']['openCapture'] | undefined,
   beforePrepareReply = undefined as (() => Promise<void>) | undefined,
@@ -199,6 +203,7 @@ async function startCall({
   const submittedTurns: SubmittedTurn[] = [];
   const turnGate = holdTurn ? deferred<void>() : null;
   const skipQuestion = vi.fn(async () => {});
+  const coverage = vi.fn((_turn: SubmittedTurn) => new Promise(() => {}));
   const cancelPrefetch = vi.fn<InterviewCoachAPI['interview']['cancelPrefetch']>(
     async ({ interviewId, sequence }) => ({ interviewId, sequence, cancelled: true }),
   );
@@ -211,7 +216,36 @@ async function startCall({
     },
     ...REVISIONS,
     ...(feedback && (!feedbackOnce || coachFeedback.mock.calls.length === 1)
-      ? { status: 'ready' as const, feedback: { strength: null, improvement: feedback } }
+      ? {
+          status: 'ready' as const,
+          feedback: { strength: null, improvement: feedback, missedOpportunities },
+          observations: turn.rubric.map((anchor, index) => ({
+            id: `${turn.turnId}:${anchor.id}`,
+            answerId: turn.turnId,
+            questionId: turn.question.id,
+            anchorId: anchor.id,
+            rating: index === 0 ? 'missing' as const : 'covered' as const,
+            quote: index === 0 ? null : turn.committedAnswer.text.slice(0, 1),
+            quoteRange: index === 0 ? null : { start: 0, end: 1 },
+            reason: index === 0 ? 'Add this evidence.' : 'Specific evidence.',
+            provenance: {
+              operation: 'observe' as const,
+              interviewId: turn.interviewId,
+              requestId: `observe-${turn.turnId}`,
+              turnId: turn.turnId,
+              answerVersion: turn.committedAnswer.version,
+              evidenceRevision: turn.evidenceRevision,
+              bundleRevision: turn.bundleRevision,
+              rubricVersion: turn.rubricVersion,
+              roleId: 'coach' as const,
+              roleVersion: 'coach-v1',
+              skillId: 'observe' as const,
+              skillVersion: 'observe-v1',
+              promptVersion: 'observe-prompt',
+              schemaVersion: 'observe-schema',
+            },
+          })),
+        }
       : { status: 'unavailable' as const, feedback: null }),
   }));
   let activityListener: ((step: ActivityStep) => void) | null = null;
@@ -259,7 +293,8 @@ async function startCall({
       submitTurn: async (turn: SubmittedTurn): Promise<ProbeReply> => {
         await turnGate?.promise;
         submittedTurns.push(turn);
-        if (submittedTurns.length <= rejectTurns) {
+        if (submittedTurns.length <= rejectTurns
+          || (rejectReplacement && submittedTurns.length === 2)) {
           throw new Error(`Error invoking remote method 'interview.submitTurn': Error: ${SUBMIT_TURN_REJECTED_MESSAGE}`);
         }
         const failed = failFirstProbe && submittedTurns.length === 1;
@@ -272,11 +307,13 @@ async function startCall({
           },
           bundleRevision: turn.bundleRevision,
           status: failed ? 'failed' : 'completed',
-          followUp: failed || noFollowUp ? null : { anchorId: 'unanswered', text: FOLLOW_UP },
+          followUp: failed || noFollowUp || (singleFollowUp && submittedTurns.length > 1)
+            ? null
+            : { anchorId: 'unanswered', text: FOLLOW_UP },
           activities: [],
         };
       },
-      coverage: () => new Promise(() => {}),
+      coverage,
       coachFeedback,
       review: async () => null,
       close: async () => ({ closed: true }),
@@ -301,9 +338,11 @@ async function startCall({
   await act(async () => root!.render(createElement(App)));
   if (savedAttempt) {
     await act(async () => container.querySelector<HTMLButtonElement>('.setup-settings-button')!.click());
-    const resume = () => container.querySelector<HTMLButtonElement>('.saved-attempt-actions .secondary-button');
-    await waitFor(() => Boolean(resume()), 'Resume saved interview');
-    await act(async () => resume()!.click());
+    const launch = () => [...container.querySelectorAll<HTMLButtonElement>('.saved-attempt-actions button')]
+      .find((button) => button.textContent?.trim() === (savedLaunch === 'fresh' ? 'Start fresh' : 'Resume'));
+    await waitFor(() => Boolean(launch()), `${savedLaunch} saved interview`);
+    await beforeSavedLaunch?.(container);
+    await act(async () => launch()!.click());
   } else {
     const browser = {
       emit: async (status) => { await act(async () => browserListener?.(status)); },
@@ -319,13 +358,17 @@ async function startCall({
   const coachTurns = () => [...container.querySelectorAll('.coach-thread-turn')]
     .map((turn) => turn.textContent ?? '');
   const coachActivity = () => container.querySelector('.coach-thread')?.textContent ?? '';
-  await waitFor(() => questionTitle() === QUESTION, 'the first question');
-  if (!savedAttempt) await waitFor(() => FakeAudio.played.includes(QUESTION), 'first-question playback');
+  const expectedQuestion = savedLaunch === 'resume' && savedAttempt
+    ? savedAttempt.questions[savedAttempt.currentIndex]?.text
+    : QUESTION;
+  await waitFor(() => questionTitle() === expectedQuestion, 'the first question');
+  if (!savedAttempt) await waitFor(() => FakeAudio.played.includes(expectedQuestion), 'first-question playback');
 
   return {
     container,
     prepare,
     skipQuestion,
+    coverage,
     cancelPrefetch,
     coachFeedback,
     synthesized,
@@ -401,7 +444,7 @@ it('keeps the saved answer and asks again each time Retry follows a rejected fol
   for (const attempt of [1, 2]) {
     await waitFor(() => call.submittedTurns.length === attempt && Boolean(retry()) && !retry()!.disabled, 'Retry interviewer');
     expect(error()).toContain('The interviewer follow-up did not pass checks, so it is not shown.');
-    expect(call.questionTitle()).toBe(QUESTION);
+    expect(call.questionTitle()).toBe(ALIGNED_QUESTION);
     await act(async () => retry()!.click());
   }
   await call.reachFollowUp();
@@ -417,7 +460,7 @@ it('lets Coach finish while a failed probe waits for Retry on the same saved ans
 
   const retry = () => call.container.querySelector<HTMLButtonElement>('.assessment-error button');
   await waitFor(() => Boolean(retry()) && !retry()!.disabled, 'Retry after a failed probe');
-  expect(call.questionTitle()).toBe(QUESTION);
+  expect(call.questionTitle()).toBe(ALIGNED_QUESTION);
   expect(call.container.querySelector<HTMLTextAreaElement>('#answer-draft')?.disabled).toBe(true);
   await waitFor(() => Boolean(call.container.querySelector('.coach-feedback')?.textContent?.includes(FEEDBACK)),
     'Coach feedback for the saved answer');
@@ -427,6 +470,136 @@ it('lets Coach finish while a failed probe waits for Retry on the same saved ans
   expect(call.submittedTurns[1]).toEqual(call.submittedTurns[0]);
   expect(call.container.querySelector('.coach-feedback')?.textContent ?? '').toContain(FEEDBACK);
   expect(call.coachFeedback).toHaveBeenCalledTimes(1);
+});
+
+it('prefills and resubmits a final-question retry without ending the call early', async () => {
+  const call = await startCall({
+    feedback: FEEDBACK,
+    noFollowUp: true,
+    missedOpportunities: [{
+      anchorId: 'unanswered',
+      text: 'Say what residents see when the rules do not answer their question.',
+      claimId: 'packet-1',
+    }],
+  });
+
+  const original = 'I changed the rule for residents.';
+  await call.submitAnswer(original);
+  await waitFor(() => Boolean(
+    [...call.container.querySelectorAll('button')]
+      .find((button) => button.textContent?.trim() === 'Try again'),
+  ), 'Try again');
+
+  expect(call.questionTitle()).toBe(ALIGNED_QUESTION);
+  expect(call.container.textContent).toContain('Missed opportunities');
+  expect(call.container.textContent).toContain(
+    'Say what residents see when the rules do not answer their question.',
+  );
+  expect(
+    [...call.container.querySelectorAll('button')]
+      .some((button) => button.textContent?.trim() === 'View review'),
+  ).toBe(true);
+
+  const tryAgain = [...call.container.querySelectorAll<HTMLButtonElement>('button')]
+    .find((button) => button.textContent?.trim() === 'Try again')!;
+  await act(async () => tryAgain.click());
+  const draft = call.container.querySelector<HTMLTextAreaElement>('#answer-draft')!;
+  expect(draft.value).toBe(original);
+  expect(draft.disabled).toBe(false);
+
+  const refined = 'I changed the rule and added a clear fallback for unanswered questions.';
+  await typeDraft(call.container, refined);
+  await waitFor(() => {
+    const submit = call.container.querySelector<HTMLButtonElement>('.answer-composer .primary-button')!;
+    return submit.textContent?.trim() === 'Submit answer' && !submit.disabled;
+  }, 'replacement submission');
+  await act(async () => {
+    call.container.querySelector<HTMLButtonElement>('.answer-composer .primary-button')!.click();
+  });
+  await waitFor(() => call.submittedTurns.length === 2, 'replacement turn');
+
+  expect(call.submittedTurns[1]).toMatchObject({
+    committedAnswer: { text: refined },
+    replacesTurn: {
+      turnId: call.submittedTurns[0].turnId,
+      answerVersion: call.submittedTurns[0].committedAnswer.version,
+    },
+  });
+  expect(call.questionTitle()).toBe(ALIGNED_QUESTION);
+  await waitFor(() => Boolean(
+    [...call.container.querySelectorAll('button')]
+      .find((button) => button.textContent?.trim() === 'View review'),
+  ), 'View review after retry');
+});
+
+it('does not overwrite another question’s unsent draft when Try again is selected', async () => {
+  const call = await startCall({ feedback: FEEDBACK });
+  await call.submitAnswer('I changed the decision rule for residents.');
+  await call.reachFollowUp();
+  await waitFor(() => call.container.textContent?.includes(FEEDBACK), 'Coach feedback');
+  await typeDraft(call.container, 'Draft for the follow-up.');
+  await act(async () => buttonNamed(call.container, 'Try again').click());
+  expect(call.questionTitle()).toBe(FOLLOW_UP);
+  expect(call.container.querySelector<HTMLTextAreaElement>('#answer-draft')?.value)
+    .toBe('Draft for the follow-up.');
+  expect(call.container.querySelector('.assessment-error')?.textContent)
+    .toContain('Submit or clear this question’s draft');
+});
+
+it('keeps the prior answer and feedback when a replacement is rejected', async () => {
+  const call = await startCall({
+    feedback: FEEDBACK,
+    noFollowUp: true,
+    rejectReplacement: true,
+  });
+  await call.submitAnswer('My committed answer.');
+  await waitFor(() => call.container.textContent?.includes(FEEDBACK), 'committed feedback');
+  await act(async () => {
+    [...call.container.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent?.trim() === 'Try again')!
+      .click();
+  });
+  await typeDraft(call.container, 'My refined draft.');
+  await act(async () => {
+    call.container.querySelector<HTMLButtonElement>('.answer-composer .primary-button')!.click();
+  });
+  await waitFor(() => call.submittedTurns.length === 2, 'failed replacement');
+  await waitFor(() => call.container.textContent?.includes(FEEDBACK), 'restored committed feedback');
+  expect(call.container.querySelector<HTMLTextAreaElement>('#answer-draft')!.value)
+    .toBe('My refined draft.');
+  expect(call.container.textContent).toContain('Your previous answer is unchanged');
+});
+
+it('restores replacement metadata for Retry interviewer and coverage requests', async () => {
+  const session = attempts.createSession('', 'Product manager', 'Behavioral', [],
+    attempts.DEFAULT_SETTINGS, [practiceQuestionToApp(PRACTICE_QUESTION, 0)]);
+  const answer = 'The refined answer with a fallback.';
+  const savedAttempt = attempts.toSavedAttempt({
+    ...session, ...REVISIONS, roleBrief: ROLE_BRIEF, sourceCount: 0,
+    sourceStatus: 'general_only', agentWarnings: [],
+    answers: {
+      [PRACTICE_QUESTION.id]: {
+        answer,
+        covered: [],
+        turnId: 'replacement-turn',
+        answerRevision: 'replacement-version',
+        replacementOf: { turnId: 'original-turn', answerVersion: 'original-version' },
+      },
+    },
+  }, answer);
+  const call = await startCall({ savedAttempt });
+  const restoredTurn = call.prepare.mock.calls[0][0].restore?.answeredTurns[0];
+  expect(restoredTurn?.replacesTurn).toEqual({
+    turnId: 'original-turn',
+    answerVersion: 'original-version',
+  });
+  await act(async () => buttonNamed(call.container, 'Retry interviewer').click());
+  await waitFor(() => call.submittedTurns.length === 1, 'restored replacement retry');
+  expect(call.submittedTurns[0]).toEqual(restoredTurn);
+  await waitFor(() => call.coverage.mock.calls.length > 0, 'restored coverage request');
+  expect(call.coverage.mock.calls[0][0]).toEqual(restoredTurn);
+  await settle();
+  expect(call.questionTitle()).toBe(FOLLOW_UP);
 });
 
 it('preserves the Coach conversation and unsent draft while pausing and resuming the same question', async () => {
@@ -445,7 +618,7 @@ it('preserves the Coach conversation and unsent draft while pausing and resuming
   await act(async () => buttonNamed(call.container, 'Pause').click());
   await resumePausedLoop(call.container);
 
-  expect(call.questionTitle()).toBe(QUESTION);
+  expect(call.questionTitle()).toBe(ALIGNED_QUESTION);
   expect(messages).toEqual(['What does this question ask for?', 'Explain what you decided.']);
   expect(thread()).toEqual(messages);
   await act(async () => buttonNamed(call.container, 'Read approach').click());
@@ -566,6 +739,41 @@ it('resumes an accepted answer with Retry even when a base question is already b
   expect(call.submittedTurns).toEqual(restore?.answeredTurns);
 });
 
+it('opens review after skipping the final fixed question', async () => {
+  const call = await startCall();
+  await act(async () => buttonNamed(call.container, 'Skip question').click());
+  await waitFor(() => Boolean(call.container.querySelector('.app--review')), 'final review');
+  expect(call.skipQuestion).toHaveBeenCalledTimes(1);
+});
+
+it('hides Try again when a later question was already skipped', async () => {
+  const questions = [
+    PRACTICE_QUESTION,
+    { ...PRACTICE_QUESTION, id: 'skipped', text: 'Which rule did you start with?' },
+    { ...PRACTICE_QUESTION, id: 'current', text: 'How did you test the rule?' },
+  ].map(practiceQuestionToApp);
+  const session = attempts.createSession('', 'Product manager', 'Behavioral', [],
+    attempts.DEFAULT_SETTINGS, questions);
+  const savedAttempt = attempts.toSavedAttempt({
+    ...session, ...REVISIONS, roleBrief: ROLE_BRIEF, sourceCount: 0,
+    sourceStatus: 'general_only', agentWarnings: [], currentIndex: 2,
+    skippedQuestionIds: ['skipped'],
+    answers: {
+      [PRACTICE_QUESTION.id]: {
+        answer: 'The first saved answer.',
+        covered: [],
+        turnId: 'turn-1',
+        answerRevision: 'answer-1',
+      },
+    },
+  }, '');
+  const call = await startCall({ savedAttempt, feedback: FEEDBACK });
+  await waitFor(() => call.container.textContent?.includes(FEEDBACK), 'prior answer feedback');
+  expect([...call.container.querySelectorAll('button')]
+    .some((button) => button.textContent?.trim() === 'Try again')).toBe(false);
+  expect(call.prepare.mock.calls[0][0].restore?.nextQuestionIndex).toBe(2);
+});
+
 it('retries the buffer without advancing until the candidate explicitly skips', async () => {
   const session = attempts.createSession('', 'Product manager', 'Behavioral', [], attempts.DEFAULT_SETTINGS,
     [practiceQuestionToApp(PRACTICE_QUESTION, 0)]);
@@ -585,19 +793,20 @@ it('retries the buffer without advancing until the candidate explicitly skips', 
   await waitFor(() => Boolean(retry()), 'Retry next question preparation');
   await act(async () => retry()!.click());
   expect(fetches).toBe(2);
-  expect(call.questionTitle()).toBe(QUESTION);
+  expect(call.questionTitle()).toBe(ALIGNED_QUESTION);
   expect(call.skipQuestion).not.toHaveBeenCalled();
   const skip = [...call.container.querySelectorAll<HTMLButtonElement>('.answer-composer button')]
     .find((button) => button.textContent?.trim() === 'Skip question')!;
   await act(async () => skip.click());
-  await waitFor(() => call.questionTitle() === question.text, 'the buffered question');
+  const alignedBuffered = question.text;
+  await waitFor(() => call.questionTitle() === alignedBuffered, 'the buffered question');
   expect(call.skipQuestion).toHaveBeenCalledExactlyOnceWith({
     ...REVISIONS, interviewId: session.id, questionId: PRACTICE_QUESTION.id,
   });
   expect(call.submittedTurns).toHaveLength(0);
   await act(async () => buttonNamed(call.container, 'Pause').click());
   await resumePausedLoop(call.container);
-  expect(call.questionTitle()).toBe(question.text);
+  expect(call.questionTitle()).toBe(alignedBuffered);
 });
 
 it('blocks Skip and Submit while Pause waits to save a dictated draft', async () => {
@@ -641,7 +850,7 @@ it('blocks Skip and Submit while Pause waits to save a dictated draft', async ()
     status: 'completed', text: 'Residents saved time.', segments: [], input,
   }));
   await resumePausedLoop(call.container);
-  expect(call.questionTitle()).toBe(QUESTION);
+  expect(call.questionTitle()).toBe(ALIGNED_QUESTION);
   expect(draft().value).toBe('I changed the rule. Residents saved time.');
 });
 
@@ -665,7 +874,7 @@ it.each([['Pause', 'setup'], ['End practice', 'review']])(
     const call = await startCall({ savedAttempt, prefetch });
     await waitFor(() => prefetch.mock.calls.length === 1, 'prefetch in flight');
     await act(async () => buttonNamed(call.container, 'Skip question').click());
-    expect(call.questionTitle()).toBe(QUESTION);
+    expect(call.questionTitle()).toBe(ALIGNED_QUESTION);
     expect(call.skipQuestion).not.toHaveBeenCalled();
     expect(buttonNamed(call.container, 'Pause').disabled).toBe(false);
     expect(buttonNamed(call.container, 'End practice').disabled).toBe(false);
@@ -678,7 +887,10 @@ it.each([['Pause', 'setup'], ['End practice', 'review']])(
   },
 );
 
-async function startDelayedRetry(openCapture?: InterviewCoachAPI['speech']['openCapture']) {
+async function startDelayedRetry(
+  openCapture?: InterviewCoachAPI['speech']['openCapture'],
+  feedback: string | null = null,
+) {
   const session = attempts.createSession('', 'Product manager', 'Behavioral', [],
     attempts.DEFAULT_SETTINGS, [practiceQuestionToApp(PRACTICE_QUESTION, 0)]);
   const answer = 'I changed the decision rule for residents.';
@@ -695,9 +907,44 @@ async function startDelayedRetry(openCapture?: InterviewCoachAPI['speech']['open
     await gate.promise;
     return { ...request, status: 'completed', question: nextQuestion };
   });
-  const call = await startCall({ savedAttempt, prefetch, holdTurn: true, noFollowUp: true, openCapture });
+  const call = await startCall({
+    savedAttempt,
+    prefetch,
+    holdTurn: true,
+    noFollowUp: true,
+    openCapture,
+    feedback,
+  });
   return { ...call, prefetch, nextQuestion, releaseQuestion: () => gate.resolve() };
 }
+
+it('invalidates a pending next-question advance when Try again starts', async () => {
+  const call = await startDelayedRetry(undefined, FEEDBACK);
+  await waitFor(() => call.container.textContent?.includes(FEEDBACK), 'Coach feedback');
+  await act(async () => buttonNamed(call.container, 'Retry interviewer').click());
+  await act(async () => call.releaseTurn());
+  await waitFor(() => Boolean(call.container.querySelector('.question-generation--pending')),
+    'next question generation');
+  await act(async () => buttonNamed(call.container, 'Try again').click());
+  expect(call.cancelPrefetch).toHaveBeenCalledTimes(1);
+  expect(call.container.querySelector<HTMLTextAreaElement>('#answer-draft')!.value)
+    .toBe('I changed the decision rule for residents.');
+
+  await act(async () => call.releaseQuestion());
+  await settle();
+  expect(call.questionTitle()).toBe(ALIGNED_QUESTION);
+  const prefetchesBeforeReplacement = call.prefetch.mock.calls.length;
+  await typeDraft(call.container, 'I changed the rule and added a fallback.');
+  await act(async () => buttonNamed(call.container, 'Submit answer').click());
+  await waitFor(() => call.submittedTurns.length === 2, 'replacement submission');
+  expect(call.submittedTurns[1]).toMatchObject({
+    replacesTurn: {
+      turnId: call.submittedTurns[0].turnId,
+      answerVersion: call.submittedTurns[0].committedAnswer.version,
+    },
+  });
+  expect(call.prefetch.mock.calls.length).toBeGreaterThan(prefetchesBeforeReplacement);
+});
 
 it.each([['Pause', 'setup'], ['End practice', 'review']])(
   'allows %s after a successful interviewer retry while the next base is still generating',
@@ -1069,4 +1316,129 @@ it('keeps the research browser open during preparation and removes it on call en
   await settle();
   expect(call.container.querySelector('.research-browser')).toBeNull();
   expect(call.researchBrowser.setBounds).toHaveBeenCalledTimes(boundsCalls);
+});
+
+it('hides only the guide while preserving the frozen question, draft, and Coach controls', async () => {
+  const call = await startCall();
+  await typeDraft(call.container, 'My answer stays here.');
+  await act(async () => buttonNamed(call.container, 'Hide guide').click());
+  expect(call.container.querySelector('.answer-points')).toBeNull();
+  expect(call.questionTitle()).toBe(ALIGNED_QUESTION);
+  expect(call.container.querySelector<HTMLTextAreaElement>('#answer-draft')?.value)
+    .toBe('My answer stays here.');
+  expect(call.container.querySelector('.coach-approach')).not.toBeNull();
+  expect(buttonNamed(call.container, 'Show guide')).toBeTruthy();
+});
+
+it('offers Resume and Start fresh, and starts fresh with isolated progress and a new ID', async () => {
+  const session = {
+    ...attempts.createSession('Same context', 'Product manager', 'Behavioral', [], attempts.DEFAULT_SETTINGS),
+    questions: [practiceQuestionToApp(PRACTICE_QUESTION, 0)],
+    sampleMode: true,
+    mode: 'interview' as const,
+    company: 'Saved Company',
+  };
+  const saved = attempts.toSavedAttempt(session, '');
+  const call = await startCall({
+    savedAttempt: saved,
+    savedLaunch: 'fresh',
+    beforeSavedLaunch: async (container) => {
+      expect(buttonNamed(container, 'Resume')).toBeTruthy();
+      expect(buttonNamed(container, 'Start fresh')).toBeTruthy();
+    },
+  });
+  expect(call.prepare).toHaveBeenCalledTimes(1);
+  const request = call.prepare.mock.calls[0][0];
+  expect(request.interviewId).not.toBe(saved.id);
+  expect(request.restore).toBeUndefined();
+  expect(request.mode).toBe('interview');
+  expect(request.publicContext.company).toBe('Saved Company');
+});
+
+it('auto-saves a completed review even without a manual Save', async () => {
+  const save = vi.spyOn(attempts, 'saveAttempt').mockResolvedValue();
+  const call = await startCall({ noFollowUp: true });
+  await act(async () => buttonNamed(call.container, 'End practice').click());
+  await waitFor(() => save.mock.calls.length > 0, 'completed review save');
+  expect(save.mock.calls[0][0]).toMatchObject({
+    completed: true,
+    scorecard: expect.any(Array),
+  });
+});
+
+it('blocks keyboard submission after the Case deadline', async () => {
+  const session = {
+    ...attempts.createSession(
+      'Case brief',
+      'Product manager',
+      'Case',
+      [],
+      attempts.DEFAULT_SETTINGS,
+      [practiceQuestionToApp(PRACTICE_QUESTION, 0)],
+      'case',
+    ),
+    ...REVISIONS,
+    caseRemainingSeconds: 0,
+    roleBrief: ROLE_BRIEF,
+    sourceCount: 0,
+    sourceStatus: 'general_only' as const,
+    agentWarnings: [],
+    dynamicQuestions: false,
+  };
+  const saved = attempts.toSavedAttempt(session, '');
+  const call = await startCall({ savedAttempt: saved });
+  await typeDraft(call.container, 'A late case answer.');
+  const draft = call.container.querySelector<HTMLTextAreaElement>('#answer-draft')!;
+  await act(async () => draft.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'Enter',
+    bubbles: true,
+  })));
+  expect(call.submittedTurns).toHaveLength(0);
+  expect(call.container.textContent).toContain('Case time is complete. Your draft is preserved.');
+  expect(draft.value).toBe('A late case answer.');
+});
+
+it('finishes Writing / Pitch after the VP chain without generating another base question', async () => {
+  const session = {
+    ...attempts.createSession(
+      'Writing brief',
+      'Product manager',
+      'Writing / Pitch',
+      [],
+      attempts.DEFAULT_SETTINGS,
+      [practiceQuestionToApp(PRACTICE_QUESTION, 0)],
+      'writing',
+    ),
+    ...REVISIONS,
+    roleBrief: ROLE_BRIEF,
+    sourceCount: 0,
+    sourceStatus: 'general_only' as const,
+    agentWarnings: [],
+    dynamicQuestions: false,
+  };
+  const call = await startCall({
+    savedAttempt: attempts.toSavedAttempt(session, ''),
+    singleFollowUp: true,
+  });
+  await call.submitAnswer('Here is the executive draft.');
+  await settle();
+  expect(call.questionTitle()).toBe(FOLLOW_UP);
+  await waitFor(() => call.questionTitle() === FOLLOW_UP, 'writing follow-up');
+  await call.submitAnswer('Here is the supporting evidence and trade-off.');
+  await waitFor(() => Boolean(call.container.querySelector('.app--review')), 'writing review');
+  expect(call.container.querySelector('.app--call')).toBeNull();
+});
+
+it('carries sample mode into a local question drill', async () => {
+  const call = await startCall({ noFollowUp: true, feedback: FEEDBACK });
+  await call.submitAnswer('I changed the decision rule for residents.');
+  await waitFor(() => Boolean(buttonNamed(call.container, 'View review')), 'View review');
+  await act(async () => buttonNamed(call.container, 'View review').click());
+  await waitFor(() => Boolean(call.container.querySelector('.app--review')), 'review');
+  await act(async () => buttonNamed(call.container, 'Drill Decision').click());
+  await waitFor(() => call.prepare.mock.calls.length === 2, 'sample drill prepare');
+  expect(call.prepare.mock.calls[1][0].sample).toBe(true);
+  expect(call.prepare.mock.calls[1][0].drill?.question).toMatchObject({
+    id: expect.stringContaining('drill-'),
+  });
 });

@@ -116,6 +116,14 @@ export function spokenOutputIssue(
       if (issue) return `Coach ${field}: ${issue}`;
       sentences += sentenceCount(feedback[field] as string);
     }
+    for (const item of Array.isArray(record(output.feedback)?.missedOpportunities)
+      ? record(output.feedback)!.missedOpportunities as unknown[]
+      : []) {
+      const opportunity = record(item);
+      if (!opportunity) continue;
+      const issue = spokenCoachIssue(opportunity.text);
+      if (issue) return `Coach missed opportunity: ${issue}`;
+    }
     return sentences > 3 ? "Keep Coach feedback to one to three sentences in total." : null;
   }
   if (operation === "review" && schemaVersion === "coach-aside-v1") {
@@ -132,6 +140,13 @@ export function spokenOutputIssue(
         if (!point) continue;
         const issue = spokenCoachIssue(point.text);
         if (issue) return `Coach ${field}: ${issue}`;
+      }
+    }
+    for (const raw of Array.isArray(output.rewrites) ? output.rewrites : []) {
+      const rewrite = record(raw);
+      if (!rewrite) continue;
+      if (typeof rewrite.text === "string" && rewrite.text.trim().split(/\s+/).length > 140) {
+        return "Keep each final model rewrite to 30–60 seconds.";
       }
     }
   }

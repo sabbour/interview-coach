@@ -4,6 +4,7 @@ import {
   hasReadyBaseAfter,
   nextReadyQuestion,
   restoreProgressIndex,
+  shouldOpenReviewAfterAdvance,
   shouldPrefetchBase,
 } from './question-buffer';
 
@@ -46,5 +47,13 @@ describe('question buffer navigation', () => {
     const questions = [base('skipped'), base('base-2'), base('buffered')];
     expect(restoreProgressIndex(questions, {}, 1)).toBe(1);
     expect(restoreProgressIndex(questions, { 'base-2': { answer: 'saved' } }, 1)).toBe(2);
+    expect(restoreProgressIndex(questions, {}, 1, ['base-2'])).toBe(2);
+  });
+
+  it('opens review for final skip and browser answer but waits for desktop feedback action', () => {
+    expect(shouldOpenReviewAfterAdvance(true, true, true)).toBe(true);
+    expect(shouldOpenReviewAfterAdvance(false, true, false)).toBe(true);
+    expect(shouldOpenReviewAfterAdvance(true, true, false)).toBe(false);
+    expect(shouldOpenReviewAfterAdvance(false, false, false)).toBe(false);
   });
 });

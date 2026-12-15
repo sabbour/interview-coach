@@ -4,7 +4,14 @@ import type { Question } from './data';
 export type CoachFeedbackLine = { label: 'Strength' | 'Next step'; text: string };
 
 export type CoachFeedbackView =
-  | { status: 'ready'; lines: CoachFeedbackLine[]; speech: string }
+  | {
+      status: 'ready';
+      lines: CoachFeedbackLine[];
+      missedOpportunities: NonNullable<
+        NonNullable<AnswerResult['coachFeedback']>['missedOpportunities']
+      >;
+      speech: string;
+    }
   | { status: 'pending' }
   | { status: 'unavailable' };
 
@@ -72,16 +79,28 @@ export function coachFeedbackLines(
   return lines;
 }
 
-export function coachFeedbackSpeech(lines: readonly CoachFeedbackLine[]) {
-  return lines.map(({ text }) => text).join(' ');
+export function coachFeedbackSpeech(
+  lines: readonly CoachFeedbackLine[],
+  missedOpportunities: readonly { text: string }[] = [],
+) {
+  return [...lines.map(({ text }) => text), ...missedOpportunities.map(({ text }) => text)]
+    .join(' ');
 }
 
 export function coachFeedbackView(answer: AnswerResult | undefined): CoachFeedbackView | null {
   if (!answer) return null;
   if (answer.coachFeedbackStatus === 'pending') return { status: 'pending' };
   const lines = coachFeedbackLines(answer.coachFeedback);
-  if (answer.coachFeedbackStatus !== 'ready' || lines.length === 0) return { status: 'unavailable' };
-  return { status: 'ready', lines, speech: coachFeedbackSpeech(lines) };
+  const missedOpportunities = answer.coachFeedback?.missedOpportunities ?? [];
+  if (answer.coachFeedbackStatus !== 'ready' || (lines.length === 0 && missedOpportunities.length === 0)) {
+    return { status: 'unavailable' };
+  }
+  return {
+    status: 'ready',
+    lines,
+    missedOpportunities,
+    speech: coachFeedbackSpeech(lines, missedOpportunities),
+  };
 }
 
 export function feedbackSpeechText(

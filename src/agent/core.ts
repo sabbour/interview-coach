@@ -4,6 +4,7 @@ import {
   MAX_FOLLOW_UPS_PER_QUESTION,
   packetFieldMatches,
 } from "./types.ts";
+import { alignedQuestionText } from "./rubric.ts";
 import type {
   AgentAdapters,
   AgentBundle,
@@ -353,6 +354,7 @@ export function createAgent(
       interviewType: input.interviewType ?? null,
       level: input.level ?? null,
       questionCount: input.questionCount,
+      ...(input.mode && bundle.schemas["prepare.input"].properties?.mode ? { mode: input.mode } : {}),
       evidenceRevision: input.evidenceRevision,
       brief: input.brief,
       ...(previousQuestions.length > 0
@@ -422,7 +424,10 @@ export function createAgent(
       }
     }
 
-    const planQuestions = questions as PracticeQuestion[];
+    const planQuestions = (questions as PracticeQuestion[]).map((question) => ({
+      ...question,
+      text: alignedQuestionText(question),
+    }));
     const rubricVersion = `sha256:${await sha256(
       JSON.stringify(
         planQuestions.map(({ id, text, anchors }) => ({ id, text, anchors })),
@@ -498,7 +503,7 @@ export function createAgent(
     const model = await callModel(
       "proposeProbe",
       {
-        turn: snapshot.value,
+        turn: turnForSchema(snapshot.value, inputSchema),
         allowedAnchorIds: allowed,
         ...(Object.hasOwn(inputProperties, "followUpPolicy")
           ? { followUpPolicy: policy }
@@ -543,10 +548,17 @@ export function createAgent(
     if (!answerHistory.ok) return answerHistory;
     const inputSchema = bundle.schemas[bundle.manifest.operations.observe.inputSchema];
     const inputProperties = asRecord(asRecord(inputSchema)?.properties) ?? {};
+    const outputSchema = bundle.schemas[bundle.manifest.operations.observe.outputSchema];
+    const outputProperties = asRecord(asRecord(outputSchema)?.properties) ?? {};
+    const feedbackProperties = asRecord(asRecord(outputProperties.feedback)?.properties) ?? {};
+    const supportsMissedOpportunities = Object.hasOwn(
+      feedbackProperties,
+      "missedOpportunities",
+    );
     const model = await callModel(
       "observe",
       {
-        turn,
+        turn: turnForSchema(turn, inputSchema),
         ...(Object.hasOwn(inputProperties, "answerHistory")
           ? { answerHistory: answerHistory.value }
           : {}),
@@ -604,11 +616,51 @@ export function createAgent(
         provenance,
       });
     }
+    const missedOpportunitiesValue = feedbackValue.missedOpportunities ?? (
+      supportsMissedOpportunities ? undefined : []
+    );
+    if (!Array.isArray(missedOpportunitiesValue)
+      || (supportsMissedOpportunities && !Object.hasOwn(
+        feedbackValue,
+        "missedOpportunities",
+      ))) {
+      return failure("invalid_output", "Coach missed opportunities are malformed.");
+    }
+    const availableClaims = new Set([
+      ...(coachingContext?.employerClaims ?? []),
+      ...(coachingContext?.frameworkClaims ?? []),
+      ...(coachingContext?.stagePrepClaims ?? []),
+    ].map(({ id }) => id));
+    const ratings = new Map(observations.map(({ anchorId, rating }) => [anchorId, rating]));
+    const missedOpportunities: NonNullable<
+      ObserveResult["feedback"]["missedOpportunities"]
+    > = [];
+    const opportunityAnchors = new Set<string>();
+    for (const item of missedOpportunitiesValue) {
+      const opportunity = asRecord(item);
+      if (!opportunity
+        || typeof opportunity.anchorId !== "string"
+        || opportunityAnchors.has(opportunity.anchorId)
+        || !["missing", "partial"].includes(String(ratings.get(opportunity.anchorId)))
+        || typeof opportunity.text !== "string"
+        || !opportunity.text.trim()
+        || (opportunity.claimId !== undefined
+          && (typeof opportunity.claimId !== "string" || !availableClaims.has(opportunity.claimId)))) {
+        return failure("invalid_output", "Coach missed opportunities must cite a missing or partial anchor and supplied claim.");
+      }
+      opportunityAnchors.add(opportunity.anchorId);
+      missedOpportunities.push({
+        anchorId: opportunity.anchorId,
+        text: opportunity.text.trim(),
+        ...(opportunity.claimId ? { claimId: opportunity.claimId } : {}),
+      });
+    }
     const result = {
       observations,
       feedback: {
         strength: feedbackValue.strength as string | null,
         improvement: feedbackValue.improvement as string | null,
+        missedOpportunities,
       },
     };
     return success(result, model.value.metadata, model.value.warnings);
@@ -670,6 +722,9 @@ export function createAgent(
       bundleRevision: input.bundleRevision,
       rubricVersion: input.rubricVersion,
       observations: input.observations,
+      ...(input.committedAnswers && Object.hasOwn(inputProperties, "committedAnswers")
+        ? { committedAnswers: input.committedAnswers }
+        : {}),
       ...(input.coachingContext && Object.hasOwn(inputProperties, "coachingContext")
         ? { coachingContext: input.coachingContext } : {}),
     }, correlation);
@@ -677,7 +732,14 @@ export function createAgent(
 
     const output = asRecord(model.value.value);
     if (!output) return failure("invalid_output", "Review output is malformed.");
-    const reviewValue = output as unknown as CoachingReview;
+    const reviewValue = {
+      ...(output as unknown as CoachingReview),
+      rewrites: Array.isArray(output.rewrites) ? output.rewrites : [],
+    } as CoachingReview;
+    const observationsById = new Map(input.observations.map((observation) =>
+      [observation.id, observation]));
+    const answersById = new Map((input.committedAnswers ?? []).map((answer) =>
+      [answer.turnId, answer]));
     for (const category of [reviewValue.keep, reviewValue.change, reviewValue.exercise]) {
       for (const point of category) {
         if (!Array.isArray(point.observationIds) || point.observationIds.length === 0) {
@@ -695,6 +757,25 @@ export function createAgent(
         }
         if (/\b(?:the candidate should say|answer with|respond by saying)\b/i.test(point.text)) {
           return failure("invalid_output", "Final review must not fabricate an interview answer.");
+        }
+      }
+      for (const rewrite of reviewValue.rewrites ?? []) {
+        const answer = answersById.get(rewrite.answerId);
+        const citedObservations = rewrite.observationIds.map((id) => observationsById.get(id));
+        if (!answer || answer.question.id !== rewrite.questionId
+          || rewrite.observationIds.length === 0
+          || citedObservations.some((observation) =>
+            !observation
+            || observation.answerId !== answer.turnId
+            || observation.questionId !== answer.question.id
+            || observation.provenance.answerVersion !== answer.committedAnswer.version)
+          || /\b(?:hire|hiring|reject(?:ed)? this candidate|recommend(?:ation)? to hire)\b/i.test(rewrite.text)
+          || rewrite.evidenceSpans.length === 0
+          || rewrite.evidenceSpans.some(({ start, end, quote }) =>
+            start < 0 || end <= start
+            || end > answer.committedAnswer.text.length
+            || answer.committedAnswer.text.slice(start, end) !== quote)) {
+          return failure("invalid_output", "A model rewrite must cite one current committed answer exactly.");
         }
       }
     }
@@ -1325,6 +1406,7 @@ function snapshotTurn(
   if (!turn || typeof turn !== "object") {
     return { ok: false, error: issue("invalid_input", "A submitted turn is required.", false) };
   }
+
   let snapshot: SubmittedTurn;
   try {
     snapshot = deepFreeze(JSON.parse(JSON.stringify(turn)) as SubmittedTurn);
@@ -1345,6 +1427,7 @@ function snapshotTurn(
     snapshot.turnId.length > 128 ||
     snapshot.question.id.length > 128 ||
     snapshot.evidenceRevision.length > 128 ||
+    (snapshot.mode !== undefined && !['interview', 'case', 'writing'].includes(snapshot.mode)) ||
     snapshot.bundleRevision.length > 128 ||
     snapshot.rubricVersion.length > 128 ||
     !isNonEmptyString(snapshot.evidenceRevision) ||
@@ -1355,6 +1438,15 @@ function snapshotTurn(
     snapshot.rubric.length > 10
   ) {
     return { ok: false, error: issue("invalid_input", "Submitted turn is incomplete or stale.", false) };
+  }
+  if (snapshot.replacesTurn
+    && (!isNonEmptyString(snapshot.replacesTurn.turnId)
+      || !isNonEmptyString(snapshot.replacesTurn.answerVersion))) {
+    return { ok: false, error: issue("invalid_input", "Submitted replacement identity is invalid.", false) };
+  }
+  if (snapshot.replacesTurn) {
+    const { replacesTurn: _replacesTurn, ...modelTurn } = snapshot;
+    snapshot = deepFreeze(modelTurn as SubmittedTurn);
   }
   const ids = new Set<string>();
   for (const anchor of snapshot.rubric) {
@@ -1375,6 +1467,15 @@ function snapshotTurn(
     ids.add(anchor.id);
   }
   return { ok: true, value: snapshot };
+}
+
+function turnForSchema(turn: SubmittedTurn, schema: JsonSchema): SubmittedTurn {
+  const definitions = asRecord(schema.definitions);
+  const submittedTurnSchema = asRecord(definitions?.submittedTurn);
+  const properties = asRecord(submittedTurnSchema?.properties);
+  if (properties && Object.hasOwn(properties, "mode")) return turn;
+  const { mode: _mode, ...compatible } = turn;
+  return compatible;
 }
 
 function snapshotAnswerHistory(

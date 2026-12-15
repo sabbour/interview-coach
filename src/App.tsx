@@ -9,8 +9,22 @@ import {
 } from 'react';
 import { flushSync } from 'react-dom';
 import { QUESTIONS, parseSetup, scoreAnswer, type Question } from './data';
+import type { PracticeMode } from './agent/types';
+import { buildHiringCommitteeScorecard, createDrillQuestion, selectDrillTarget } from './scorecard';
+import {
+  advanceCaseTimer,
+  canSubmitCaseAnswer,
+  practiceModeLabel,
+  practiceQuestionCount,
+  practiceProbeLimit,
+  sampleQuestionsForMode,
+} from './practice-modes';
 import { finishAnswer, freshFeedback, requestFeedback, type FeedbackState } from './feedback';
 import {
+  beginAnswerRetry,
+  canReplaceAnswer,
+  commitAnswerRetry,
+  completedCoachSnapshots,
   createSession,
   deleteAttempt,
   listAttempts,
@@ -153,7 +167,12 @@ import {
   isActiveCoachAnswer,
   usesRuntimeFeedback,
 } from './coach-feedback';
-import { nextReadyQuestion, restoreProgressIndex, shouldPrefetchBase } from './question-buffer';
+import {
+  nextReadyQuestion,
+  restoreProgressIndex,
+  shouldOpenReviewAfterAdvance,
+  shouldPrefetchBase,
+} from './question-buffer';
 import {
   createDesktopCaptureLifecycle,
   isCompletedEmptyCapture,
@@ -268,7 +287,9 @@ function titleCase(value: string) {
 
 function nextUnansweredIndex(item: InterviewSession) {
   const nextIndex = item.questions.findIndex(
-    (question, index) => index >= item.currentIndex && !item.answers[question.id],
+    (question, index) => index >= item.currentIndex
+      && !item.answers[question.id]
+      && !item.skippedQuestionIds?.includes(question.id),
   );
   return nextIndex < 0 ? item.currentIndex : nextIndex;
 }
@@ -471,11 +492,13 @@ function App() {
   const setupPendingWasRef = useRef(false);
   const setupDraftElementRef = useRef<HTMLTextAreaElement>(null);
   const [setupCommandIndex, setSetupCommandIndex] = useState(0);
+  const [practiceMode, setPracticeMode] = useState<PracticeMode>('interview');
   const [dismissedSetupCommandQuery, setDismissedSetupCommandQuery] = useState('');
   const [setupDictationNote, setSetupDictationNote] = useState('Type anytime or start local dictation.');
   const [setupDictationListening, setSetupDictationListening] = useState(false);
   const [setupDictationPending, setSetupDictationPending] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [answerGuideVisible, setAnswerGuideVisible] = useState(true);
   const [session, setSession] = useState<InterviewSession | null>(null);
   const [pausedSessions, setPausedSessions] = useState<PausedInterview[]>([]);
   const [loopsOpen, setLoopsOpen] = useState(loadLoopsOpen);
@@ -814,13 +837,17 @@ function App() {
       && !speechCapturePending
     : !setupPending;
   const savedAnswer = currentQuestion ? session?.answers[currentQuestion.id] : undefined;
+  const retryingAnswer = Boolean(
+    savedAnswer && session?.retryQuestionId === currentQuestion?.id,
+  );
   const microphoneBlockReason = questionGenerationPending && !listening
     ? 'Wait for the next question before starting the microphone.'
     : microphoneDisabledReason({
         coachRequestPending,
         assessmentPending,
         capturePending: speechCapturePending,
-        answerSubmitted: composerDestination === 'interviewer' && Boolean(savedAnswer),
+        answerSubmitted: composerDestination === 'interviewer'
+          && Boolean(savedAnswer && !retryingAnswer),
         selectedDeviceMissing: isDesktopApp && microphoneMissing,
         microphoneAvailable: micAvailable,
         captureReady: speechCaptureStatus?.ready === true,
@@ -869,6 +896,21 @@ function App() {
   const evaluatedFeedbackKey = coachEvaluation
     ? `feedback:${coachEvaluation.interviewId}:${coachEvaluation.turnId}:${coachEvaluation.answerVersion}`
     : '';
+  const evaluatedQuestionIsFinal = Boolean(
+    session && coachEvaluation
+    && session.questions.findIndex(({ id }) => id === coachEvaluation.questionId)
+      === session.questions.length - 1
+    && !session.dynamicQuestions,
+  );
+  const evaluatedFeedbackSettled = evaluatedFeedback?.status === 'ready'
+    || evaluatedFeedback?.status === 'unavailable'
+    || coachEvaluation?.status === 'unavailable';
+  const canRetryEvaluatedAnswer = Boolean(
+    isDesktopApp
+      && session
+      && coachEvaluation
+      && canReplaceAnswer(session, coachEvaluation.questionId),
+  );
   const coachAudioActive = feedbackPlaying || feedbackPlaybackPending;
   const playingCoachKey = coachAudioActive ? coachPlayingKey : '';
   const playingLastAnswerFeedback = playingCoachKey.startsWith('feedback:');
@@ -879,6 +921,10 @@ function App() {
     ))
     : [];
   const reviewAnswerCount = session ? Object.keys(session.answers).length : 0;
+  const caseSubmissionAllowed = canSubmitCaseAnswer(
+    session?.mode ?? 'interview',
+    session?.caseRemainingSeconds,
+  );
   const liveCovered = currentQuestion
     ? savedAnswer?.covered ?? (isDesktopApp ? [] : scoreAnswer(answerDraft, currentQuestion))
     : [];
@@ -889,6 +935,18 @@ function App() {
   const foundryKeyStatusUnavailable = connectionKeyStatuses.foundry.endpoint
     === providerSettings.responsesEndpoint
     && connectionKeyStatuses.foundry.error !== undefined;
+
+  useEffect(() => {
+    if (screen !== 'call' || !session || session.mode !== 'case'
+      || session.completed || (session.caseRemainingSeconds ?? 0) <= 0) return;
+    const timer = window.setInterval(() => {
+      updateSessionState((current) => current?.id === session.id && current.mode === 'case'
+        && (current.caseRemainingSeconds ?? 0) > 0
+        ? { ...current, caseRemainingSeconds: advanceCaseTimer(current.caseRemainingSeconds) }
+        : current);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [screen, session?.id, session?.mode, session?.completed]);
   const showFoundrySetupCue = isDesktopApp
     && screen === 'setup'
     && providerSettingsHydrated
@@ -1026,6 +1084,9 @@ function App() {
     sample = false,
     setupConversationId?: string,
     maxFollowUpsPerQuestion = preferredSettings.maxFollowUpsPerQuestion,
+    mode: PracticeMode = 'interview',
+    drillQuestion?: Question,
+    company?: string,
   ): Promise<PrepareReply> => {
     if (!window.interviewCoach) throw new Error('Desktop bridge is unavailable.');
     const urls = urlsFromText(brief);
@@ -1033,9 +1094,10 @@ function App() {
     return window.interviewCoach.interview.prepare({
       interviewId,
       publicContext: {
-        company: setupConversationId && setupCompanyRef.current
-          ? setupCompanyRef.current
-          : companyFromText(brief, role, urls),
+        company: company
+          ?? (setupConversationId && setupCompanyRef.current
+            ? setupCompanyRef.current
+            : companyFromText(brief, role, urls)),
         role,
       },
       interviewType,
@@ -1050,6 +1112,8 @@ function App() {
           }
         : connectionSnapshot,
       maxFollowUpsPerQuestion,
+      mode,
+      ...(drillQuestion ? { drill: { question: practiceQuestionFromApp(drillQuestion) } } : {}),
       privateExcerpts: packetExcerpts.map((item) => ({
         id: item.id,
         label: item.name,
@@ -2457,7 +2521,8 @@ function App() {
       recognitionHadFinalRef.current = false;
       setAudioNote('');
       const currentSavedAnswer = session.answers[currentQuestion.id];
-      const needsProbe = isDesktopApp && Boolean(currentSavedAnswer?.turnId && currentSavedAnswer.answerRevision);
+      const needsProbe = isDesktopApp && session.retryQuestionId !== currentQuestion.id
+        && Boolean(currentSavedAnswer?.turnId && currentSavedAnswer.answerRevision);
       setAssessmentError(needsProbe ? 'Your answer is saved. Retry the interviewer to prepare the next question.' : '');
       setTurnSubmissionFailed(needsProbe);
       setQuestionGenerationPending(false);
@@ -2484,6 +2549,7 @@ function App() {
               savedAnswer.turnId,
               savedAnswer.answerRevision,
               savedAnswer.answer,
+              savedAnswer.replacementOf,
             ),
           );
         }
@@ -2681,6 +2747,8 @@ function App() {
     selectedPacket: Packet[],
     practiceQuestion?: Question,
     sample = false,
+    mode: PracticeMode = practiceMode,
+    company?: string,
   ) => {
     if (setupPendingRef.current) return;
     const owner = ++setupStartSequenceRef.current;
@@ -2713,9 +2781,17 @@ function App() {
         interviewType,
         selectedPacket,
         pinVoiceSettings(preferredSettings, voices),
-        !isDesktopApp && sample ? [] : practiceQuestion ? [practiceQuestion] : QUESTIONS,
+        !isDesktopApp && sample
+          ? []
+          : practiceQuestion
+            ? [practiceQuestion]
+            : sampleQuestionsForMode(mode),
+        mode,
       );
-      nextSession = { ...nextSession, sampleMode: sample };
+      const companyForInterview = company
+        ?? setupCompanyRef.current
+        ?? companyFromText(brief, normalizedRole, urlsFromText(brief));
+      nextSession = { ...nextSession, sampleMode: sample, company: companyForInterview };
       startingInterviewIdRef.current = nextSession.id;
       setPrepareInterviewId(nextSession.id);
       if (!isDesktopApp && sample) {
@@ -2725,7 +2801,9 @@ function App() {
           () => {
             nextSession = {
               ...nextSession,
-              questions: structuredClone(practiceQuestion ? [practiceQuestion] : QUESTIONS),
+              questions: structuredClone(
+                practiceQuestion ? [practiceQuestion] : sampleQuestionsForMode(mode),
+              ),
             };
           },
           (step) => mergeActivities([step]),
@@ -2738,11 +2816,15 @@ function App() {
           normalizedRole,
           interviewType,
           selectedPacket,
-          1,
+          practiceQuestionCount(mode),
           providerSettings,
           undefined,
           sample,
           setupConversationId,
+          practiceProbeLimit(mode, preferredSettings.maxFollowUpsPerQuestion),
+          mode,
+          practiceQuestion,
+          company,
         );
         if (!isCurrentStart()) {
           await window.interviewCoach?.interview.close({ interviewId: nextSession.id }).catch(() => {});
@@ -2757,7 +2839,9 @@ function App() {
           rubricVersion: prepared.rubricVersion,
           backend: prepared.backend,
           providerSettings: { ...providerSettings },
-          dynamicQuestions: !practiceQuestion && !sample,
+          dynamicQuestions: !practiceQuestion && !sample
+            && mode !== 'case'
+            && mode !== 'writing',
           roleBrief: prepared.roleBrief,
           sourceCount: prepared.sourceCount,
           sourceStatus: prepared.sourceStatus,
@@ -2956,6 +3040,12 @@ function App() {
     .join('\n');
 
   const runSetupCommand = (command: SetupCommand) => {
+    if (command.name === '/interview' || command.name === '/case' || command.name === '/writing') {
+      clearSetupDraft();
+      setPracticeMode(command.name.slice(1) as PracticeMode);
+      setSetupMessage(`Practice mode: ${command.name === '/writing' ? 'Writing / Pitch' : titleCase(command.name.slice(1))}.`);
+      return;
+    }
     if (command.name === '/clear') {
       void clearSetupConversation();
       return;
@@ -3115,6 +3205,11 @@ function App() {
   const startRecognition = () => {
     if (pausePendingRef.current || assessmentPendingRef.current || questionGenerationPendingRef.current) return;
     const destination = composerDestinationRef.current;
+    if (destination === 'interviewer') {
+      const active = sessionRef.current;
+      const question = active?.questions[active.currentIndex];
+      if (question && active.answers[question.id] && active.retryQuestionId !== question.id) return;
+    }
     const route = speechCaptureRoute(isDesktopApp, speechCaptureStatus?.ready);
     if (route === 'desktop-not-ready') {
       setMicNote(speechCaptureUnavailableMessage(localModelStatus));
@@ -3298,10 +3393,15 @@ function App() {
     coachEvaluationKeyRef.current = feedbackKey;
     const active = sessionRef.current;
     const saved = active?.id === target.id ? active.answers[question.id] : undefined;
+    const replacementAttempt = saved && target.retryQuestionId === question.id
+      && saved.turnId && saved.answerRevision
+      ? { turnId: saved.turnId, answerVersion: saved.answerRevision }
+      : undefined;
+    const replacing = replacementAttempt ?? saved?.replacementOf;
     const status = saved?.turnId === turnId && saved.answerRevision === answerVersion
       && saved.coachFeedbackStatus === 'ready' ? 'completed' : 'pending';
     setCoachEvaluation({ interviewId: target.id, questionId: question.id, turnId, answerVersion, status });
-    updateSessionState((current) => {
+    if (!replacing) updateSessionState((current) => {
       const saved = current?.id === target.id ? current.answers[question.id] : undefined;
       if (!current || !saved || saved.turnId !== turnId || saved.answerRevision !== answerVersion
         || saved.coachFeedbackStatus === 'ready') return current;
@@ -3317,15 +3417,10 @@ function App() {
         },
       };
     });
-    const turn = submittedTurn(target, question, turnId, answerVersion, answer);
+    const turn = submittedTurn(target, question, turnId, answerVersion, answer, replacing);
     try {
       if (!window.interviewCoach) throw new Error('The desktop interviewer is unavailable.');
-      let reply: ProbeReply;
-      try {
-        reply = await window.interviewCoach.interview.submitTurn(turn);
-      } finally {
-        requestCoachResults(target, question, turn);
-      }
+      const reply = await window.interviewCoach.interview.submitTurn(turn);
       mergeActivities(reply.activities);
       if (reply.key.interviewId !== target.id
         || reply.key.turnId !== turnId
@@ -3336,10 +3431,22 @@ function App() {
       if (reply.status !== 'completed') throw new Error('The interviewer did not complete the follow-up.');
       setTurnSubmissionFailed(false);
       const followUp = probeQuestion(reply, question, turnId, target.questions);
+      if (replacementAttempt) {
+        updateSessionState((current) => {
+          if (!current || current.id !== target.id
+            || current.answers[question.id]?.answerRevision !== replacementAttempt.answerVersion) return current;
+          return {
+            ...current,
+            questions: current.questions.filter(({ id }) =>
+              id !== `followup-${replacementAttempt.turnId}`),
+          };
+        });
+      }
       if (followUp) {
         updateSessionState((current) => {
           if (!current || current.id !== target.id
-            || current.answers[question.id]?.answerRevision !== answerVersion
+            || current.answers[question.id]?.answerRevision
+              !== (replacementAttempt?.answerVersion ?? answerVersion)
             || current.questions.some(({ id }) => id === followUp.id)) return current;
           const questions = [...current.questions];
           const index = questions.findIndex(({ id }) => id === question.id);
@@ -3348,12 +3455,44 @@ function App() {
           return { ...current, questions };
         });
       }
+      if (replacementAttempt) {
+        updateSessionState((current) => {
+          if (!current || current.id !== target.id
+            || current.retryQuestionId !== question.id) return current;
+          return commitAnswerRetry(current, question.id, {
+            answer,
+            covered: [],
+            turnId,
+            answerRevision: answerVersion,
+            coverageStatus: 'pending',
+            coachFeedbackStatus: 'pending',
+            replacementOf: replacementAttempt,
+          });
+        });
+        requestCoachResults(sessionRef.current ?? target, question, turn);
+      } else {
+        requestCoachResults(target, question, turn);
+      }
       return { accepted: true, hasFollowUp: Boolean(followUp) };
     } catch (error) {
-      setTurnSubmissionFailed(true);
-      setAssessmentError(cleanDesktopErrorMessage(error) === SUBMIT_TURN_REJECTED_MESSAGE
-        ? 'Your answer is saved. The interviewer follow-up did not pass checks, so it is not shown. Select Retry interviewer to ask again.'
-        : 'Your answer is saved. The interviewer could not prepare the next question.');
+      if (!replacementAttempt) requestCoachResults(target, question, turn);
+      if (replacementAttempt && saved) {
+        const previousEvaluation = coachEvaluationForAnswer(
+          target.id,
+          question.id,
+          saved,
+        );
+        setCoachEvaluation(previousEvaluation);
+        coachEvaluationKeyRef.current = previousEvaluation
+          ? `feedback:${target.id}:${previousEvaluation.turnId}:${previousEvaluation.answerVersion}`
+          : '';
+      }
+      setTurnSubmissionFailed(!replacementAttempt);
+      setAssessmentError(replacementAttempt
+        ? 'The replacement was not accepted. Your previous answer is unchanged, and your refined draft is ready to submit again.'
+        : cleanDesktopErrorMessage(error) === SUBMIT_TURN_REJECTED_MESSAGE
+          ? 'Your answer is saved. The interviewer follow-up did not pass checks, so it is not shown. Select Retry interviewer to ask again.'
+          : 'Your answer is saved. The interviewer could not prepare the next question.');
       return { accepted: false, hasFollowUp: false };
     }
   };
@@ -3363,6 +3502,10 @@ function App() {
     if (screenRef.current !== 'call' || !session || !currentQuestion
       || pausePendingRef.current || assessmentPendingRef.current
       || (!answerDraft.trim() && !activeDesktopCapture)) return;
+    if (!canSubmitCaseAnswer(session.mode ?? 'interview', session.caseRemainingSeconds)) {
+      setAssessmentError('Case time is complete. Your draft is preserved.');
+      return;
+    }
     assessmentPendingRef.current = true;
     setAssessmentPending(true);
     if (feedbackPlaying || feedbackPlaybackPending) stopAudio();
@@ -3420,21 +3563,24 @@ function App() {
     } else {
       covered = scoreAnswer(answer, question);
     }
+    const replacingAnswer = session.retryQuestionId === question.id;
     setAssessmentError('');
     updateSessionState((current) => current && current.id === sessionId
       ? {
           ...current,
           draft: answer,
-          answers: {
-            ...current.answers,
-            [question.id]: {
-              answer,
-              covered,
-              ...(turnId ? { turnId } : {}),
-              ...(answerVersion ? { answerRevision: answerVersion } : {}),
-              ...(isDesktopApp ? { coverageStatus: 'pending' as const, coachFeedbackStatus: 'pending' as const } : {}),
+          ...(!replacingAnswer ? {
+            answers: {
+              ...current.answers,
+              [question.id]: {
+                answer,
+                covered,
+                ...(turnId ? { turnId } : {}),
+                ...(answerVersion ? { answerRevision: answerVersion } : {}),
+                ...(isDesktopApp ? { coverageStatus: 'pending' as const, coachFeedbackStatus: 'pending' as const } : {}),
+              },
             },
-          },
+          } : {}),
         }
       : current);
 
@@ -3518,6 +3664,52 @@ function App() {
     if (result.accepted) await nextQuestion(result.hasFollowUp);
   };
 
+  const tryAnswerAgain = () => {
+    const active = sessionRef.current;
+    if (!active || !coachEvaluation || coachEvaluation.interviewId !== active.id
+      || assessmentPendingRef.current || pausePendingRef.current) return;
+    const activeQuestion = active.questions[active.currentIndex];
+    if (activeQuestion?.id !== coachEvaluation.questionId && answerDraftRef.current.trim()) {
+      setAssessmentError('Submit or clear this question’s draft before trying a different answer again.');
+      return;
+    }
+    const retry = beginAnswerRetry(active, coachEvaluation.questionId);
+    if (!retry) return;
+    cancelQuestionPrefetch(active);
+    stopRecognition(true);
+    stopAudio();
+    updateSessionState(() => retry);
+    answerDraftRef.current = retry.draft;
+    setAnswerDraft(retry.draft);
+    setAssessmentError('');
+    setTurnSubmissionFailed(false);
+    composerDestinationRef.current = 'interviewer';
+    composerDestinationIntentRef.current = 'interviewer';
+    setComposerDestination('interviewer');
+    window.requestAnimationFrame(() => {
+      answerRef.current?.focus();
+      answerRef.current?.select();
+    });
+  };
+
+  const persistCompletedAttempt = async (target: InterviewSession) => {
+    const completed = {
+      ...target,
+      completed: true,
+      scorecard: buildHiringCommitteeScorecard(target),
+    };
+    const attempt = toSavedAttempt(completed, completed.draft);
+    try {
+      await saveAttempt(attempt);
+      setSavedAttempts((items) => [
+        attempt,
+        ...items.filter((item) => item.id !== attempt.id),
+      ]);
+    } catch {
+      setSaveMessage('Interview completed, but the saved review could not be updated.');
+    }
+  };
+
   const requestDesktopReview = (target: InterviewSession) => {
     if (!isDesktopApp || !window.interviewCoach || closedDesktopInterviewsRef.current.has(target.id)) {
       return desktopReviewPromisesRef.current.get(target.id) ?? Promise.resolve();
@@ -3548,8 +3740,11 @@ function App() {
               keep: reply.review.keep.map(({ text }) => text),
               change: reply.review.change.map(({ text }) => text),
               exercise: reply.review.exercise.map(({ text }) => text),
+              rewrites: reply.review.rewrites ?? [],
             });
-            setSession((current) => current?.id === target.id ? applyCoachCoverage(current, reply) : current);
+            updateSessionState((current) => current?.id === target.id
+              ? applyCoachCoverage(current, reply)
+              : current);
           } else {
             setDesktopReviewError('Coach feedback is not ready yet. The local coverage summary remains available.');
           }
@@ -3566,6 +3761,8 @@ function App() {
         }
         closedDesktopInterviewsRef.current.add(target.id);
         if (latestDesktopReviewRef.current === target.id) setDesktopReviewPending(false);
+        const latest = sessionRef.current?.id === target.id ? sessionRef.current : target;
+        await persistCompletedAttempt(latest);
       }
     })();
     desktopReviewPromisesRef.current.set(target.id, task);
@@ -3591,7 +3788,13 @@ function App() {
   };
 
   const showReview = (target: InterviewSession) => {
-    const latestTarget = sessionRef.current?.id === target.id ? sessionRef.current : target;
+    const activeTarget = sessionRef.current?.id === target.id ? sessionRef.current : target;
+    const latestTarget = {
+      ...activeTarget,
+      completed: true,
+      scorecard: buildHiringCommitteeScorecard(activeTarget),
+    };
+    updateSessionState((current) => current?.id === latestTarget.id ? latestTarget : current);
     cancelQuestionPrefetch(latestTarget);
     stopRecognition(true);
     stopAudio();
@@ -3599,7 +3802,10 @@ function App() {
     setScreen('review');
     if (isDesktopApp) {
       void requestDesktopReview(latestTarget);
-    } else if (latestTarget.sampleMode) {
+    } else {
+      void persistCompletedAttempt(latestTarget);
+    }
+    if (!isDesktopApp && latestTarget.sampleMode) {
       recordLocalActivity(
         { kind: 'review', interviewId: latestTarget.id },
         'local-review',
@@ -3669,9 +3875,21 @@ function App() {
         setAssessmentPending(false);
       }
     }
-    if (!hasFollowUp && !latestTarget.dynamicQuestions
-      && latestTarget.currentIndex >= latestTarget.questions.length - 1) {
-      showReview(latestTarget);
+    if (skip) {
+      updateSessionState((current) => {
+        if (!current || current.id !== latestTarget.id
+          || current.skippedQuestionIds?.includes(question.id)) return current;
+        return {
+          ...current,
+          skippedQuestionIds: [...(current.skippedQuestionIds ?? []), question.id],
+        };
+      });
+    }
+    if ((!hasFollowUp && !latestTarget.dynamicQuestions
+      && latestTarget.currentIndex >= latestTarget.questions.length - 1)
+      || (!hasFollowUp && latestTarget.mode === 'writing')) {
+      if (latestTarget.mode === 'writing'
+        || shouldOpenReviewAfterAdvance(isDesktopApp, true, skip)) showReview(latestTarget);
       return;
     }
     setQuestionGenerationError(false);
@@ -3801,6 +4019,16 @@ function App() {
   };
 
   const resumeSavedAttempt = async (attempt: SavedAttempt) => {
+    stopRecognition(true);
+    stopAudio();
+    const active = sessionRef.current;
+    if (screenRef.current === 'call' && active && active.id !== attempt.id) {
+      await pauseInterview();
+      if (screenRef.current === 'call' || pausePendingRef.current) {
+        setAttemptsError('The active interview did not pause. Finish or pause it before switching.');
+        return;
+      }
+    }
     const savedSettings = pinVoiceSettings(attempt.settings, voices);
     const savedProviderSettings = normalizeProviderSettings(
       attempt.providerSettings ?? providerSettings,
@@ -3832,14 +4060,26 @@ function App() {
             attempt.currentIndex,
             attempt.questions.length - 1,
           );
-          const nextQuestionIndex = restoreProgressIndex(attempt.questions, attempt.answers, currentIndex);
+          const nextQuestionIndex = restoreProgressIndex(
+            attempt.questions,
+            attempt.answers,
+            currentIndex,
+            attempt.skippedQuestionIds,
+          );
           const answeredQuestions = attempt.questions.filter(({ id }) => Boolean(attempt.answers[id]));
           const answeredTurns = answeredQuestions.map((question) => {
             const saved = attempt.answers[question.id];
             if (!saved?.turnId || !saved.answerRevision) {
               throw new Error('The saved desktop answer is incomplete.');
             }
-            return submittedTurn(attempt, question, saved.turnId, saved.answerRevision, saved.answer);
+            return submittedTurn(
+              attempt,
+              question,
+              saved.turnId,
+              saved.answerRevision,
+              saved.answer,
+              saved.replacementOf,
+            );
           });
           const restored = await prepareDesktopInterview(
             attempt.id,
@@ -3860,10 +4100,12 @@ function App() {
               sourceCount: attempt.sourceCount,
               sourceStatus: attempt.sourceStatus,
               warnings: attempt.agentWarnings,
+              evaluationObservationsByTurnId: completedCoachSnapshots(attempt.answers),
             },
             Boolean(attempt.sampleMode),
             undefined,
             savedSettings.maxFollowUpsPerQuestion,
+            attempt.mode ?? 'interview',
           );
           const restoredSession: InterviewSession = {
             ...attempt,
@@ -3871,7 +4113,9 @@ function App() {
             currentIndex,
             settings: savedSettings,
             providerSettings: savedProviderSettings,
-            dynamicQuestions: attempt.dynamicQuestions ?? false,
+            dynamicQuestions: attempt.mode === 'case' || attempt.mode === 'writing'
+              ? false
+              : attempt.dynamicQuestions ?? false,
             roleBrief: restored.roleBrief,
             sourceCount: restored.sourceCount,
             sourceStatus: restored.sourceStatus,
@@ -3920,6 +4164,7 @@ function App() {
           Boolean(attempt.sampleMode),
           undefined,
           savedSettings.maxFollowUpsPerQuestion,
+          attempt.mode ?? 'interview',
         );
         const preparedQuestions = prepared.questions.map(practiceQuestionToApp);
         const answers = { ...attempt.answers };
@@ -3959,7 +4204,14 @@ function App() {
             providerSettings: savedProviderSettings,
           };
           const reply = await window.interviewCoach!.interview.submitTurn(
-            submittedTurn(replaySession, expectedQuestion, turnId, answerVersion, savedAnswer.answer),
+            submittedTurn(
+              replaySession,
+              expectedQuestion,
+              turnId,
+              answerVersion,
+              savedAnswer.answer,
+              savedAnswer.replacementOf,
+            ),
           );
           const nextSavedQuestion = attempt.questions[index + 1];
           const followUp = probeQuestion(reply, expectedQuestion, turnId, expectedQuestions);
@@ -3986,6 +4238,9 @@ function App() {
           backend: prepared.backend,
           settings: savedSettings,
           providerSettings: savedProviderSettings,
+          dynamicQuestions: attempt.mode === 'case' || attempt.mode === 'writing'
+            ? false
+            : attempt.dynamicQuestions,
           currentIndex: nextUnansweredIndex({ ...attempt, questions: expectedQuestions, answers }),
         };
         setSession(restored);
@@ -4022,6 +4277,9 @@ function App() {
     const { schemaVersion: _schemaVersion, updatedAt: _updatedAt, ...restored } = attempt;
     restored.settings = savedSettings;
     restored.providerSettings = savedProviderSettings;
+    restored.dynamicQuestions = attempt.mode === 'case' || attempt.mode === 'writing'
+      ? false
+      : attempt.dynamicQuestions;
     stopMicTest();
     window.speechSynthesis?.cancel();
     settingsOpenerRef.current = null;
@@ -4038,6 +4296,33 @@ function App() {
     setScreen('call');
     setSettingsOpen(false);
     window.requestAnimationFrame(() => answerRef.current?.focus());
+  };
+
+  const startFreshSavedAttempt = async (attempt: SavedAttempt) => {
+    stopRecognition(true);
+    stopAudio();
+    if (screenRef.current === 'call' && sessionRef.current) {
+      await pauseInterview();
+      if (screenRef.current === 'call' || pausePendingRef.current) {
+        setAttemptsError('The active interview did not pause. Finish or pause it before starting fresh.');
+        return;
+      }
+    }
+    setSettingsOpen(false);
+    setupConversationIdRef.current = crypto.randomUUID();
+    setupCompanyRef.current = attempt.company ?? null;
+    const savedCompany = attempt.company
+      ?? companyFromText(attempt.brief, attempt.role, urlsFromText(attempt.brief));
+    await startInterview(
+      attempt.brief,
+      attempt.role,
+      attempt.interviewType,
+      attempt.packet,
+      undefined,
+      Boolean(attempt.sampleMode),
+      attempt.mode ?? 'interview',
+      savedCompany,
+    );
   };
 
   const startNewRole = () => {
@@ -4080,7 +4365,15 @@ function App() {
     if (isDesktopApp) {
       void window.interviewCoach?.interview.close({ interviewId: session.id });
       prefetchRef.current = null;
-      void startInterview(session.brief, session.role, session.interviewType, session.packet, question);
+      void startInterview(
+        session.brief,
+        session.role,
+        session.interviewType,
+        session.packet,
+        question,
+        Boolean(session.sampleMode),
+        session.mode ?? 'interview',
+      );
       return;
     }
     const questions = question ? [question] : QUESTIONS;
@@ -4095,11 +4388,20 @@ function App() {
     setScreen('call');
   };
 
+  const startAnchorDrill = (entry: ReturnType<typeof selectDrillTarget>) => {
+    if (!session || !entry) return;
+    const question = createDrillQuestion(session, entry);
+    if (question) restartInterview(question);
+  };
+
   const saveCurrentAttempt = async () => {
     if (!session || savePending) return;
     setSavePending(true);
     setSaveMessage('Saving interview…');
-    const attempt = toSavedAttempt(session, answerDraft);
+    const attempt = toSavedAttempt({
+      ...session,
+      scorecard: session.completed ? buildHiringCommitteeScorecard(session) : session.scorecard,
+    }, answerDraft);
     try {
       await saveAttempt(attempt);
       setSavedAttempts((items) => [
@@ -4324,6 +4626,19 @@ function App() {
     if (setupReply?.kind === 'plan' && setupResearch?.status !== 'running') {
       return (
         <div className="setup-plan">
+          <div className="mode-picker" role="group" aria-label="Practice mode">
+            {(['interview', 'case', 'writing'] as const).map((mode) => (
+              <button
+                className={practiceMode === mode ? 'setup-choice setup-choice--selected' : 'setup-choice'}
+                type="button"
+                key={mode}
+                aria-pressed={practiceMode === mode}
+                onClick={() => setPracticeMode(mode)}
+              >
+                {mode === 'writing' ? 'Writing / Pitch' : titleCase(mode)}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             className="primary-button setup-action setup-start-button"
@@ -4790,9 +5105,11 @@ function App() {
               <span>{session.role}</span>
               <span>
                 {session.sampleMode ? 'Sample · ' : ''}
+                {practiceModeLabel(session.mode ?? 'interview')} ·
                 Question {session.questions.slice(0, session.currentIndex + 1)
                   .filter((question) => !isFollowUpQuestion(question)).length}
                 {!session.dynamicQuestions && ` of ${session.questions.length}`}
+                {session.mode === 'case' && ` · ${Math.floor((session.caseRemainingSeconds ?? 300) / 60)}:${String((session.caseRemainingSeconds ?? 300) % 60).padStart(2, '0')}`}
               </span>
             </div>
             <div className="interview-stage-inner">
@@ -4838,9 +5155,17 @@ function App() {
           <section className="guide-pane" aria-label="Answer guide and approach">
             <div className="pane-heading">
               <h2>Answer guide</h2>
-              <span>{liveCovered.length} of {currentQuestion.points.length} covered</span>
+              <button
+                className="guide-toggle"
+                type="button"
+                aria-expanded={answerGuideVisible}
+                onClick={() => setAnswerGuideVisible((visible) => !visible)}
+              >
+                {answerGuideVisible ? 'Hide guide' : 'Show guide'}
+              </button>
             </div>
-            {savedAnswer?.coverageStatus && (
+            {answerGuideVisible && <span>{liveCovered.length} of {currentQuestion.points.length} covered</span>}
+            {answerGuideVisible && savedAnswer?.coverageStatus && (
               <p className="coverage-status" role="status">
                 {savedAnswer.coverageStatus === 'pending'
                   ? 'Coach is checking coverage…'
@@ -4851,7 +5176,7 @@ function App() {
                       : 'Coach coverage is unavailable'}
               </p>
             )}
-            <ol className="answer-points">
+            {answerGuideVisible && <ol className="answer-points">
               {currentQuestion.points.map((point) => {
                 const covered = liveCovered.includes(point.id);
                 return (
@@ -4864,7 +5189,7 @@ function App() {
                   </li>
                 );
               })}
-            </ol>
+            </ol>}
             <ActivityTrace label="Interview activity" steps={callActivitySteps} />
             <div className={`feedback-cue${feedbackPlaying || feedbackPlaybackPending
               ? ' feedback-cue--speaking'
@@ -4986,6 +5311,16 @@ function App() {
                           </div>
                         ))}
                       </dl>
+                      {evaluatedFeedback.missedOpportunities.length > 0 && (
+                        <section className="coach-missed-opportunities">
+                          <h4>Missed opportunities</h4>
+                          <ul>
+                            {evaluatedFeedback.missedOpportunities.map(({ anchorId, text }) => (
+                              <li key={anchorId}>{text}</li>
+                            ))}
+                          </ul>
+                        </section>
+                      )}
                       <button
                         className="secondary-button coach-feedback-play"
                         type="button"
@@ -4996,6 +5331,31 @@ function App() {
                         {playingCoachKey === evaluatedFeedbackKey ? 'Stop feedback' : 'Hear feedback'}
                       </button>
                     </>
+                  )}
+                  {isDesktopApp && evaluatedFeedbackSettled && (
+                    <div className="coach-feedback-actions">
+                      {canRetryEvaluatedAnswer && (
+                        <button
+                          className="secondary-button"
+                          type="button"
+                          onClick={tryAnswerAgain}
+                          disabled={assessmentPending || pausePending
+                            || session.retryQuestionId === coachEvaluation.questionId}
+                        >
+                          Try again
+                        </button>
+                      )}
+                      {evaluatedQuestionIsFinal && (
+                        <button
+                          className="secondary-button"
+                          type="button"
+                          onClick={() => showReview(session)}
+                          disabled={assessmentPending || pausePending}
+                        >
+                          View review
+                        </button>
+                      )}
+                    </div>
                   )}
                   <ActivityTrace label="Coach evaluation activity" steps={coachEvaluationSteps} />
                 </div>
@@ -5152,7 +5512,7 @@ function App() {
                     event,
                     () => composerDestination === 'coach'
                       ? void sendCoachMessage()
-                      : !savedAnswer ? void finishCurrentAnswer() : undefined,
+                      : !savedAnswer || retryingAnswer ? void finishCurrentAnswer() : undefined,
                     (value) => {
                       if (composerDestination === 'coach') {
                         coachDraftRef.current = value;
@@ -5169,7 +5529,8 @@ function App() {
                       ? !pausePending && !coachRequestPending && Boolean(coachDraft.trim())
                         && !speechCapturePending
                         && !(listening && !desktopCaptureRef.current)
-                      : !pausePending && !savedAnswer && Boolean(answerDraft.trim() || desktopCaptureRef.current)
+                      : !pausePending && (!savedAnswer || retryingAnswer)
+                        && Boolean(answerDraft.trim() || desktopCaptureRef.current)
                         && !speechCapturePending
                         && !assessmentPending
                         && !questionGenerationPending
@@ -5192,10 +5553,15 @@ function App() {
                     : 'Type your answer'}
                   rows={4}
                   disabled={assessmentPending
-                    || (composerDestination === 'interviewer' && Boolean(savedAnswer))
+                    || (composerDestination === 'interviewer' && Boolean(savedAnswer) && !retryingAnswer)
                     || (composerDestination === 'coach' && coachRequestPending)}
                 />
                 <div className="composer-actions">
+                  {!caseSubmissionAllowed && (
+                    <p className="timer-expired" role="status">
+                      Case time is complete. Your draft is preserved.
+                    </p>
+                  )}
                   <button
                     className="mic-link"
                     type="button"
@@ -5234,21 +5600,22 @@ function App() {
                     type="button"
                     onClick={() => composerDestination === 'coach'
                       ? void sendCoachMessage()
-                      : savedAnswer ? undefined : void finishCurrentAnswer()}
+                      : savedAnswer && !retryingAnswer ? undefined : void finishCurrentAnswer()}
                     disabled={pausePending || (composerDestination === 'coach'
                       ? coachRequestPending || !coachDraft.trim() || speechCapturePending
                         || (listening && !desktopCaptureRef.current)
-                      : savedAnswer
+                      : savedAnswer && !retryingAnswer
                         ? true
                         : !answerDraft.trim() && !desktopCaptureRef.current
                           || speechCapturePending
                           || assessmentPending
                           || questionGenerationPending
+                          || !caseSubmissionAllowed
                           || (listening && !desktopCaptureRef.current))}
                   >
                     {composerDestination === 'coach'
                       ? coachRequestPending ? 'Sending…' : 'Ask coach'
-                      : savedAnswer
+                      : savedAnswer && !retryingAnswer
                         ? questionGenerationPending ? 'Preparing next…' : 'Answer saved'
                         : assessmentPending
                           ? 'Checking answer…'
@@ -5283,6 +5650,8 @@ function App() {
             review={desktopReview}
             pending={desktopReviewPending}
             error={desktopReviewError}
+            scorecard={buildHiringCommitteeScorecard(session)}
+            onDrill={startAnchorDrill}
           />
 
           <section className={`review-summary${reviewAnswerCount === 0 ? ' review-summary--empty' : ''}`}>
@@ -5414,9 +5783,9 @@ function App() {
           attempts={savedAttempts}
           attemptsLoading={attemptsLoading}
           attemptsError={attemptsError}
-          activeCall={Boolean(session)}
           onRefresh={() => setAttemptsRefreshToken((value) => value + 1)}
           onResume={resumeSavedAttempt}
+          onStartFresh={startFreshSavedAttempt}
           onDelete={(attempt) => void deleteSavedAttempt(attempt)}
         />
       )}

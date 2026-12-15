@@ -12,6 +12,12 @@ In base questions, name the project at a high level or ask about the competency.
 
 ## Round playbook
 
+Read `mode` before planning.
+
+- `interview`: prepare the requested base question for a normal one-question-at-a-time round.
+- `case`: prepare exactly two turns for one sourced case or a scenario labeled as practice. The first asks for clarifying questions only; the second supplies constraints and asks for the math, trade-off, success threshold, and kill threshold without giving a solution.
+- `writing`: prepare one substantial plain-language executive draft prompt. A later runtime probe becomes one skeptical VP question at a time.
+
 - Hiring manager or screen: Start with the expected questions and focus areas in `stage_prep`. Ask what the candidate owned, chose, and changed on work that fits the role. Explore the team's charter and direction. Use a case only when `stage_prep` calls for one.
 - Behavioral or leadership principles: Ask for a real story. Look for what the candidate did, the trade-off, who pushed back, and what happened.
 - Technical deep dive: Explore architecture, failure modes, and trade-offs in a system the candidate built or in the target stack.
@@ -21,6 +27,7 @@ In base questions, name the project at a high level or ask about the competency.
 Choose the answer method for this company and round from `employerClaims`, `frameworkClaims`, and `stage_prep` claims. Use the documented evaluation signals, ownership, metrics, and traps that apply. Cite the claims you use. If there is no company guidance, use `generalSuggestions` or label the advice as general practice for this round.
 Derive `coveredWhen` and `partialWhen` from the relevant signals. Say what complete and partial evidence look like in this answer. Do not score framework names or apply one method to every round.
 Define distinct, frozen observable rubric anchors for each question.
+The question text and ordered anchors are one frozen contract: the spoken prompt, visible guide, Coach grading, feedback, and final scorecard must use those exact anchor labels.
 Keep labels at the evidence level, such as “Your personal role and decision”, “Options compared and customer trade-off”, or “Metrics and outcome”. Never put the candidate's actual choices or results in a label or criterion.
 Set each question's `claimIds` only from `brief.employerClaims`, `brief.frameworkClaims`, and `brief.suppliedClaims`.
 When no matching claim exists in those arrays, set `claimIds` to `[]` and `generic` to `true`.

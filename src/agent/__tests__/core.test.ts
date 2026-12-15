@@ -90,6 +90,7 @@ const observeOutput: ObserveResult = {
   feedback: {
     strength: "The example names a clear action.",
     improvement: "Explain the reliability trade-off.",
+    missedOpportunities: [],
   },
 };
 
@@ -387,7 +388,7 @@ test("preparation accepts a question based on a public framework, separate from 
       research: { ...researchOutput, competencies: [], suppliedClaims: [], employerClaims: [], frameworkClaims: [claim] },
       prepare: { questions: [question] },
       observe: { observations: [{ anchorId: anchor.id, rating: "partial", quote: "I added a cache.", reason: "Action is clear. Result is missing." }],
-        feedback: { strength: "You named your change.", improvement: "Describe the effect of the cache." } },
+        feedback: { strength: "You named your change.", improvement: "Describe the effect of the cache.", missedOpportunities: [] } },
       review: { keep: [], change: [], exercise: [{ observationIds: ["turn-1:action-result"], text: "Practice explaining the effect of the cache." }] },
     },
   });
@@ -530,6 +531,106 @@ test("Coach observes a committed turn independently of any Interviewer result", 
   assert.equal(fixture.requests[0].skillId, "observe");
 });
 
+test("Coach validates missed opportunity grounding", async () => {
+  const anchor = planOutput.questions[0].anchors[0];
+  const fixture = await harness({
+    replies: {
+      observe: {
+        observations: [{
+          anchorId: anchor.id,
+          rating: "partial",
+          quote: "I built a cache.",
+          reason: "The action is clear, but the outcome is absent.",
+        }],
+        feedback: {
+          strength: "You named the action.",
+          improvement: "Explain the outcome.",
+          missedOpportunities: [{
+            anchorId: anchor.id,
+            text: "Name the reliability result expected for this round.",
+            claimId: "stage-reliability",
+          }],
+        },
+      },
+    },
+  });
+  const turn = submittedTurn(fixture.bundle.revision);
+  const context = {
+    role: "Backend engineer",
+    interviewType: "system design",
+    employerClaims: [],
+    frameworkClaims: [],
+    stagePrepClaims: [{
+      id: "stage-reliability",
+      text: "Explain the reliability result.",
+      sourceId: "packet-1",
+      quote: "Strong answers name the reliability result.",
+    }],
+    generalSuggestions: [],
+  };
+  const accepted = await fixture.agent.coach.observe(turn, undefined, context);
+  assert.ok(accepted.ok);
+  assert.equal(accepted.value.feedback.missedOpportunities![0].claimId, "stage-reliability");
+
+  const invalid = await harness({
+    replies: {
+      observe: {
+        observations: [{
+          anchorId: anchor.id,
+          rating: "partial",
+          quote: "I built a cache.",
+          reason: "The outcome is absent.",
+        }],
+        feedback: {
+          strength: null,
+          improvement: "Explain the outcome.",
+          missedOpportunities: [{
+            anchorId: anchor.id,
+            text: "Use the source packet signal.",
+            claimId: "not-supplied",
+          }],
+        },
+      },
+    },
+  });
+  const rejected = await invalid.agent.coach.observe(
+    submittedTurn(invalid.bundle.revision),
+    undefined,
+    context,
+  );
+  assert.ok(!rejected.ok);
+  assert.equal(rejected.error.code, "invalid_output");
+
+  const invalidAnchor = await harness({
+    replies: {
+      observe: {
+        observations: [{
+          anchorId: anchor.id,
+          rating: "covered",
+          quote: "I built a cache.",
+          reason: "The answer covers this anchor.",
+        }],
+        feedback: {
+          strength: "You covered the anchor.",
+          improvement: null,
+          missedOpportunities: [{
+            anchorId: anchor.id,
+            text: "Add more detail even though the anchor is covered.",
+            claimId: "stage-reliability",
+          }],
+        },
+      },
+    },
+  });
+  const rejectedAnchor = await invalidAnchor.agent.coach.observe(
+    submittedTurn(invalidAnchor.bundle.revision),
+    undefined,
+    context,
+  );
+  assert.ok(!rejectedAnchor.ok);
+  assert.equal(rejectedAnchor.error.code, "invalid_output");
+});
+
 test("Interviewer probe and Coach observation accept the same independent submitted turn", async () => {
   const fixture = await harness();
   const turn = submittedTurn(fixture.bundle.revision);
@@ -559,7 +660,7 @@ test("rejects invented quotes, missing anchors, and malformed model output", asy
         observations: [
           { anchorId: "anchor-1", rating: "covered", quote: "I launched a spacecraft.", reason: "Evidence." },
         ],
-        feedback: { strength: null, improvement: null },
+        feedback: { strength: null, improvement: null, missedOpportunities: [] },
       },
     },
   });
@@ -571,7 +672,7 @@ test("rejects invented quotes, missing anchors, and malformed model output", asy
     replies: {
       observe: {
         observations: [],
-        feedback: { strength: null, improvement: null },
+        feedback: { strength: null, improvement: null, missedOpportunities: [] },
       },
     },
   });
@@ -700,7 +801,17 @@ test("passes prior same-story answers to probe and observe", async () => {
 });
 
 test("adapts probe and observe inputs to legacy pinned schemas", async () => {
-  const fixture = await harness();
+  const fixture = await harness({
+    replies: {
+      observe: {
+        ...observeOutput,
+        feedback: {
+          strength: observeOutput.feedback.strength,
+          improvement: observeOutput.feedback.improvement,
+        },
+      },
+    },
+  });
   const legacyBundle = structuredClone(fixture.bundle) as AgentBundle;
   for (const operation of ["proposeProbe", "observe"] as const) {
     const inputPath = legacyBundle.manifest.operations[operation].inputSchema;
@@ -708,11 +819,19 @@ test("adapts probe and observe inputs to legacy pinned schemas", async () => {
     const properties = schema.properties as Record<string, unknown>;
     delete properties.followUpPolicy;
     delete properties.answerHistory;
+    const submittedTurnSchema = (schema.definitions as Record<string, any>).submittedTurn;
+    delete submittedTurnSchema.properties.mode;
     schema.required = (schema.required as string[])
       .filter((field) => field !== "followUpPolicy" && field !== "answerHistory");
   }
+  const observeOutputPath = legacyBundle.manifest.operations.observe.outputSchema;
+  const observeSchema = legacyBundle.schemas[observeOutputPath] as Record<string, unknown>;
+  const feedbackSchema = ((observeSchema.properties as Record<string, any>).feedback
+    .properties) as Record<string, unknown>;
+  delete feedbackSchema.missedOpportunities;
+  (observeSchema.properties as Record<string, any>).feedback.required = ["strength", "improvement"];
   const legacyAgent = createAgent(fixture.adapters, legacyBundle);
-  const turn = submittedTurn(legacyBundle.revision);
+  const turn = { ...submittedTurn(legacyBundle.revision), mode: "writing" as const };
 
   const probe = await legacyAgent.interviewer.proposeProbe(turn, ["anchor-1"], {
     followUpsUsed: 0,
@@ -722,6 +841,7 @@ test("adapts probe and observe inputs to legacy pinned schemas", async () => {
 
   assert.equal(probe.ok, true);
   assert.equal(observed.ok, true);
+  if (observed.ok) assert.deepEqual(observed.value.feedback.missedOpportunities, []);
   const requestInputs = fixture.requests
     .filter(({ operation }) => operation === "proposeProbe" || operation === "observe")
     .map(({ input }) => JSON.parse(input) as Record<string, unknown>);
@@ -729,6 +849,7 @@ test("adapts probe and observe inputs to legacy pinned schemas", async () => {
   for (const input of requestInputs) {
     assert.equal(Object.hasOwn(input, "followUpPolicy"), false);
     assert.equal(Object.hasOwn(input, "answerHistory"), false);
+    assert.equal(Object.hasOwn(input.turn as Record<string, unknown>, "mode"), false);
   }
 });
 
@@ -821,6 +942,54 @@ test("review allows a saved observation in multiple points and rejects unknown I
         exercise: [],
       },
     },
+  });
+
+  test("review rewrites require same-answer observations and exact nonempty evidence spans", async () => {
+    for (const rewrite of [
+      {
+        questionId: "question-1",
+        answerId: "turn-1",
+        observationIds: ["turn-1:anchor-1"],
+        text: "I built a cache.",
+        evidenceSpans: [],
+      },
+      {
+        questionId: "question-1",
+        answerId: "turn-1",
+        observationIds: ["turn-1:anchor-1"],
+        text: "I built a cache.",
+        evidenceSpans: [{ start: 0, end: 16, quote: "I built a cache." }],
+      },
+    ]) {
+      const invalid = await harness({
+        replies: { review: { keep: [], change: [], exercise: [], rewrites: [rewrite] } },
+      });
+      const turn = submittedTurn(invalid.bundle.revision);
+      const observed = await invalid.agent.coach.observe(turn);
+      assert.equal(observed.ok, true);
+      if (!observed.ok) continue;
+      const other = submittedTurn(invalid.bundle.revision, {
+        turnId: "other-turn",
+        committedAnswer: { version: "other-v1", text: "A different answer." },
+      });
+      const result = await invalid.agent.coach.review({
+        interviewId: turn.interviewId,
+        requestId: "review-rewrite",
+        bundleRevision: invalid.bundle.revision,
+        evidenceRevision: turn.evidenceRevision,
+        rubricVersion: turn.rubricVersion,
+        observations: observed.value.observations.map((observation) => ({
+          ...observation,
+          ...(rewrite.evidenceSpans.length ? {
+            answerId: other.turnId,
+            provenance: { ...observation.provenance, turnId: other.turnId, answerVersion: other.committedAnswer.version },
+          } : {}),
+        })),
+        committedAnswers: [turn, other],
+      });
+      assert.equal(result.ok, false);
+      if (!result.ok) assert.equal(result.error.code, "invalid_output");
+    }
   });
   const observed = await repeated.agent.coach.observe(submittedTurn(repeated.bundle.revision));
   assert.equal(observed.ok, true);

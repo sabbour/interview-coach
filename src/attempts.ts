@@ -3,7 +3,10 @@ import type { PrepareReply, ProviderSettings } from '../desktop/contracts';
 import {
   DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION,
   MAX_FOLLOW_UPS_PER_QUESTION,
+  type Observation,
+  type PracticeMode,
 } from './agent/types';
+import type { ScorecardEntry } from './scorecard';
 
 export type Packet = {
   id?: string;
@@ -15,14 +18,31 @@ export type Packet = {
   extractionError?: string;
 };
 
-export type AnswerResult = {
+export type AnswerAttempt = {
   answer: string;
   covered: string[];
   turnId?: string;
   answerRevision?: string;
   coverageStatus?: 'pending' | 'decision' | 'coach' | 'unavailable';
   coachFeedbackStatus?: 'pending' | 'ready' | 'unavailable';
-  coachFeedback?: { strength: string | null; improvement: string | null };
+  observations?: readonly Observation[];
+  coachFeedback?: {
+    strength: string | null;
+    improvement: string | null;
+    missedOpportunities?: readonly {
+      anchorId: string;
+      text: string;
+      claimId?: string;
+    }[];
+  };
+  replacementOf?: {
+    turnId: string;
+    answerVersion: string;
+  };
+};
+
+export type AnswerResult = AnswerAttempt & {
+  previousAttempts?: AnswerAttempt[];
 };
 
 export type Character = 'supportive' | 'neutral' | 'challenging';
@@ -40,12 +60,19 @@ export type InterviewSession = {
   brief: string;
   role: string;
   interviewType: string;
+  company?: string;
+  mode?: PracticeMode;
+  completed?: boolean;
+  caseRemainingSeconds?: number;
+  scorecard?: readonly ScorecardEntry[];
   packet: Packet[];
   questions: Question[];
   currentIndex: number;
   answers: Record<string, AnswerResult>;
   suggestedApproaches?: Record<string, { key: string; text: string }>;
   draft: string;
+  retryQuestionId?: string;
+  skippedQuestionIds?: string[];
   settings: InterviewSettings;
   createdAt: number;
   profileRevision?: string;
@@ -64,7 +91,7 @@ export type InterviewSession = {
 };
 
 export type SavedAttempt = InterviewSession & {
-  schemaVersion: 2;
+  schemaVersion: 3;
   updatedAt: number;
 };
 
@@ -109,13 +136,34 @@ export function migrateSavedAttempt(value: unknown): SavedAttempt {
   const attempt = value as InterviewSession & { updatedAt: number; schemaVersion?: number };
   const hadProbeLimit = attempt.settings
     && typeof attempt.settings.maxFollowUpsPerQuestion === 'number';
+  const answers = Object.fromEntries(Object.entries(attempt.answers ?? {}).map(([id, answer]) => [
+    id,
+    answer?.coachFeedback
+      ? {
+          ...answer,
+          coachFeedback: {
+            ...answer.coachFeedback,
+            missedOpportunities: answer.coachFeedback.missedOpportunities ?? [],
+          },
+        }
+      : answer,
+  ]));
   return {
     ...attempt,
+    mode: attempt.mode === 'case' || attempt.mode === 'writing' ? attempt.mode : 'interview',
+    completed: typeof attempt.completed === 'boolean'
+      ? attempt.completed
+      : attempt.currentIndex >= (attempt.questions?.length ?? 0)
+        && !attempt.draft,
+    caseRemainingSeconds: Number.isFinite(attempt.caseRemainingSeconds)
+      ? Math.max(0, Number(attempt.caseRemainingSeconds))
+      : attempt.mode === 'case' ? 300 : undefined,
+    answers,
     settings: {
       ...normalizeInterviewSettings(attempt.settings),
       ...(!hadProbeLimit ? { maxFollowUpsPerQuestion: 1 } : {}),
     },
-    schemaVersion: 2,
+    schemaVersion: 3,
   };
 }
 
@@ -130,19 +178,31 @@ export function createSession(
   packet: Packet[],
   settings: InterviewSettings,
   questions: Question[] = QUESTIONS,
+  mode: PracticeMode = 'interview',
 ): InterviewSession {
+  const frozenQuestions = questions.map((question) => ({
+    ...structuredClone(question),
+    rubricAnchors: question.rubricAnchors ?? question.points.map((point) => ({
+      id: point.id,
+      label: point.label,
+      coveredWhen: point.keywords.join(' | '),
+      partialWhen: point.tip,
+    })),
+  }));
   return {
     id: createAttemptId(),
     brief,
     role,
     interviewType,
+    mode,
     packet,
-    questions: structuredClone(questions),
+    questions: frozenQuestions,
     currentIndex: 0,
     answers: {},
     draft: '',
     settings: normalizeInterviewSettings(settings),
     createdAt: Date.now(),
+    ...(mode === 'case' ? { caseRemainingSeconds: 300 } : {}),
   };
 }
 
@@ -151,13 +211,67 @@ export function toSavedAttempt(session: InterviewSession, draft: string): SavedA
     ...session,
     draft,
     settings: normalizeInterviewSettings(session.settings),
-    schemaVersion: 2,
+    schemaVersion: 3,
     updatedAt: Date.now(),
   };
 }
 
 export function answeredCount(attempt: Pick<InterviewSession, 'answers'>) {
   return Object.keys(attempt.answers).length;
+}
+
+export function beginAnswerRetry(session: InterviewSession, questionId: string) {
+  const currentIndex = session.questions.findIndex(({ id }) => id === questionId);
+  const answer = session.answers[questionId];
+  if (currentIndex < 0 || !answer?.answer || !canReplaceAnswer(session, questionId)) return null;
+  return {
+    ...session,
+    currentIndex,
+    draft: answer.answer,
+    retryQuestionId: questionId,
+  };
+}
+
+export function canReplaceAnswer(session: InterviewSession, questionId: string) {
+  const currentIndex = session.questions.findIndex(({ id }) => id === questionId);
+  const answer = session.answers[questionId];
+  if (currentIndex < 0 || !answer?.turnId || !answer.answerRevision) return false;
+  return session.questions.slice(currentIndex + 1).every(({ id }) =>
+    !session.answers[id] && !session.skippedQuestionIds?.includes(id));
+}
+
+export function completedCoachSnapshots(answers: InterviewSession['answers']) {
+  return Object.fromEntries(Object.values(answers).flatMap((answer) => {
+    if (!answer.turnId || answer.coachFeedbackStatus !== 'ready'
+      || !answer.observations?.length || !answer.coachFeedback) return [];
+    return [[answer.turnId, {
+      status: 'completed' as const,
+      observations: answer.observations,
+      feedback: answer.coachFeedback,
+    }]];
+  }));
+}
+
+export function commitAnswerRetry(
+  session: InterviewSession,
+  questionId: string,
+  replacement: AnswerAttempt,
+) {
+  const answer = session.answers[questionId];
+  if (!answer || session.retryQuestionId !== questionId) return session;
+  const { previousAttempts = [], ...committed } = answer;
+  return {
+    ...session,
+    retryQuestionId: undefined,
+    draft: '',
+    answers: {
+      ...session.answers,
+      [questionId]: {
+        ...replacement,
+        previousAttempts: [...previousAttempts, committed],
+      },
+    },
+  };
 }
 
 function openDatabase(): Promise<IDBDatabase> {

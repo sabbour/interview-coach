@@ -7,6 +7,7 @@ export type AgentOperation =
 
 export type RoleId = "interviewer" | "coach";
 export type SkillId = "research" | "prepare" | "probe" | "observe" | "review";
+export type PracticeMode = "interview" | "case" | "writing";
 
 export const DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION = 3;
 export const MAX_FOLLOW_UPS_PER_QUESTION = 5;
@@ -335,6 +336,7 @@ export interface QuestionPreparationInput {
   questionCount: number;
   brief: RoleBrief;
   previousQuestions?: readonly Readonly<{ id: string; text: string }>[];
+  mode?: PracticeMode;
 }
 
 export interface PreparedInterview {
@@ -357,6 +359,11 @@ export interface SubmittedTurn {
   readonly evidenceRevision: string;
   readonly bundleRevision: string;
   readonly rubricVersion: string;
+  readonly mode?: PracticeMode;
+  readonly replacesTurn?: Readonly<{
+    turnId: string;
+    answerVersion: string;
+  }>;
 }
 
 export interface AnswerHistoryContext {
@@ -439,6 +446,11 @@ export interface ObserveResult {
   feedback: {
     strength: string | null;
     improvement: string | null;
+    missedOpportunities?: readonly {
+      anchorId: string;
+      text: string;
+      claimId?: string;
+    }[];
   };
 }
 
@@ -447,10 +459,23 @@ export interface ReviewPoint {
   text: string;
 }
 
+export interface CoachingRewrite {
+  questionId: string;
+  answerId: string;
+  observationIds: readonly string[];
+  text: string;
+  evidenceSpans: readonly {
+    start: number;
+    end: number;
+    quote: string;
+  }[];
+}
+
 export interface CoachingReview {
   keep: readonly ReviewPoint[];
   change: readonly ReviewPoint[];
   exercise: readonly ReviewPoint[];
+  rewrites?: readonly CoachingRewrite[];
 }
 
 export interface CoachReviewInput {
@@ -460,6 +485,7 @@ export interface CoachReviewInput {
   evidenceRevision: string;
   rubricVersion: string;
   observations: readonly Observation[];
+  committedAnswers?: readonly SubmittedTurn[];
   coachingContext?: CoachingContext;
 }
 

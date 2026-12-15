@@ -89,18 +89,35 @@ function fixtureOutput(
     return {
       questions: questions.map((question, questionOffset) => ({
         id: question.id,
-        text: question.text,
+        text: input.mode === 'case'
+          ? questionOffset === 0
+            ? 'A product is losing repeat purchases. What two or three clarifying questions would you ask?'
+            : 'With a 30-day retention constraint, a 5% margin, and a 2x acquisition cost, do the math and state the trade-off, success threshold, and kill threshold.'
+          : input.mode === 'writing'
+            ? 'Write a substantial one-page executive pitch for the decision, its customer value, evidence, trade-offs, and next step.'
+            : question.text,
         competency: String(input.role ?? 'Interview practice'),
         difficulty: 'intermediate',
         claimIds: [],
         generic: true,
         followUpIntent: 'Explore a decision or result.',
-        anchors: question.points.map((point) => ({
-          id: `q${start + questionOffset + 1}-${point.id}`,
-          label: point.label,
-          coveredWhen: point.keywords.join(' | '),
-          partialWhen: point.tip,
-        })),
+        anchors: input.mode === 'case'
+          ? questionOffset === 0
+            ? [
+                { id: 'case-clarifying', label: 'Clarifying questions', coveredWhen: 'two questions | three questions | scope | constraint | customer', partialWhen: 'Ask a focused question before solving.' },
+                { id: 'case-assumptions', label: 'Assumptions to test', coveredWhen: 'assume | assumption | validate | baseline', partialWhen: 'Name one assumption that changes the case.' },
+              ]
+            : [
+                { id: 'case-math', label: 'Math and constraint check', coveredWhen: 'percent | % | margin | cost | calculate', partialWhen: 'Show the relevant calculation.' },
+                { id: 'case-tradeoff', label: 'Trade-off', coveredWhen: 'trade-off | instead | versus | risk', partialWhen: 'State what is gained and lost.' },
+                { id: 'case-thresholds', label: 'Success and kill thresholds', coveredWhen: 'success | kill | stop | threshold', partialWhen: 'Set explicit success and stop conditions.' },
+              ]
+          : question.points.map((point) => ({
+              id: `q${start + questionOffset + 1}-${point.id}`,
+              label: point.label,
+              coveredWhen: point.keywords.join(' | '),
+              partialWhen: point.tip,
+            })),
       })),
     };
   }
@@ -114,7 +131,9 @@ function fixtureOutput(
       followUp: typeof ids[0] === 'string'
         ? {
             anchorId: ids[0],
-            text: questionId === 'project-led'
+            text: turn.mode === 'writing'
+              ? `What evidence would make a skeptical VP believe ${String(questionId || 'this pitch')}, and what trade-off would you make explicit?`
+              : questionId === 'project-led'
               ? 'What did you decide, and why?'
               : `What specific decision shaped your answer to ${questionId}, and why?`,
           }
@@ -146,6 +165,12 @@ function fixtureOutput(
       feedback: {
         strength: hasCoverage ? 'The answer includes a specific detail.' : null,
         improvement: hasCoverage ? null : 'Add one specific example from your experience.',
+        missedOpportunities: observations
+          .filter((item) => item.rating === 'missing' || item.rating === 'partial')
+          .map((item) => ({
+            anchorId: item.anchorId,
+            text: 'Add one concrete detail that shows this part of your answer.',
+          })),
       },
     };
   }

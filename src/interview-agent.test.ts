@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PracticeQuestion, ReviewReply } from '../desktop/contracts';
 import { createSession, DEFAULT_SETTINGS } from './attempts';
-import { QUESTIONS } from './data';
 import {
   applyCoachCoverage,
   applyCoachFeedbackReply,
@@ -48,7 +47,8 @@ describe('Electron interview mapping', () => {
       keywords: ['trade-off', 'risk'],
       tip: 'Name the option you rejected.',
     });
-    expect(question.audio).toBe(QUESTIONS[0].audio);
+    expect(question.audio).toBeUndefined();
+    expect(question.text).toBe('Describe a decision you made.');
     expect(submittedTurn(session, question, 'turn-1', 'answer-1', 'I weighed the risk.')).toEqual({
       interviewId: session.id,
       turnId: 'turn-1',
@@ -58,6 +58,7 @@ describe('Electron interview mapping', () => {
       evidenceRevision: session.evidenceRevision,
       bundleRevision: session.bundleRevision,
       rubricVersion: 'rubric-v1',
+      mode: 'interview',
     });
   });
 
@@ -117,6 +118,22 @@ describe('Electron interview mapping', () => {
     };
     expect(applyCoachCoverage(answered, review).answers['prepared-1'].covered).toEqual(['decision']);
     expect(applyCoachCoverage(answered, { ...review, bundleRevision: 'wrong' })).toBe(answered);
+  });
+
+  it('preserves an already frozen follow-up text exactly for restore, speech, and submission', () => {
+    const question = practiceQuestionToApp({
+      ...preparedQuestion,
+      id: 'followup-turn-1',
+      text: 'What changed your decision?',
+    }, 0);
+    expect(question.text).toBe('What changed your decision?');
+    expect(question.audio).toBeUndefined();
+    const session = {
+      ...activeSession(),
+      questions: [question],
+    };
+    expect(submittedTurn(session, question, 'turn-1', 'answer-1', 'The risk changed.').question.text)
+      .toBe('What changed your decision?');
   });
 
   it('creates a chained probe for an anchor on the base question', () => {
@@ -259,13 +276,15 @@ describe('Electron interview mapping', () => {
       evidenceRevision: session.evidenceRevision!,
       rubricVersion: session.rubricVersion!,
       status: 'ready' as const,
-      feedback: { strength: 'You named the risk.', improvement: 'Add the result.' },
+      feedback: { strength: 'You named the risk.', improvement: 'Add the result.', missedOpportunities: [] },
+      observations: [],
     };
 
     const ready = applyCoachFeedbackReply(answered, reply);
     expect(ready.answers['prepared-1']).toMatchObject({
       coachFeedbackStatus: 'ready',
       coachFeedback: reply.feedback,
+      observations: [],
     });
     expect(applyCoachFeedbackReply(answered, { ...reply, key: { ...reply.key, answerVersion: 'answer-0' } }))
       .toBe(answered);

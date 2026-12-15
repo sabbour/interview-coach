@@ -111,7 +111,7 @@ it('rejects Coach feedback for another answer', async () => {
     evidenceRevision: request.evidenceRevision,
     rubricVersion: request.rubricVersion,
     status: 'ready',
-    feedback: { strength: 'You named the result.', improvement: null },
+    feedback: { strength: 'You named the result.', improvement: null, missedOpportunities: [] },
   };
   vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce(reply);
   await expect(state.api.interview.coachFeedback(request)).resolves.toEqual(reply);

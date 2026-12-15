@@ -89,7 +89,8 @@
         "committedAnswer": { "type": "object", "properties": { "version": { "type": "string" }, "text": { "type": "string" } }, "required": ["version", "text"], "additionalProperties": false },
         "evidenceRevision": { "type": "string" },
         "bundleRevision": { "type": "string" },
-        "rubricVersion": { "type": "string" }
+        "rubricVersion": { "type": "string" },
+        "mode": { "enum": ["interview", "case", "writing"] }
       },
       "required": ["interviewId", "turnId", "question", "rubric", "committedAnswer", "evidenceRevision", "bundleRevision", "rubricVersion"],
       "additionalProperties": false

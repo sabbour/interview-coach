@@ -26,7 +26,11 @@ describe('Coach feedback view', () => {
     const ready = coachFeedbackView({
       ...answer,
       coachFeedbackStatus: 'ready',
-      coachFeedback: { strength: ' You named a clear risk. ', improvement: 'Add the result.' },
+      coachFeedback: {
+        strength: ' You named a clear risk. ',
+        improvement: 'Add the result.',
+        missedOpportunities: [{ anchorId: 'result', text: 'Name the measurable result.' }],
+      },
     });
     expect(ready).toEqual({
       status: 'ready',
@@ -34,10 +38,15 @@ describe('Coach feedback view', () => {
         { label: 'Strength', text: 'You named a clear risk.' },
         { label: 'Next step', text: 'Add the result.' },
       ],
-      speech: 'You named a clear risk. Add the result.',
+      missedOpportunities: [{ anchorId: 'result', text: 'Name the measurable result.' }],
+      speech: 'You named a clear risk. Add the result. Name the measurable result.',
     });
     expect(coachFeedbackView({ ...answer, coachFeedbackStatus: 'pending' })).toEqual({ status: 'pending' });
-    expect(coachFeedbackView({ ...answer, coachFeedbackStatus: 'ready', coachFeedback: { strength: ' ', improvement: null } }))
+    expect(coachFeedbackView({
+      ...answer,
+      coachFeedbackStatus: 'ready',
+      coachFeedback: { strength: ' ', improvement: null, missedOpportunities: [] },
+    }))
       .toEqual({ status: 'unavailable' });
     expect(coachFeedbackView(answer)).toEqual({ status: 'unavailable' });
     expect(coachFeedbackView(undefined)).toBeNull();
@@ -49,16 +58,32 @@ describe('Coach feedback view', () => {
     expect(feedbackSpeechText(desktop, guide, {
       ...answer,
       coachFeedbackStatus: 'ready',
-      coachFeedback: { strength: null, improvement: 'Add the result.' },
+      coachFeedback: { strength: null, improvement: 'Add the result.', missedOpportunities: [] },
     })).toBe('Add the result.');
     expect(feedbackSpeechText({}, guide, undefined)).toBe(guide.feedback);
+  });
+
+  it('plays missed opportunities when they are the only written feedback', () => {
+    const view = coachFeedbackView({
+      ...answer,
+      coachFeedbackStatus: 'ready',
+      coachFeedback: {
+        strength: null,
+        improvement: null,
+        missedOpportunities: [{ anchorId: 'result', text: 'Name the measurable result.' }],
+      },
+    });
+    expect(view).toMatchObject({
+      status: 'ready',
+      speech: 'Name the measurable result.',
+    });
   });
 
   it('rebuilds saved feedback identity and rejects a late response from another session', () => {
     const readyAnswer = {
       ...answer,
       coachFeedbackStatus: 'ready' as const,
-      coachFeedback: { strength: 'Clear action.', improvement: 'Add the result.' },
+      coachFeedback: { strength: 'Clear action.', improvement: 'Add the result.', missedOpportunities: [] },
     };
     expect(coachEvaluationForAnswer('interview-1', 'question-1', readyAnswer)).toEqual({
       interviewId: 'interview-1',
@@ -77,7 +102,12 @@ describe('Coach feedback view', () => {
   });
 
   it('gives one status for the evaluation and the interviewer', () => {
-    const ready: CoachFeedbackView = { status: 'ready', lines: [], speech: '' };
+    const ready: CoachFeedbackView = {
+      status: 'ready',
+      lines: [],
+      missedOpportunities: [],
+      speech: '',
+    };
     expect(coachEvaluationMessage('unavailable', ready)).toBe('Coach evaluated your last answer.');
     expect(coachEvaluationMessage('completed', { status: 'pending' })).toBe('Coach is checking your last answer…');
     expect(coachEvaluationMessage('pending', null)).toBe('Coach is checking your last answer…');
@@ -101,6 +131,7 @@ describe('Coach feedback view', () => {
     expect(coachFeedbackBadgeLabel('unavailable', {
       status: 'ready',
       lines: [],
+      missedOpportunities: [],
       speech: '',
     })).toBe('Ready');
   });

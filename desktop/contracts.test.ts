@@ -424,7 +424,7 @@ describe('desktop IPC contracts', () => {
       evidenceRevision: turn.evidenceRevision,
       rubricVersion: turn.rubricVersion,
       status: 'ready',
-      feedback: { strength: 'You named the result.', improvement: null },
+      feedback: { strength: 'You named the result.', improvement: null, missedOpportunities: [] },
     } as const;
     expect(() => assertCoachFeedbackReply(feedback, turn)).not.toThrow();
     expect(() => assertCoachFeedbackReply({ ...feedback, status: 'unavailable', feedback: null }, turn)).not.toThrow();
@@ -438,11 +438,11 @@ describe('desktop IPC contracts', () => {
     }, turn)).toThrow();
     expect(() => assertCoachFeedbackReply({
       ...feedback,
-      feedback: { strength: null, improvement: null },
+      feedback: { strength: null, improvement: null, missedOpportunities: [] },
     }, turn)).toThrow();
     expect(() => assertCoachFeedbackReply({
       ...feedback,
-      feedback: { strength: '   ', improvement: 'Add a number.' },
+      feedback: { strength: '   ', improvement: 'Add a number.', missedOpportunities: [] },
     }, turn)).toThrow();
     expect(() => assertCoachFeedbackReply({ ...feedback, status: 'unavailable' }, turn)).toThrow();
   });

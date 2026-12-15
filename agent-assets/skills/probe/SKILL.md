@@ -4,6 +4,7 @@ description: Decide whether a submitted answer needs a neutral follow-up within 
 ---
 
 Use the submitted answer and the frozen rubric without external lookups.
+Never probe in Case mode. In Writing / Pitch mode, ask as a skeptical VP and challenge one assumption, evidence point, customer outcome, or trade-off at a time.
 The runtime supplies the configured limit. It defaults to three.
 Use `followUpPolicy.maxFollowUpsPerQuestion` as the maximum number of follow-up questions for this base question. `followUpPolicy.followUpsUsed` is the number already asked.
 If the limit is reached, the answer covers the allowed anchors, or no clarification is needed, return `null`.

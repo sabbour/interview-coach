@@ -32,9 +32,14 @@ and exact quote. When neither source gives company guidance, research labels
 round advice as general and records unanswered questions in `gaps`.
 
 Preparation uses the relevant evaluation signals to define complete and partial
-rubric evidence. It keeps candidate choices and results out of the question
-and guide. The Coach rates submitted answers against the saved rubric.
-Frameworks guide practice; they do not earn points.
+rubric evidence. The ordered anchors freeze one contract for the spoken and
+visible question, Answer guide, Coach observations, feedback, and scorecard.
+Interview remains one question at a time. Case uses two prepared turns and no
+extra probes. Writing / Pitch uses one substantial draft followed by skeptical
+VP questions. It keeps candidate choices and results out of the question and
+guide. The Coach rates submitted answers against the saved rubric and writes
+an evidence-backed model rewrite only in final review. Frameworks guide
+practice; they do not earn points.
 
 ## Finishing skills
 

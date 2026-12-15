@@ -3,7 +3,36 @@
   "properties": {
     "keep": { "type": "array", "items": { "$ref": "#/definitions/point" }, "maxItems": 30 },
     "change": { "type": "array", "items": { "$ref": "#/definitions/point" }, "maxItems": 30 },
-    "exercise": { "type": "array", "items": { "$ref": "#/definitions/point" }, "maxItems": 30 }
+    "exercise": { "type": "array", "items": { "$ref": "#/definitions/point" }, "maxItems": 30 },
+    "rewrites": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "questionId": { "type": "string" },
+          "answerId": { "type": "string" },
+          "observationIds": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 40 },
+          "text": { "type": "string", "minLength": 1, "maxLength": 1200 },
+          "evidenceSpans": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "start": { "type": "integer", "minimum": 0 },
+                "end": { "type": "integer", "minimum": 0 },
+                "quote": { "type": "string", "minLength": 1 }
+              },
+              "required": ["start", "end", "quote"],
+              "additionalProperties": false
+            },
+            "maxItems": 20
+          }
+        },
+        "required": ["questionId", "answerId", "observationIds", "text", "evidenceSpans"],
+        "additionalProperties": false
+      },
+      "maxItems": 10
+    }
   },
   "definitions": {
     "point": {

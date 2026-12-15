@@ -720,6 +720,78 @@ button:disabled {
   background: transparent;
 }
 
+.mode-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.guide-toggle {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.timer-expired {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--danger);
+  font-size: 14px;
+}
+
+.scorecard,
+.model-rewrite {
+  margin-top: 24px;
+}
+
+.scorecard-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.scorecard-list {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.scorecard-list article {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px 16px;
+  padding: 14px;
+  border: 1px solid var(--divider);
+  border-radius: 14px;
+}
+
+.scorecard-list article > div {
+  display: grid;
+  gap: 3px;
+}
+
+.scorecard-list article span,
+.scorecard-list blockquote {
+  color: var(--muted);
+}
+
+.scorecard-score {
+  font-weight: 800;
+}
+
+.scorecard-list blockquote {
+  grid-column: 1 / -1;
+  margin: 0;
+  border-left: 2px solid var(--accent);
+  padding-left: 10px;
+}
+
 .setup-plan {
   gap: 12px;
   margin-bottom: 12px;
@@ -1631,6 +1703,31 @@ button:disabled {
 }
 
 .coach-feedback-play {
+  margin-top: 12px;
+}
+
+.coach-missed-opportunities {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--divider);
+}
+
+.coach-missed-opportunities h4 {
+  margin: 0;
+  color: var(--accent);
+  font-size: 14px;
+}
+
+.coach-missed-opportunities ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  line-height: 1.5;
+}
+
+.coach-feedback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 12px;
 }
 

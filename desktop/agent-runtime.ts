@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   AgentAdapterError,
+  alignedQuestionText,
   createAgent,
   COACH_VOICE,
   spokenCorrectionIssue,
@@ -38,6 +39,7 @@ import {
   type CoachAskReply,
   type CoachAskRequest,
   type CoachFeedbackReply,
+  type CoachFeedbackText,
   type ProviderSettings,
   type SkipQuestionRequest,
 } from './contracts';
@@ -63,6 +65,8 @@ export type PrepareRequest = {
   setupConversationId?: string;
   exploredSources?: readonly SourceExcerpt[];
   sample?: boolean;
+  mode?: 'interview' | 'case' | 'writing';
+  drill?: { question: PracticeQuestion };
   restore?: {
     bundleRevision: string;
     evidenceRevision: string;
@@ -78,7 +82,7 @@ export type PrepareRequest = {
     evaluationObservationsByTurnId?: Record<string, {
       status: 'completed' | 'timeout' | 'unavailable';
       observations: readonly Observation[];
-      feedback: ObserveResult['feedback'] | null;
+      feedback: CoachFeedbackText | null;
     }>;
   };
 };
@@ -341,6 +345,7 @@ function questionQualityContext(request: PrepareRequest, roleBrief: RoleBrief) {
 const REVIEW_COACH_WAIT_MS = OPERATION_DEADLINES.observe;
 
 function probeLimitForRequest(request: PrepareRequest) {
+  if (request.mode === 'case') return 0;
   const limit = request.maxFollowUpsPerQuestion;
   return Number.isInteger(limit)
     && Number(limit) >= 0
@@ -496,12 +501,17 @@ function turnKey(turn: SubmittedTurn, operation: TurnResultKey['operation']) {
   return `${turn.interviewId}\0${turn.turnId}\0${turn.committedAnswer.version}\0${operation}`;
 }
 
-function answerHistoryFor(session: ActiveInterview, turn: SubmittedTurn): AnswerHistoryContext {
+function answerHistoryFor(
+  session: ActiveInterview,
+  turn: SubmittedTurn,
+  supersededTurnId?: string,
+): AnswerHistoryContext {
   const baseQuestionId = session.followUpParent.get(turn.question.id) ?? turn.question.id;
   const baseQuestion = session.baseQuestions.find(({ id }) => id === baseQuestionId);
-  const turns = [...session.acceptedTurns.values()];
+  const turns = [...session.acceptedTurns.values()]
+    .filter((candidate) => candidate.turnId !== supersededTurnId);
   const currentIndex = turns.findIndex(({ turnId }) => turnId === turn.turnId);
-  const priorTurns = (currentIndex < 0 ? [] : turns.slice(0, currentIndex))
+  const priorTurns = (currentIndex < 0 ? (supersededTurnId ? turns : []) : turns.slice(0, currentIndex))
     .filter((prior) =>
       (session.followUpParent.get(prior.question.id) ?? prior.question.id) === baseQuestionId)
     .slice(-MAX_FOLLOW_UPS_PER_QUESTION)
@@ -757,7 +767,18 @@ export class AgentRuntime {
     const research = researched.result;
     const warnings = researched.warnings;
     const prepareId = `${request.interviewId}:prepare:${randomUUID()}`;
-    const prepared = await runActivity(activities, 'interviewer/prepare', () => this.qualityGate(
+    const prepared = request.drill ? {
+      questions: [{
+        ...structuredClone(request.drill.question),
+        text: alignedQuestionText(request.drill.question),
+      }],
+      rubricVersion: `sha256:${createHash('sha256').update(JSON.stringify([{
+        ...request.drill.question,
+        text: alignedQuestionText(request.drill.question),
+      }])).digest('hex')}`,
+      evidenceRevision: research.evidence.revision,
+      bundleRevision: bundle.revision,
+    } : await runActivity(activities, 'interviewer/prepare', () => this.qualityGate(
       request, activities, OPERATION_DEADLINES.prepare, 'Preparation',
       async (correction) => {
         const interviewer = (correction ? createAgent(resolved.adapters, bundle, correction) : scopedAgent).interviewer;
@@ -769,13 +790,15 @@ export class AgentRuntime {
           company: request.publicContext.company,
           interviewType: request.interviewType || research.brief.stage || null,
           level: research.brief.seniority,
-          questionCount: 1,
+          questionCount: request.mode === 'case' ? 2 : 1,
+          mode: request.mode ?? 'interview',
           brief: research.brief,
           previousQuestions: [],
         }));
       }, ({ questions }) => ({ ...questionQualityContext(request, research.brief), questions }),
     ));
-    if (!validateQuestionSequence(prepared.questions) || prepared.questions.length !== 1) {
+    if (!validateQuestionSequence(prepared.questions)
+      || prepared.questions.length !== (request.mode === 'case' && !request.drill ? 2 : 1)) {
       throw new AgentAdapterError('invalid_output', 'Question preparation returned an invalid initial plan.');
     }
 
@@ -893,7 +916,8 @@ export class AgentRuntime {
       if (!Array.isArray(saved.observations)
         || (saved.feedback !== null && (!saved.feedback
           || !(saved.feedback.strength === null || typeof saved.feedback.strength === 'string')
-          || !(saved.feedback.improvement === null || typeof saved.feedback.improvement === 'string')))
+          || !(saved.feedback.improvement === null || typeof saved.feedback.improvement === 'string')
+          || !Array.isArray(saved.feedback.missedOpportunities)))
         || (saved.status === 'completed' && saved.feedback === null)
         || saved.observations.some((observation) =>
           observation.provenance.turnId !== turn.turnId
@@ -1063,6 +1087,9 @@ export class AgentRuntime {
       }
       return this.startProbe(session, turn, question, activities).then(withActivities);
     }
+    if (input.replacesTurn) {
+      return this.replaceTurn(session, input, activities).then(withActivities);
+    }
     const question = session.questions[session.nextQuestionIndex];
     if (!question || !isSameTurnQuestion(question, input.question, input.rubric)
       || !input.committedAnswer.text.trim()
@@ -1076,17 +1103,117 @@ export class AgentRuntime {
     return this.startProbe(session, turn, question, activities).then(withActivities);
   }
 
+  private async replaceTurn(
+    session: ActiveInterview,
+    input: SubmittedTurn,
+    activities?: ActivityRecorder,
+  ): Promise<ProbeReply> {
+    const replacement = input.replacesTurn!;
+    const previous = session.acceptedTurns.get(replacement.turnId);
+    const latest = [...session.acceptedTurns.values()].at(-1);
+    const question = session.questions[session.nextQuestionIndex - 1];
+    if (!previous
+      || latest?.turnId !== previous.turnId
+      || previous.committedAnswer.version !== replacement.answerVersion
+      || previous.question.id !== input.question.id
+      || previous.question.text !== input.question.text
+      || !question
+      || !isSameTurnQuestion(question, input.question, input.rubric)
+      || !input.committedAnswer.text.trim()
+      || input.committedAnswer.text.length > 12_000
+      || input.turnId === previous.turnId
+      || input.committedAnswer.version === previous.committedAnswer.version
+      || session.turnIds.has(input.turnId)
+      || session.answerVersions.has(input.committedAnswer.version)) {
+      throw new Error('Replacement answer is invalid or stale.');
+    }
+
+    const cacheKey = turnKey(input, 'proposeProbe');
+    const previousProbeKey = session.latestProbeKey;
+    const oldFollowUpIndex = session.questions.findIndex(
+      ({ id }) => id === `followup-${previous.turnId}`,
+    );
+    const oldFollowUp = oldFollowUpIndex >= session.nextQuestionIndex
+      ? session.questions.splice(oldFollowUpIndex, 1)[0]
+      : undefined;
+    const { parentQuestionId } = followUpParentOf(session, question);
+    const oldFollowUpCount = session.followUpsByQuestion.get(parentQuestionId) ?? 0;
+    if (oldFollowUp) {
+      session.followUpParent.delete(oldFollowUp.id);
+      session.followUpsByQuestion.set(parentQuestionId, Math.max(0, oldFollowUpCount - 1));
+    }
+    session.latestProbeKey = cacheKey;
+    session.probeFingerprints.set(cacheKey, JSON.stringify(input));
+    const turn = immutable(input);
+    let reply: ProbeReply;
+    try {
+      reply = await this.startProbe(
+        session,
+        turn,
+        question,
+        activities,
+        answerHistoryFor(session, turn, previous.turnId),
+      );
+    } catch (error) {
+      this.restoreReplacedProbe(
+        session, cacheKey, previousProbeKey, oldFollowUp, oldFollowUpIndex,
+        parentQuestionId, oldFollowUpCount,
+      );
+      throw error;
+    }
+    if (reply.status !== 'completed') {
+      this.restoreReplacedProbe(
+        session, cacheKey, previousProbeKey, oldFollowUp, oldFollowUpIndex,
+        parentQuestionId, oldFollowUpCount,
+      );
+      return reply;
+    }
+
+    session.acceptedTurns.delete(previous.turnId);
+    session.observations.delete(previous.turnId);
+    session.coachFeedback.delete(previous.turnId);
+    session.pendingCoach.delete(previous.turnId);
+    session.coachDiagnostics.delete(previous.turnId);
+    session.probeFingerprints.delete(previousProbeKey ?? '');
+    session.probeReplies.delete(previousProbeKey ?? '');
+    session.turnIds.add(turn.turnId);
+    session.answerVersions.add(turn.committedAnswer.version);
+    session.acceptedTurns.set(turn.turnId, turn);
+    this.enqueueCoach(session, turn, answerHistoryFor(session, turn), activities);
+    return reply;
+  }
+
+  private restoreReplacedProbe(
+    session: ActiveInterview,
+    cacheKey: string,
+    previousProbeKey: string | null,
+    oldFollowUp: PracticeQuestion | undefined,
+    oldFollowUpIndex: number,
+    parentQuestionId: string,
+    oldFollowUpCount: number,
+  ) {
+    session.probeFingerprints.delete(cacheKey);
+    session.probeReplies.delete(cacheKey);
+    if (oldFollowUp) {
+      session.questions.splice(oldFollowUpIndex, 0, oldFollowUp);
+      session.followUpParent.set(oldFollowUp.id, parentQuestionId);
+      session.followUpsByQuestion.set(parentQuestionId, oldFollowUpCount);
+    }
+    session.latestProbeKey = previousProbeKey;
+  }
+
   private startProbe(
     session: ActiveInterview,
     turn: SubmittedTurn,
     question: PracticeQuestion,
     activities?: ActivityRecorder,
+    history?: AnswerHistoryContext,
   ) {
     const key = turnKey(turn, 'proposeProbe');
     const forget = () => {
       if (session.probeReplies.get(key) === result) session.probeReplies.delete(key);
     };
-    const result = this.proposeProbe(session, turn, question, activities).then((reply) => {
+    const result = this.proposeProbe(session, turn, question, activities, history).then((reply) => {
       if (reply.status === 'failed' || reply.status === 'deadline') forget();
       return reply;
     }, (error: unknown) => {
@@ -1151,9 +1278,10 @@ export class AgentRuntime {
     turn: SubmittedTurn,
     question: PracticeQuestion,
     activities?: ActivityRecorder,
+    suppliedAnswerHistory?: AnswerHistoryContext,
   ): Promise<ProbeReply> {
     const { parentQuestionId, parentQuestion } = followUpParentOf(session, question);
-    const answerHistory = answerHistoryFor(session, turn);
+    const answerHistory = suppliedAnswerHistory ?? answerHistoryFor(session, turn);
     const followUpCount = session.followUpsByQuestion.get(parentQuestionId) ?? 0;
     const allowedAnchorIds = followUpCount < session.maxFollowUpsPerQuestion
       ? parentQuestion.anchors.map(({ id }) => id)
@@ -1427,6 +1555,7 @@ export class AgentRuntime {
         bundleRevision: input.bundleRevision,
         evidenceRevision: input.evidenceRevision,
         rubricVersion: input.rubricVersion,
+        observations: session.observations.get(input.turnId) ?? [],
         ...(feedback ? { status: 'ready', feedback } : { status: 'unavailable', feedback: null }),
       };
     })();
@@ -1641,6 +1770,7 @@ export class AgentRuntime {
         evidenceRevision: session.evidenceRevision,
         rubricVersion: session.rubricVersion,
         observations,
+        committedAnswers: [...session.acceptedTurns.values()],
         coachingContext: coachingContext(session),
       }), OPERATION_DEADLINES.review, 'Coach review')));
     return {
@@ -1745,12 +1875,19 @@ export class AgentRuntime {
           async (correction) => unwrap(await this.operationAgent(task.session, task.activities, correction).coach.observe(
             task.turn, task.answerHistory, context,
           )), ({ feedback }) => {
-            const coachText = [feedback.strength, feedback.improvement].filter(Boolean).join('\n');
+            const coachText = [
+              feedback.strength,
+              feedback.improvement,
+              ...(feedback.missedOpportunities ?? []).map(({ text }) => text),
+            ].filter(Boolean).join('\n');
             return coachText && !task.session.closed ? { ...context, question: task.turn.question.text, coachText } : null;
           }));
+      const accepted = task.session.acceptedTurns.get(task.turn.turnId);
       if (!task.session.closed
         && this.active.get(task.turn.interviewId) === task.session
-        && task.session.bundle.revision === turnKeyRevision(task.turn)) {
+        && task.session.bundle.revision === turnKeyRevision(task.turn)
+        && accepted
+        && JSON.stringify(accepted) === JSON.stringify(task.turn)) {
         task.session.observations.set(task.turn.turnId, observations.observations);
         task.session.coachFeedback.set(task.turn.turnId, observations.feedback);
       }
@@ -1794,5 +1931,14 @@ function turnKeyRevision(turn: SubmittedTurn) {
 function coachFeedbackText(feedback: ObserveResult['feedback'] | undefined) {
   const strength = feedback?.strength?.trim().slice(0, 1000) || null;
   const improvement = feedback?.improvement?.trim().slice(0, 1000) || null;
-  return strength || improvement ? { strength, improvement } : null;
+  const missedOpportunities = (feedback?.missedOpportunities ?? [])
+    .map(({ anchorId, text, claimId }) => ({
+      anchorId,
+      text: text.trim().slice(0, 1000),
+      ...(claimId ? { claimId } : {}),
+    }))
+    .filter(({ text }) => Boolean(text));
+  return strength || improvement || missedOpportunities.length
+    ? { strength, improvement, missedOpportunities }
+    : null;
 }

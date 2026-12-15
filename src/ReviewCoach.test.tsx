@@ -63,4 +63,45 @@ describe('Coach review presentation', () => {
     expect(html).toContain(longFeedback.trimEnd());
     expect(html).not.toContain('<h3>Practice</h3>');
   });
+
+  it('shows scored anchors and evidence-backed model rewrites without a verdict', () => {
+    const html = renderToStaticMarkup(
+      <ReviewCoach
+        interviewId="interview-1"
+        review={{
+          interviewId: 'interview-1',
+          keep: [],
+          change: [],
+          exercise: [],
+          rewrites: [{
+            questionId: 'question-1',
+            answerId: 'answer-1',
+            observationIds: ['observation-1'],
+            text: 'I weighed ___ against the customer signal.',
+            evidenceSpans: [{ start: 0, end: 8, quote: 'I weighed' }],
+          }],
+        }}
+        pending={false}
+        error=""
+        scorecard={[{
+          questionId: 'question-1',
+          question: 'Tell me about a decision?',
+          anchorId: 'decision',
+          anchorLabel: 'Decision evidence',
+          score: 2,
+          rating: 'covered',
+          quote: 'I weighed',
+          quoteRange: { start: 0, end: 8 },
+          reason: 'Specific evidence.',
+          observationId: 'observation-1',
+        }]}
+      />,
+    );
+    expect(html).toContain('Hiring Committee Scorecard');
+    expect(html).toContain('Decision evidence');
+    expect(html).toContain('2/2');
+    expect(html).toContain('30–60-second model rewrite');
+    expect(html).toContain('I weighed ___ against the customer signal.');
+    expect(html).not.toMatch(/\b(no hire|strong hire|hire verdict)\b/i);
+  });
 });

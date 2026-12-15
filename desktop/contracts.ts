@@ -76,6 +76,8 @@ export type SubmittedTurn = {
   evidenceRevision: string;
   bundleRevision: string;
   rubricVersion: string;
+  mode?: 'interview' | 'case' | 'writing';
+  replacesTurn?: { turnId: string; answerVersion: string };
 };
 type Observation = {
   id: string;
@@ -107,6 +109,13 @@ type CoachingReview = {
   keep: readonly { observationIds: readonly string[]; text: string }[];
   change: readonly { observationIds: readonly string[]; text: string }[];
   exercise: readonly { observationIds: readonly string[]; text: string }[];
+  rewrites?: readonly {
+    questionId: string;
+    answerId: string;
+    observationIds: readonly string[];
+    text: string;
+    evidenceSpans: readonly { start: number; end: number; quote: string }[];
+  }[];
 };
 type AgentProfileStatus = {
   ready: boolean;
@@ -134,6 +143,8 @@ export type PrepareRequest = {
   maxFollowUpsPerQuestion?: number;
   setupConversationId?: string;
   sample?: boolean;
+  mode?: 'interview' | 'case' | 'writing';
+  drill?: { question: PracticeQuestion };
   restore?: {
     bundleRevision: string;
     evidenceRevision: string;
@@ -148,7 +159,7 @@ export type PrepareRequest = {
     evaluationObservationsByTurnId?: Record<string, {
       status: 'completed' | 'timeout' | 'unavailable';
       observations: readonly Observation[];
-      feedback: { strength: string | null; improvement: string | null } | null;
+      feedback: CoachFeedbackText | null;
     }>;
   };
 };
@@ -189,6 +200,11 @@ export type CoverageReply = {
 export type CoachFeedbackText = {
   strength: string | null;
   improvement: string | null;
+  missedOpportunities?: readonly {
+    anchorId: string;
+    text: string;
+    claimId?: string;
+  }[];
 };
 export type CoachFeedbackReply = {
   key: {
@@ -203,7 +219,7 @@ export type CoachFeedbackReply = {
 } & (
   | { status: 'ready'; feedback: CoachFeedbackText }
   | { status: 'unavailable'; feedback: null }
-);
+)& { observations?: readonly Observation[] };
 export const COACH_APPROACH_MESSAGE = 'How should I approach my answer to this question?';
 
 export type CoachAskRequest = {
@@ -965,7 +981,7 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
     || !exactOptional(value, [
       'interviewId', 'publicContext', 'interviewType',
       'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings',
-    ], ['maxFollowUpsPerQuestion', 'restore', 'sample', 'setupConversationId'])
+    ], ['maxFollowUpsPerQuestion', 'restore', 'sample', 'setupConversationId', 'mode', 'drill'])
     || !string(value.interviewId, 1, 128)
     || !isRecord(value.publicContext)
     || !exact(value.publicContext, ['company', 'role'])
@@ -992,6 +1008,10 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
       || Number(value.maxFollowUpsPerQuestion) < 0
       || Number(value.maxFollowUpsPerQuestion) > MAX_FOLLOW_UPS_PER_QUESTION)) return false;
   if (value.sample !== undefined && typeof value.sample !== 'boolean') return false;
+  if (value.mode !== undefined && !['interview', 'case', 'writing'].includes(String(value.mode))) return false;
+  if (value.drill !== undefined
+    && (!isRecord(value.drill) || !exact(value.drill, ['question'])
+      || !isPracticeQuestion(value.drill.question))) return false;
   if (value.restore !== undefined && !isRestoreState(value.restore)) return false;
   const ids = new Set<string>();
   return value.privateExcerpts.every((excerpt: unknown) => {
@@ -1141,9 +1161,10 @@ function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['re
       || saved.observations.length > 200
       || !(saved.feedback === null
         || (isRecord(saved.feedback)
-          && exact(saved.feedback, ['strength', 'improvement'])
+          && exact(saved.feedback, ['strength', 'improvement', 'missedOpportunities'])
           && (saved.feedback.strength === null || string(saved.feedback.strength, 0, 1000))
-          && (saved.feedback.improvement === null || string(saved.feedback.improvement, 0, 1000))))
+          && (saved.feedback.improvement === null || string(saved.feedback.improvement, 0, 1000))
+          && isMissedOpportunities(saved.feedback.missedOpportunities)))
       || (saved.status === 'completed' && saved.feedback === null)
       || !saved.observations.every((observation: unknown) =>
         isObservation(observation)
@@ -1253,10 +1274,10 @@ function isCancelPrefetchReply(value: unknown, request: CancelPrefetchRequest): 
 
 function isSubmittedTurn(value: unknown): value is SubmittedTurn {
   if (!isRecord(value)
-    || !exact(value, [
+    || !exactOptional(value, [
       'interviewId', 'turnId', 'question', 'rubric', 'committedAnswer',
       'evidenceRevision', 'bundleRevision', 'rubricVersion',
-    ])
+    ], ['replacesTurn', 'mode'])
     || !string(value.interviewId, 1, 128)
     || !string(value.turnId, 1, 128)
     || !isRecord(value.question)
@@ -1274,6 +1295,12 @@ function isSubmittedTurn(value: unknown): value is SubmittedTurn {
     || typeof value.bundleRevision !== 'string'
     || !/^[a-f0-9]{64}$/.test(value.bundleRevision)
     || !string(value.rubricVersion, 1, 128)) return false;
+  if (value.replacesTurn !== undefined
+    && (!isRecord(value.replacesTurn)
+      || !exact(value.replacesTurn, ['turnId', 'answerVersion'])
+      || !string(value.replacesTurn.turnId, 1, 128)
+      || !string(value.replacesTurn.answerVersion, 1, 128))) return false;
+  if (value.mode !== undefined && !['interview', 'case', 'writing'].includes(String(value.mode))) return false;
   const ids = new Set<string>();
   return value.rubric.every((anchor: unknown) => {
     if (!isRecord(anchor)
@@ -1407,11 +1434,23 @@ function isFeedbackLine(value: unknown) {
   return value === null || (string(value, 1, 1_000) && value.trim().length > 0);
 }
 
+function isMissedOpportunities(
+  value: unknown,
+): value is NonNullable<CoachFeedbackText['missedOpportunities']> {
+  return Array.isArray(value) && value.length <= 10 && value.every((item: unknown) =>
+    isRecord(item)
+    && exactOptional(item, ['anchorId', 'text'], ['claimId'])
+    && string(item.anchorId, 1, 128)
+    && string(item.text, 1, 1_000)
+    && item.text.trim().length > 0
+    && (item.claimId === undefined || string(item.claimId, 1, 128)));
+}
+
 function isCoachFeedbackReply(value: unknown, request: SubmittedTurn): value is CoachFeedbackReply {
   if (!isRecord(value)
-    || !exact(value, [
+    || !exactOptional(value, [
       'key', 'bundleRevision', 'evidenceRevision', 'rubricVersion', 'status', 'feedback',
-    ])
+    ], ['observations'])
     || !isRecord(value.key)
     || !exact(value.key, ['interviewId', 'turnId', 'answerVersion', 'questionId'])
     || value.key.interviewId !== request.interviewId
@@ -1421,14 +1460,32 @@ function isCoachFeedbackReply(value: unknown, request: SubmittedTurn): value is 
     || value.bundleRevision !== request.bundleRevision
     || value.evidenceRevision !== request.evidenceRevision
     || value.rubricVersion !== request.rubricVersion) return false;
+  const observationsValid = value.observations === undefined
+    || (Array.isArray(value.observations)
+      && value.observations.length <= 20
+      && value.observations.every((observation: unknown) => isObservation(observation)
+        && observation.answerId === request.turnId
+        && observation.questionId === request.question.id
+        && observation.provenance.answerVersion === request.committedAnswer.version));
+  if (!observationsValid) return false;
   if (value.status === 'unavailable') return value.feedback === null;
   const feedback = value.feedback;
-  return value.status === 'ready'
-    && isRecord(feedback)
-    && exact(feedback, ['strength', 'improvement'])
-    && isFeedbackLine(feedback.strength)
-    && isFeedbackLine(feedback.improvement)
-    && (feedback.strength !== null || feedback.improvement !== null);
+  const missedOpportunities = isRecord(feedback)
+    ? feedback.missedOpportunities
+    : undefined;
+  if (value.status !== 'ready'
+    || !isRecord(feedback)
+    || !exact(feedback, ['strength', 'improvement', 'missedOpportunities'])
+    || !isFeedbackLine(feedback.strength)
+    || !isFeedbackLine(feedback.improvement)
+    || !isMissedOpportunities(missedOpportunities)) return false;
+  return new Set(missedOpportunities.map(({ anchorId }) => anchorId)).size
+      === missedOpportunities.length
+    && missedOpportunities.every(({ anchorId }) =>
+      request.rubric.some((anchor) => anchor.id === anchorId))
+    && (feedback.strength !== null
+      || feedback.improvement !== null
+      || missedOpportunities.length > 0);
 }
 
 function isReviewRequest(value: unknown): value is ReviewRequest {
@@ -1484,8 +1541,8 @@ function isObservation(value: unknown): value is Observation {
 }
 
 function isCoachingReview(value: unknown, observationIds: Set<string>): value is CoachingReview {
-  if (!isRecord(value) || !exact(value, ['keep', 'change', 'exercise'])) return false;
-  return (['keep', 'change', 'exercise'] as const).every((category) => {
+  if (!isRecord(value) || !exactOptional(value, ['keep', 'change', 'exercise'], ['rewrites'])) return false;
+  const pointsValid = (['keep', 'change', 'exercise'] as const).every((category) => {
     const points = value[category];
     return Array.isArray(points) && points.length <= 30 && points.every((point: unknown) => {
       if (!isRecord(point) || !exact(point, ['observationIds', 'text'])
@@ -1496,6 +1553,25 @@ function isCoachingReview(value: unknown, observationIds: Set<string>): value is
       return true;
     });
   });
+  return pointsValid && (value.rewrites === undefined
+    || (Array.isArray(value.rewrites) && value.rewrites.length <= 10
+      && value.rewrites.every((rewrite: unknown) => isRecord(rewrite)
+        && exact(rewrite, ['questionId', 'answerId', 'observationIds', 'text', 'evidenceSpans'])
+        && string(rewrite.questionId, 1, 128)
+        && string(rewrite.answerId, 1, 128)
+        && Array.isArray(rewrite.observationIds)
+        && rewrite.observationIds.length > 0
+        && rewrite.observationIds.length <= 40
+        && rewrite.observationIds.every((id: unknown) =>
+          string(id, 1, 512) && observationIds.has(id))
+        && string(rewrite.text, 1, 1200)
+        && Array.isArray(rewrite.evidenceSpans)
+        && rewrite.evidenceSpans.length <= 20
+        && rewrite.evidenceSpans.every((span: unknown) => isRecord(span)
+          && exact(span, ['start', 'end', 'quote'])
+          && Number.isInteger(span.start) && Number(span.start) >= 0
+          && Number.isInteger(span.end) && Number(span.end) >= Number(span.start)
+          && string(span.quote, 1, 12000)))));
 }
 
 function isReviewReply(value: unknown, request: ReviewRequest): value is ReviewReply | null {

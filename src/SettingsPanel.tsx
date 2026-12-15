@@ -63,9 +63,9 @@ type SettingsPanelProps = {
   attempts: SavedAttempt[];
   attemptsLoading: boolean;
   attemptsError: string;
-  activeCall: boolean;
   onRefresh: () => void;
   onResume: (attempt: SavedAttempt) => void;
+  onStartFresh: (attempt: SavedAttempt) => void;
   onDelete: (attempt: SavedAttempt) => void;
 };
 
@@ -338,9 +338,9 @@ export function SettingsPanel({
   attempts,
   attemptsLoading,
   attemptsError,
-  activeCall,
   onRefresh,
   onResume,
+  onStartFresh,
   onDelete,
 }: SettingsPanelProps) {
   const speechReady = Boolean(desktopApp && speechStatus?.ready);
@@ -727,8 +727,13 @@ export function SettingsPanel({
                     </span>
                   </div>
                   <div className="saved-attempt-actions">
-                    <button className="secondary-button" type="button" disabled={activeCall} onClick={() => onResume(attempt)}>
-                      Resume
+                    {!attempt.completed && (
+                      <button className="secondary-button" type="button" onClick={() => onResume(attempt)}>
+                        Resume
+                      </button>
+                    )}
+                    <button className="secondary-button" type="button" onClick={() => onStartFresh(attempt)}>
+                      Start fresh
                     </button>
                     <button className="delete-attempt" type="button" onClick={() => onDelete(attempt)}>
                       Delete

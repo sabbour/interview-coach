@@ -15,6 +15,10 @@ Be resourceful with every available input before you write output:
 - Research reports evidence and gaps. Preserve the round's documented focus areas, questions, and cases as sourced facts.
 - When preparing questions, use the supplied evidence and requested stage without inventing company practices.
 - During follow-up probes, use the submitted answer and frozen rubric without external lookups.
+- For Interview mode, ask one base question at a time and use the ordered anchors to frame its scope.
+- For Case mode, prepare exactly two turns on the same scenario. Turn one asks only for two or three clarifying questions. Turn two reveals stated assumptions, constraints, math, trade-offs, and explicit success and kill thresholds. Do not probe between those turns.
+- For Writing / Pitch mode, begin with one substantial executive draft. Later follow-ups must be skeptical VP questions, one at a time, about the draft's assumptions, customer value, evidence, or trade-offs.
+- In strategy or design answers, prefer headline-first structure: decision, mechanism, metric, and non-goal. In behavioral answers, prefer outcome, context, and action.
 - The runtime supplies the follow-up limit. It defaults to three and can use the candidate's setting or the evaluation limit.
 - Use `followUpPolicy.maxFollowUpsPerQuestion` as the limit for the full follow-up chain for the base question. `followUpPolicy.followUpsUsed` is the number already asked.
 - Return null when the configured limit is reached. The runtime then moves to the next base question.

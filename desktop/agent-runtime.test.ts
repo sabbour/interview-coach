@@ -278,6 +278,39 @@ async function setupResearchRuntime(
 }
 
 describe('agent runtime acceptance', () => {
+  it('prepares a two-turn Case and blocks all extra probes', async () => {
+    const { root, runtime } = await setupRuntime();
+    try {
+      const prepared = await runtime.prepare({ ...request('case-flow', 1), mode: 'case' });
+      expect(prepared.questions).toHaveLength(2);
+      expect(prepared.questions[0].anchors.map(({ id }) => id)).toEqual([
+        'case-clarifying', 'case-assumptions',
+      ]);
+      expect(prepared.questions[1].anchors.map(({ id }) => id)).toEqual([
+        'case-math', 'case-tradeoff', 'case-thresholds',
+      ]);
+      const turn = { ...submittedTurn(prepared, 0, 'case-turn', 'case-answer'), mode: 'case' as const };
+      await expect(runtime.submitTurn(turn)).resolves.toMatchObject({
+        status: 'completed',
+        followUp: null,
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('labels Writing / Pitch probes as skeptical VP follow-ups', async () => {
+    const { root, runtime } = await setupRuntime();
+    try {
+      const prepared = await runtime.prepare({ ...request('writing-flow', 1), mode: 'writing' });
+      const turn = { ...submittedTurn(prepared, 0, 'writing-turn', 'writing-answer'), mode: 'writing' as const };
+      const reply = await runtime.submitTurn(turn);
+      expect(reply.followUp?.text).toContain('skeptical VP');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('regenerates once when Decision flags a question spoiler', async () => {
     const { states, decisionFor } = qualityDecision({ answer_spoiler: 'spoils_answer' });
     const fixture = createFixtureResponsesAdapter();
@@ -1037,6 +1070,101 @@ describe('agent runtime acceptance', () => {
     } finally {
       releaseFirstProbe();
       releaseCoach();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('replaces the latest committed answer and supersedes its unanswered follow-up', async () => {
+    const { responses, probes, observes } = scriptedProbes(() => 0);
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare({
+        ...request('replace-answer', 1),
+        maxFollowUpsPerQuestion: 3,
+      });
+      const original = submittedTurn(prepared, 0, 'replace-old', 'replace-old-answer');
+      const first = await runtime.submitTurn(original);
+      expect(first.followUp).not.toBeNull();
+      await runtime.coachCoverage(original);
+
+      const replacement: SubmittedTurn = {
+        ...original,
+        turnId: 'replace-new',
+        committedAnswer: {
+          version: 'replace-new-answer',
+          text: 'I weighed the trade-off and improved reliability by 30 percent.',
+        },
+        replacesTurn: {
+          turnId: original.turnId,
+          answerVersion: original.committedAnswer.version,
+        },
+      };
+      const reply = await runtime.submitTurn(replacement);
+      expect(reply.followUp?.text).toBe(PROBE_TEXTS[1]);
+      expect(probes()).toHaveLength(2);
+      expect(probes()[1]).toMatchObject({
+        followUpPolicy: { followUpsUsed: 0 },
+        answerHistory: { priorTurns: [] },
+      });
+      expect(await runtime.coachCoverage(original)).toBeNull();
+      await runtime.coachCoverage(replacement);
+      const review = await runtime.review({
+        interviewId: prepared.interviewId,
+        bundleRevision: prepared.bundleRevision,
+        evidenceRevision: prepared.evidenceRevision,
+        rubricVersion: prepared.rubricVersion,
+      });
+      expect(new Set(review?.observations.map(({ provenance }) => provenance.turnId)))
+        .toEqual(new Set([replacement.turnId]));
+      expect(observes()).toBe(2);
+
+      const staleFollowUp = followUpTurnFor(
+        prepared,
+        savedFollowUp(prepared.questions[0], original, first.followUp!.text),
+        'stale-follow-up',
+        'stale-follow-up-answer',
+      );
+      await expect(runtime.submitTurn(staleFollowUp))
+        .rejects.toThrow('Submitted answer is invalid or duplicated.');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the old committed answer when its replacement probe fails', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    let probes = 0;
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        if (input.operation === 'proposeProbe' && ++probes === 2) {
+          throw new AgentAdapterError('provider_unavailable', 'Replacement probe failed.');
+        }
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('replace-answer-failure', 1));
+      const original = submittedTurn(prepared, 0, 'failure-old', 'failure-old-answer');
+      const first = await runtime.submitTurn(original);
+      await runtime.coachCoverage(original);
+      const replacement = {
+        ...original,
+        turnId: 'failure-new',
+        committedAnswer: { version: 'failure-new-answer', text: 'A refined answer.' },
+        replacesTurn: {
+          turnId: original.turnId,
+          answerVersion: original.committedAnswer.version,
+        },
+      };
+      await expect(runtime.submitTurn(replacement)).resolves.toMatchObject({
+        status: 'failed',
+        followUp: null,
+      });
+      expect(await runtime.submitTurn(original)).toEqual(first);
+      await expect(runtime.coachFeedback(original)).resolves.toMatchObject({ status: 'ready' });
+      await expect(runtime.coachFeedback(replacement)).rejects.toThrow('stale');
+    } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
@@ -1913,7 +2041,8 @@ describe('agent runtime acceptance', () => {
         evidenceRevision: prepared.evidenceRevision,
         rubricVersion: prepared.rubricVersion,
         status: 'ready',
-        feedback: { strength: 'The answer includes a specific detail.', improvement: null },
+        feedback: { strength: 'The answer includes a specific detail.', improvement: null, missedOpportunities: [] },
+        observations: expect.any(Array),
       });
       await expect(runtime.coachFeedback({
         ...turn,
@@ -2089,7 +2218,9 @@ describe('agent runtime acceptance', () => {
         privateExcerpts: velocityExcerpts,
       });
       const question = prepared.questions[0];
-      expect(question.text).toBe(velocityQuestion);
+      expect(question.text).toBe(
+        `${velocityQuestion} Focus on ${question.anchors.map(({ label }) => label).join('; ')}.`,
+      );
       await expect(runtime.prefetch(prefetchRequest(prepared, question.id, 1)))
         .resolves.toMatchObject({ status: 'completed' });
       const prepares = requests.filter(({ operation }) => operation === 'prepare');

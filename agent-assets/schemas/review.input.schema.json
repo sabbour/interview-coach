@@ -6,6 +6,11 @@
     "evidenceRevision": { "type": "string", "minLength": 1, "maxLength": 128 },
     "bundleRevision": { "type": "string", "minLength": 1, "maxLength": 128 },
     "rubricVersion": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "committedAnswers": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/submittedTurn" },
+      "maxItems": 200
+    },
     "observations": {
       "type": "array",
       "items": {
@@ -34,6 +39,42 @@
     }
   },
   "definitions": {
+    "anchor": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "label": { "type": "string" },
+        "coveredWhen": { "type": "string" },
+        "partialWhen": { "type": "string" }
+      },
+      "required": ["id", "label", "coveredWhen", "partialWhen"],
+      "additionalProperties": false
+    },
+    "submittedTurn": {
+      "type": "object",
+      "properties": {
+        "interviewId": { "type": "string" },
+        "turnId": { "type": "string" },
+        "question": { "type": "object", "properties": { "id": { "type": "string" }, "text": { "type": "string" } }, "required": ["id", "text"], "additionalProperties": false },
+        "rubric": { "type": "array", "items": { "$ref": "#/definitions/anchor" }, "minItems": 1, "maxItems": 10 },
+        "committedAnswer": { "type": "object", "properties": { "version": { "type": "string" }, "text": { "type": "string" } }, "required": ["version", "text"], "additionalProperties": false },
+        "evidenceRevision": { "type": "string" },
+        "bundleRevision": { "type": "string" },
+        "rubricVersion": { "type": "string" },
+        "mode": { "enum": ["interview", "case", "writing"] },
+        "replacesTurn": {
+          "type": "object",
+          "properties": {
+            "turnId": { "type": "string" },
+            "answerVersion": { "type": "string" }
+          },
+          "required": ["turnId", "answerVersion"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["interviewId", "turnId", "question", "rubric", "committedAnswer", "evidenceRevision", "bundleRevision", "rubricVersion"],
+      "additionalProperties": false
+    },
     "coachingContext": {
       "type": "object",
       "properties": {
