@@ -12,6 +12,7 @@ import {
 } from './evaluation/runner';
 import type { EvaluationScenarioSet, EvaluationVariant } from './evaluation/contracts';
 import { createDashboardPreflight, startEvaluationDashboard } from './evaluation/dashboard';
+import { readBrowserPage } from './browser-page-reader';
 
 type EvaluationConfig = {
   foundry?: { endpoint?: string; deployment?: string };
@@ -299,6 +300,7 @@ async function main(argv: readonly string[]) {
   }
 
   if (command !== 'run') throw new TypeError('Use preflight, run, or compare.');
+  if (!process.versions.electron) throw new TypeError('Run evaluation with npm run evaluation:run.');
   if (!endpoint || !deployment) {
     throw new TypeError('Set the Foundry endpoint and deployment in evaluation.config.json or with --endpoint and --deployment.');
   }
@@ -380,6 +382,7 @@ async function main(argv: readonly string[]) {
       resume: !!resumeRunId,
       credentials: resolved,
       secretValues,
+      readBrowserPage,
     });
   } finally {
     await dashboard.close();
@@ -404,7 +407,20 @@ async function main(argv: readonly string[]) {
   }, null, 2));
 }
 
-void main(process.argv.slice(2)).catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : 'Evaluation command failed.');
-  process.exitCode = 1;
-});
+async function start() {
+  const electron = process.versions.electron ? await import('electron') : undefined;
+  if (electron) {
+    electron.app.on('window-all-closed', () => {});
+    await electron.app.whenReady();
+  }
+  try {
+    await main(process.argv.slice(2));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Evaluation command failed.');
+    process.exitCode = 1;
+  } finally {
+    electron?.app.exit(Number(process.exitCode ?? 0));
+  }
+}
+
+void start();

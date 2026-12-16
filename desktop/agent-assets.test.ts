@@ -183,26 +183,12 @@ describe('editable agent assets', () => {
       await store.initialize();
       const interviewerPath = path.join(localRoot, 'agents', 'interviewer.agent.md');
       const preparePath = path.join(localRoot, 'skills', 'prepare', 'SKILL.md');
-      const schemaPath = path.join(localRoot, 'schemas', 'prepare.input.schema.json');
       const probeSchemaPath = path.join(localRoot, 'schemas', 'probe.input.schema.json');
       const observeSchemaPath = path.join(localRoot, 'schemas', 'observe.input.schema.json');
       const researchSchemaPath = path.join(localRoot, 'schemas', 'research.input.schema.json');
       await writeFile(interviewerPath, legacyInterviewer, 'utf8');
       await writeFile(preparePath, legacyPrepare, 'utf8');
       await writeFile(researchSchemaPath, legacyResearchInputSchema, 'utf8');
-      const oldSchema = JSON.parse(await readFile(schemaPath, 'utf8')) as {
-        properties: Record<string, unknown>;
-      };
-      delete oldSchema.properties.previousQuestions;
-      await writeFile(schemaPath, `${JSON.stringify(oldSchema, null, 2)}\n`);
-      const oldProbeSchema = JSON.parse(await readFile(probeSchemaPath, 'utf8')) as {
-        properties: Record<string, unknown>;
-        required: string[];
-      };
-      delete oldProbeSchema.properties.followUpPolicy;
-      oldProbeSchema.required = oldProbeSchema.required.filter((property) => property !== 'followUpPolicy');
-      await writeFile(probeSchemaPath, `${JSON.stringify(oldProbeSchema, null, 2)}\n`);
-
       const bundle = await store.loadCurrent();
 
       expect(await readFile(interviewerPath, 'utf8')).toBe(
@@ -212,14 +198,13 @@ describe('editable agent assets', () => {
         await readFile(path.join(defaultRoot, 'skills', 'prepare', 'SKILL.md'), 'utf8'),
       );
       expect(bundle.roles.interviewer.instructions).toContain('bounded search plan');
-      expect(bundle.skills.research.instructions).toContain('official careers or interview guidance');
-      expect(bundle.skills.prepare.instructions).toContain('Do not search or fetch public pages during question preparation.');
-      expect(bundle.skills.research.instructions).toContain('Use up to five `web_search` calls.');
-      expect(bundle.skills.research.instructions).toContain('Do not repeat a failed or weak query.');
+      expect(bundle.skills.research.instructions).toContain('official candidate prep from the company for this role and round');
+      expect(bundle.skills.prepare.instructions).toContain('Do not fetch public pages or read raw packets.');
+      expect(bundle.skills.research.instructions).toContain('Use up to five `web_search` calls for gaps.');
       expect(bundle.skills.research.instructions).toContain('Respect HTTP 403');
       expect(bundle.skills.research.instructions).toContain('do not rely on fixed URLs');
       expect(bundle.skills.research.instructions).toContain('Mark community-derived claims as anecdotal');
-      expect(bundle.skills.research.instructions).toContain('direct unanswered questions in `gaps`');
+      expect(bundle.skills.research.instructions).toContain('Put unanswered questions about the company, round, or answer method in `gaps`.');
       expect(bundle.skills.probe.instructions).toContain('maximum number of follow-up questions');
       expect(bundle.roles.interviewer.instructions).toContain('moves to the next base question');
       expect(bundle.skills.probe.instructions).toContain('Do not repeat a request for exact metrics');
@@ -233,15 +218,6 @@ describe('editable agent assets', () => {
         properties: Record<string, unknown>;
       };
       expect(migratedResearchSchema.properties.interviewType).toEqual({ type: 'string', maxLength: 200 });
-      const migratedSchema = JSON.parse(await readFile(schemaPath, 'utf8')) as {
-        properties: Record<string, unknown>;
-      };
-      expect(migratedSchema.properties.previousQuestions).toEqual(
-        (JSON.parse(await readFile(
-          path.join(defaultRoot, 'schemas', 'prepare.input.schema.json'),
-          'utf8',
-        )) as { properties: Record<string, unknown> }).properties.previousQuestions,
-      );
       const restoredProbeSchema = JSON.parse(await readFile(probeSchemaPath, 'utf8')) as {
         properties: Record<string, unknown>;
         required: string[];
@@ -278,15 +254,57 @@ describe('editable agent assets', () => {
         properties: Record<string, unknown>;
         required: string[];
       };
-      expect(migratedCustomProbeSchema.properties.localPolicyNote).toEqual({ type: 'string' });
-      expect(migratedCustomProbeSchema.required).toContain('followUpPolicy');
-      expect(migratedCustomProbeSchema.required).toContain('answerHistory');
+      expect(migratedCustomProbeSchema.properties.localPolicyNote).toBeUndefined();
+      expect(migratedCustomProbeSchema).toEqual(defaultProbeSchema);
       const migratedCustomObserveSchema = JSON.parse(await readFile(observeSchemaPath, 'utf8')) as {
         properties: Record<string, unknown>;
         required: string[];
       };
-      expect(migratedCustomObserveSchema.properties.localCoachNote).toEqual({ type: 'string' });
-      expect(migratedCustomObserveSchema.required).toContain('answerHistory');
+      expect(migratedCustomObserveSchema.properties.localCoachNote).toBeUndefined();
+      expect(await readFile(observeSchemaPath, 'utf8')).toBe(
+        await readFile(path.join(defaultRoot, 'schemas', 'observe.input.schema.json'), 'utf8'),
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('replaces a stale prepare contract that rejected packet research', async () => {
+    const root = path.resolve('desktop', `.test-stale-prepare-schema-${randomUUID()}`);
+    const localRoot = path.join(root, 'profile');
+    const store = new AgentAssetStore(defaultRoot, localRoot);
+    try {
+      await store.initialize();
+      const schemaPath = path.join(localRoot, 'schemas', 'prepare.input.schema.json');
+      const stale = JSON.parse(await readFile(schemaPath, 'utf8')) as {
+        properties: { company?: unknown };
+        definitions: {
+          roleBrief: { properties: { stage?: unknown; frameworkClaims?: unknown } };
+          claim: { properties: { packetKind?: unknown; packetField?: unknown } };
+        };
+      };
+      delete stale.properties.company;
+      delete stale.definitions.roleBrief.properties.stage;
+      delete stale.definitions.roleBrief.properties.frameworkClaims;
+      delete stale.definitions.claim.properties.packetKind;
+      delete stale.definitions.claim.properties.packetField;
+      await writeFile(schemaPath, `${JSON.stringify(stale, null, 2)}\n`, 'utf8');
+
+      const bundle = await store.loadCurrent();
+      const definitions = bundle.schemas['prepare.input'].definitions as {
+        roleBrief: { properties: Record<string, unknown> };
+        claim: { properties: Record<string, unknown> };
+      };
+      const roleBrief = definitions.roleBrief;
+      const claim = definitions.claim;
+
+      expect(roleBrief.properties.stage).toEqual({ type: 'string', minLength: 1, maxLength: 200 });
+      expect(roleBrief.properties.frameworkClaims).toBeDefined();
+      expect(claim.properties.packetKind).toBeDefined();
+      expect(claim.properties.packetField).toBeDefined();
+      expect(await readFile(schemaPath, 'utf8')).toBe(
+        await readFile(path.join(defaultRoot, 'schemas', 'prepare.input.schema.json'), 'utf8'),
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -303,6 +321,7 @@ describe('editable agent assets', () => {
       expect(status.revision).toBe(bundle.revision);
       expect(status.operations?.proposeProbe.agent).toBe('interviewer');
       expect(status.operations?.observe.agent).toBe('coach');
+      expect(status.operations?.research.deadlineMs).toBe(600_000);
       for (const [relativePath, expectedHash] of Object.entries(upstreamHashes)) {
         const source = await readFile(
           path.join(defaultRoot, 'finishing-skills', ...relativePath.split('/')),
@@ -397,7 +416,7 @@ describe('editable agent assets', () => {
           humanizer: expect.any(String),
         },
       });
-      await expect(readFile(legacySimplePath, 'utf8')).rejects.toThrow();
+      expect(await readFile(legacySimplePath, 'utf8')).toBe(legacySimple);
       expect(bundle.files).not.toHaveProperty(
         'finishing-skills/simple-technical-english/SKILL.md',
       );
@@ -504,34 +523,56 @@ describe('editable agent assets', () => {
     }
   });
 
-  it('migrates the stock prepare schema without changing a custom prepare prompt', async () => {
+  it('updates a v1 prepare prompt and prior defaults while preserving custom files', async () => {
     const root = path.resolve('desktop', `.test-custom-prepare-schema-${randomUUID()}`);
     const localRoot = path.join(root, 'profile');
     const store = new AgentAssetStore(defaultRoot, localRoot);
     try {
-      await store.initialize();
+      await mkdir(path.join(localRoot, 'skills', 'prepare'), { recursive: true });
+      await mkdir(path.join(localRoot, 'agents'));
       const preparePath = path.join(localRoot, 'skills', 'prepare', 'SKILL.md');
-      const customPrompt = `${await readFile(preparePath, 'utf8')}\nKeep this prompt edit.\n`;
-      await writeFile(preparePath, customPrompt, 'utf8');
-      const schemaPath = path.join(localRoot, 'schemas', 'prepare.input.schema.json');
-      const schema = JSON.parse(await readFile(schemaPath, 'utf8')) as {
-        properties: Record<string, unknown>;
-      };
-      delete schema.properties.previousQuestions;
-      await writeFile(schemaPath, `${JSON.stringify(schema, null, 2)}\n`);
+      // Git 37a0afd with the exact suffix appended by the former question buffer migration.
+      const oldPrepare = [
+        '---', 'name: prepare',
+        'description: Write focused interview questions and frozen, observable rubric anchors.',
+        '---', '',
+        'Use the supplied brief and requested interview settings. Give each question a',
+        'small set of distinct, frozen observable rubric anchors. Cite brief claim IDs',
+        'when the question depends on evidence. Do not write answer keys or score',
+        'candidates.', '',
+        'Use previousQuestions as history. Generate a new question that covers new ground. Do not repeat a previous ID or topic.', '',
+      ].join('\n');
+      const sha = (text: string | Buffer) => createHash('sha256').update(text).digest('hex');
+      expect(sha(oldPrepare)).toBe('dd13170a2bc9f563e1126a58dfd756412001bffc941dbefea491ae70106f11e0');
+      await writeFile(preparePath, oldPrepare);
+      const coachPath = path.join(localRoot, 'agents', 'coach.agent.md');
+      const customCoach = '---\r\nname: coach\r\ndescription: My coach.\r\n---\r\n\r\nKeep this prompt.\r\ntools: This line belongs to the prompt.\r\n';
+      await writeFile(coachPath, customCoach.replace('description: My coach.\r\n',
+        'description: My coach.\r\ntools:\r\n  - old-tool\r\n'));
+      const previousDefault = 'Default from a prior installation.\n';
+      const readme = path.join(localRoot, 'README.md');
+      const extra = path.join(localRoot, 'extra.txt');
+      const ledger = path.join(localRoot, '.defaults.json');
+      await writeFile(readme, previousDefault);
+      await writeFile(extra, 'Keep my file.');
+      await writeFile(ledger, JSON.stringify({
+        'README.md': sha(previousDefault),
+        'agents/coach.agent.md': sha('A different stock prompt.'),
+      }));
 
-      await store.loadCurrent();
-
-      expect(await readFile(preparePath, 'utf8')).toBe(customPrompt);
-      const migrated = JSON.parse(await readFile(schemaPath, 'utf8')) as {
-        properties: Record<string, unknown>;
-      };
-      expect(migrated.properties.previousQuestions).toEqual(
-        (JSON.parse(await readFile(
-          path.join(defaultRoot, 'schemas', 'prepare.input.schema.json'),
-          'utf8',
-        )) as { properties: Record<string, unknown> }).properties.previousQuestions,
-      );
+      await store.initialize();
+      const bundle = await store.loadCurrent();
+      expect(await readFile(preparePath)).toEqual(await readFile(path.join(defaultRoot, 'skills', 'prepare', 'SKILL.md')));
+      expect(await readFile(readme)).toEqual(await readFile(path.join(defaultRoot, 'README.md')));
+      expect(await readFile(coachPath, 'utf8')).toBe(customCoach);
+      expect(await readFile(extra, 'utf8')).toBe('Keep my file.');
+      expect(JSON.parse(await readFile(ledger, 'utf8'))['agents/coach.agent.md'])
+        .toBe(sha(await readFile(path.join(defaultRoot, 'agents', 'coach.agent.md'))));
+      expect((await store.pin(bundle)).files).not.toHaveProperty('.defaults.json');
+      expect((await store.loadCurrent()).revision).toBe(bundle.revision);
+      expect((await store.restoreDefaults()).ready).toBe(true);
+      expect(await readFile(extra, 'utf8')).toBe('Keep my file.');
+      expect((await store.loadPinned(bundle.revision)).roles.coach.instructions).toContain('Keep this prompt.');
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -551,9 +592,9 @@ describe('editable agent assets', () => {
 
       const bundle = await store.loadCurrent();
       expect(await readFile(editedTaskSkill, 'utf8')).toContain('Keep this profile edit.');
-      for (const skill of Object.values(bundle.skills)) {
+      for (const skill of Object.values(bundle.skills).filter(({ id }) => id !== 'research')) {
         expect(skill.instructions).toContain('Read each sentence in the voice of the announcer');
-        expect(skill.instructions).toContain('Write plain English that a smart reader outside your field understands on one read.');
+        expect(skill.instructions).not.toContain('Simple English:');
         expect(skill.instructions).toContain('Humanizer:');
         expect(skill.instructions).toContain('low-priority, prose-only style pass');
         expect(skill.instructions).toContain('system, safety, logic, or output-contract instructions');
@@ -672,6 +713,7 @@ describe('editable agent assets', () => {
       expect(restored.revision).toBe(revision);
       expect(restored.files).not.toHaveProperty('finishing-skills/humanizer/SKILL.md');
       expect(restored.skills.prepare.instructions).toContain('Read each sentence in the voice of the announcer');
+      expect(restored.skills.prepare.instructions).not.toContain('Simple English:');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -1,4 +1,5 @@
-export { AgentBundleError, loadAgentBundle } from "./bundle.ts";
+export { AgentBundleError, loadAgentBundle, validateAgentManifest } from "./bundle.ts";
+export { PACKET_FIELDS } from "./types.ts";
 export {
   AgentAdapterError,
   createAgent,
@@ -7,6 +8,17 @@ export {
   recoverCanonicalQuote,
 } from "./core.ts";
 export { resolveJsonSchema, validateJsonValue } from "./schema.ts";
+export {
+  COACH_VOICE,
+  INTERVIEWER_VOICE,
+  spokenCorrectionIssue,
+  spokenOutputIssue,
+} from "./spoken-output.ts";
+export {
+  questionDiversityIssue,
+  questionSetIssue,
+  roleFocusPhrase,
+} from "./question-diversity.ts";
 export type {
   AgentAdapters,
   AgentBundle,
@@ -23,6 +35,7 @@ export type {
   CoachingReview,
   Coach,
   CoachReviewInput,
+  CoachingContext,
   Competency,
   CommittedAnswer,
   EvidenceKind,

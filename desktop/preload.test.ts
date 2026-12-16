@@ -77,6 +77,23 @@ it('drops an invalid activity step without stopping later steps', () => {
   expect(ipcRenderer.removeListener).toHaveBeenCalledWith('agent.activity', handler);
 });
 
+it('forwards valid Setup research updates and drops invalid ones', () => {
+  const listener = vi.fn();
+  const unsubscribe = state.api.interview.onSetupResearch(listener);
+  const handler = vi.mocked(ipcRenderer.on).mock.calls.at(-1)![1] as (event: unknown, update: unknown) => void;
+  const update = {
+    conversationId: 'setup-1', status: 'running', readUrls: ['atoz.amazon.work/pmt-prep'], unreadableUrls: [],
+  };
+
+  handler({}, { ...update, readUrls: ['example.com/a?token=x'] });
+  handler({}, update);
+
+  expect(listener).toHaveBeenCalledTimes(1);
+  expect(listener).toHaveBeenCalledWith(update);
+  unsubscribe();
+  expect(ipcRenderer.removeListener).toHaveBeenCalledWith('setup.research', handler);
+});
+
 it('rejects Coach feedback for another answer', async () => {
   const request = {
     interviewId: 'interview-1',
@@ -94,7 +111,7 @@ it('rejects Coach feedback for another answer', async () => {
     evidenceRevision: request.evidenceRevision,
     rubricVersion: request.rubricVersion,
     status: 'ready',
-    feedback: { strength: 'You named the result.', improvement: null },
+    feedback: { strength: 'You named the result.', improvement: null, missedOpportunities: [] },
   };
   vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce(reply);
   await expect(state.api.interview.coachFeedback(request)).resolves.toEqual(reply);

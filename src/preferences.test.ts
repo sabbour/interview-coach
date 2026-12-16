@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { assertProviderSettings, migrateDecisionEnabledDefault } from '../desktop/contracts';
 import { DEFAULT_SETTINGS } from './attempts';
 import {
   DEFAULT_PROVIDER_SETTINGS,
@@ -98,7 +99,7 @@ describe('browser preferences', () => {
       speechEndpoint: 'https://speech.example.com',
       speechVoice: defaults.speechVoice,
       speechCoachVoice: defaults.speechCoachVoice,
-      decisionCoverageEnabled: false,
+      decisionCoverageEnabled: true,
     });
   });
 
@@ -113,15 +114,35 @@ describe('browser preferences', () => {
     expect(settings.speechCoachVoice).toBe('en-US-Sage:MAI-Voice-2-Preview');
   });
 
-  it('keeps Decision coverage opt-in off for legacy preferences', () => {
+  it('defaults new and missing Decision preferences to On', () => {
     const storage = memoryStorage();
+    expect(loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage).decisionCoverageEnabled).toBe(true);
     storage.setItem('interview-coach-provider-settings', JSON.stringify({
       decisionEndpoint: 'https://resource.services.ai.azure.com/',
       decisionDeployment: 'Decision-1',
     }));
-    expect(loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage)).toMatchObject({
+    expect(loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage).decisionCoverageEnabled).toBe(true);
+  });
+
+  it('migrates legacy Off with a saved Decision key and preserves a later manual Off', () => {
+    const storage = memoryStorage();
+    const endpoint = 'https://resource.services.ai.azure.com/';
+    storage.setItem('interview-coach-provider-settings', JSON.stringify({
+      decisionEndpoint: endpoint,
       decisionCoverageEnabled: false,
-    });
+    }));
+    const legacy = loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage);
+    expect(migrateDecisionEnabledDefault(legacy, false)).toBe(legacy);
+    expect(migrateDecisionEnabledDefault({ ...legacy, decisionEndpoint: '' }, true).decisionCoverageEnabled).toBe(false);
+
+    const migrated = migrateDecisionEnabledDefault(legacy, true);
+    expect(migrated).toMatchObject({ decisionCoverageEnabled: true, decisionEnabledDefaultV2: true });
+    const manualOff = { ...migrated, decisionCoverageEnabled: false };
+    assertProviderSettings(manualOff);
+    saveProviderSettings(manualOff, storage);
+    const reloaded = loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage);
+    expect(migrateDecisionEnabledDefault(reloaded, true)).toBe(reloaded);
+    expect(reloaded).toEqual(manualOff);
   });
 
   it('uses defaults when storage reads or writes fail', () => {

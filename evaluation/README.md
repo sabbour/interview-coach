@@ -1,6 +1,6 @@
 # Interview Coach evaluation
 
-The runner uses the production Foundry adapter, agent runtime, assets, search, and tools. It runs each scenario in a separate runtime and output folder. Candidate answers and each judgment phase are served automatically by the configured Foundry deployment; the file protocol remains available as an explicit compatibility fallback.
+The runner uses the production Foundry adapter, agent runtime, assets, search, and tools. It runs each scenario in a separate runtime and output folder. `npm run evaluation:run` runs in Electron so Setup, research, and automatic judging can read public pages in an isolated browser. Candidate answers and each judgment phase are served automatically by the configured Foundry deployment; the file protocol remains available as an explicit compatibility fallback.
 
 The default v1 matrix has 18 synthetic cases, including five principal-level roles. The separate `focused-v1` set has two full principal Product Manager hiring-manager scenarios: Microsoft and Google. Both sets have no candidate backgrounds or preset focus topics. Company and stage fields identify the scenario only; company interview style remains judge/source evidence, not an asserted scenario fact.
 
@@ -113,6 +113,20 @@ Each run writes `evaluation\results\<runId>\report.json` and `report.md`. The ru
 Reports include the scenario-set identity, scenario revision and filter, engine commit and source hash, asset source hash, configured model, hashed endpoint identity, judge models, sanitized source URLs and hashes, question-judge company research provenance, the question ledger and persona targets, actual pre-answer Coach guidance and per-question judgments/coverage, actual Coach feedback and per-turn judgments/coverage, coach observations, tool calls, timings, failures, and model judgments. Resume requires the same scenario set and selected scenarios, engine source, assets, model, and question budget. Comparison rejects incompatible scenario-set, scenario, model, endpoint, engine-source, role, level, budget, or response-path plans. Comparison records each asset hash and does not require the hashes to match. Usage is `null` when the provider does not return it.
 
 Use synthetic data only. The runner does not read interview packets or user conversations.
+
+## Programmatic Tool Calling benchmark
+
+Set `INTERVIEW_COACH_FOUNDRY_ENDPOINT` and `INTERVIEW_COACH_FOUNDRY_DEPLOYMENT` to the same deployment for all runs. The benchmark reads its saved key from Windows Credential Manager.
+
+1. Run `npm run desktop:copilot-runtime`.
+2. Run `npm run evaluation:ptc`.
+3. Read `evaluation/reports/ptc-benchmark.json`.
+
+The benchmark runs the same Setup and research case twice per setting. It forces the same public search, browser open, browser snapshot, and unapproved URL read in both settings. With PTC on, one program per phase calls those tools in order. With PTC off, separate Foundry requests call the tools directly.
+
+The browser uses one fixed synthetic page for all runs. The tool handlers, URL guard, SDK, Foundry model, and public search run normally. The benchmark excludes browser rendering time and does not measure how often the model chooses PTC on its own.
+
+A run counts only if both phases succeed, the exact tools run, and the URL guard blocks the unapproved read. The report includes wall time, Foundry requests, token usage, program calls, and child calls.
 
 ## Tests
 

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   assertSetupReply,
   assertSetupRequest,
+  assertSetupResearchUpdate,
   assertSetupResult,
   extractSetupUrls,
   groupSetupExcerpts,
@@ -73,6 +74,28 @@ describe('setup chat contracts', () => {
       ...plan, kind: 'question', role: '', interviewType: '', choices: ['Same', 'Same'],
     })).toThrow();
     expect(() => assertSetupReply({ ...plan, action: 'start' })).toThrow();
+  });
+
+  it('accepts a bounded company on Setup replies', () => {
+    expect(() => assertSetupReply({ ...plan, company: 'Amazon' })).not.toThrow();
+    expect(() => assertSetupReply({ ...plan, company: '' })).not.toThrow();
+    expect(() => assertSetupResult({ ...plan, company: 'Amazon', activities: [] })).not.toThrow();
+    expect(() => assertSetupReply({ ...plan, company: 7 })).toThrow();
+    expect(() => assertSetupReply({ ...plan, company: 'c'.repeat(201) })).toThrow();
+  });
+
+  it('accepts Setup research updates with clean source labels only', () => {
+    const update = {
+      conversationId: 'conv-1',
+      status: 'running',
+      readUrls: ['atoz.amazon.work/pmt-prep'],
+      unreadableUrls: ['careers.example.com/jobs/1'],
+    };
+    expect(() => assertSetupResearchUpdate(update)).not.toThrow();
+    expect(() => assertSetupResearchUpdate({ ...update, status: 'paused' })).toThrow();
+    expect(() => assertSetupResearchUpdate({ ...update, readUrls: ['example.com/jobs?token=1'] })).toThrow();
+    expect(() => assertSetupResearchUpdate({ ...update, conversationId: 'conv 1' })).toThrow();
+    expect(() => assertSetupResearchUpdate({ ...update, extra: true })).toThrow();
   });
 
   it('removes credentials and credential parameters but keeps functional links', () => {
@@ -163,7 +186,7 @@ describe('setup chat contracts', () => {
       messages: [{ role: 'user', text: 'Prepare me.' }],
       excerpts,
     })).not.toThrow();
-    expect(groupSetupExcerpts(excerpts)[0]).toEqual({
+    expect(groupSetupExcerpts(excerpts)[0]).toMatchObject({
       id: 'packet-1',
       name: 'Packet 1.txt',
       text: 'firstsecond',

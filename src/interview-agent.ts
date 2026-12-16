@@ -12,9 +12,10 @@ import { QUESTIONS, type Question } from './data';
 // Desktop feedback comes only from Coach for each committed answer.
 export function practiceQuestionToApp(question: PracticeQuestion, index: number): Question {
   const sample = QUESTIONS[index];
+  const text = question.text;
   return {
     id: question.id,
-    text: question.text,
+    text,
     points: question.anchors.map((anchor) => ({
       id: anchor.id,
       label: anchor.label,
@@ -22,9 +23,9 @@ export function practiceQuestionToApp(question: PracticeQuestion, index: number)
       tip: anchor.partialWhen,
     })),
     feedback: '',
-    audio: sample?.audio,
+    audio: sample?.text === text ? sample.audio : undefined,
     rubricAnchors: question.anchors,
-    agentQuestion: question,
+    agentQuestion: { ...question, text },
   };
 }
 
@@ -56,6 +57,7 @@ export function submittedTurn(
   turnId: string,
   answerVersion: string,
   answer: string,
+  replacesTurn?: { turnId: string; answerVersion: string },
 ): SubmittedTurn {
   if (!session.bundleRevision || !session.evidenceRevision || !session.rubricVersion || !question.rubricAnchors) {
     throw new Error('The active interview is missing its prepared revisions.');
@@ -69,6 +71,8 @@ export function submittedTurn(
     evidenceRevision: session.evidenceRevision,
     bundleRevision: session.bundleRevision,
     rubricVersion: session.rubricVersion,
+    mode: session.mode ?? 'interview',
+    ...(replacesTurn ? { replacesTurn } : {}),
   };
 }
 
@@ -124,14 +128,22 @@ export function applyCoachCoverage(session: InterviewSession, reply: ReviewReply
     const answer = answers[observation.questionId];
     if (!answer
       || answer.turnId !== observation.answerId
-      || answer.answerRevision !== observation.provenance.answerVersion
-      || answer.coverageStatus === 'decision') continue;
-    if (observation.rating === 'covered') {
+      || answer.answerRevision !== observation.provenance.answerVersion) continue;
+    if (observation.rating === 'covered' && answer.coverageStatus !== 'decision') {
       answers[observation.questionId] = {
         ...answer,
         covered: [...new Set([...answer.covered, observation.anchorId])],
       };
     }
+    answers[observation.questionId] = {
+      ...answers[observation.questionId],
+      observations: [
+        ...(answers[observation.questionId]?.observations ?? []).filter(
+          (saved) => saved.anchorId !== observation.anchorId,
+        ),
+        observation,
+      ],
+    };
   }
   return { ...session, answers };
 }
@@ -154,6 +166,7 @@ export function applyCoachFeedbackReply(
         ...answer,
         coachFeedbackStatus: 'ready' as const,
         coachFeedback: { ...reply.feedback },
+        observations: reply.observations ? [...reply.observations] : answer.observations,
       }
     : { ...answer, coachFeedbackStatus: 'unavailable' as const, coachFeedback: undefined };
   return { ...session, answers: { ...session.answers, [reply.key.questionId]: next } };

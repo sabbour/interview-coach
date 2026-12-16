@@ -20,41 +20,61 @@ limits. Other file types fail with `unsupported_content_type`, and compressed
 responses fail with `unsupported_content_encoding`. Successful reads retain
 title, requested/final URLs, and search
 query provenance. HTTP 403 responses are respected without retries or bypasses.
-Uploaded packet excerpts are materialized in a session-scoped directory that
-the model can read.
+An isolated worker reads each packet and returns its kind and exact quotes.
+Setup and research receive those findings. They do not receive the raw file.
+The user, target-role packet, and stage-prep packet define the intended round.
+Public sources fill gaps. Candidate projects supply story material, not competencies.
 
-Research records employer claims and sourced answer frameworks. Each claim
-cites a public source excerpt. Preparation cites relevant claims on each
-question and defines observable rubric anchors. The Coach uses those anchors
-to assess submitted answers. Frameworks guide practice; they do not earn points.
+Research checks the round format and how the company expects candidates to
+answer. It uses up to five searches and starts with official candidate prep.
+Public claims cite a source and exact quote. Round-packet claims cite the file
+and exact quote. When neither source gives company guidance, research labels
+round advice as general and records unanswered questions in `gaps`.
 
-Interviewer research uses at most five searches. It searches official company
-careers guidance first, then professional guidance, then community reports.
-Weak or failed searches trigger a changed query while attempts remain. Public
-claims retain their source ID, title, URL, and exact quote; community claims
-are marked anecdotal. Unanswered company or stage details are recorded as
-questions in `gaps`.
+Preparation uses the relevant evaluation signals to define complete and partial
+rubric evidence. The ordered anchors freeze one contract for the Answer guide,
+Coach observations, feedback, and scorecard. The spoken and visible question
+stays the concise model prompt without the anchor labels.
+Preparation plans new questions together with `previousQuestions`. The role's
+domain can shape context but cannot be the only topic. A diversity check that
+uses only the question text and role title compares each new question with the
+complete prior history. It rejects a reused opening or a repeated scenario, or
+one opener that leads most recent questions. Shared role-domain terms only guide
+the repair. The core asks the model to regenerate once with the issue, then
+returns `invalid_output`. Follow-up probes also must not reuse the opening of
+their base question or earlier probes.
+Interview remains one question at a time. Case uses two prepared turns and no
+extra probes. Writing / Pitch uses one substantial draft followed by skeptical
+VP questions. It keeps candidate choices and results out of the question and
+guide. The Coach rates submitted answers against the saved rubric. After each
+answer it orders the anchors into an answer structure and writes a 30–60-second
+model rewrite built only from that answer, with `[add …]` blanks for unsupported
+details. A rewrite outside 80–160 words, or with a clause that does not restate
+a cited excerpt, is withheld. Final review adds evidence-backed rewrites across answers. Missed
+opportunities name their source by a short label. Frameworks guide
+practice; they do not earn points.
 
 ## Finishing skills
 
-The desktop loader pins Dehedge, Simple English, and Humanizer with each agent
-bundle. Humanizer is vendored from `blader/humanizer` commit
+The desktop loader pins these assets with each agent bundle. The spoken
+prompts include Dehedge and Humanizer guidance, with no extra tool call.
+Simple English remains a reference for UI and documentation.
+Humanizer comes from `blader/humanizer` commit
 `a32f24407364c74c812b43c15926d638bee1e072` (skill version `4.0.0`) under MIT;
 its original `LICENSE` is included. Only its Markdown skill and license are
 vendored. No external skill code is executed.
 
 Manifest format version 4 records the skill paths, license paths, and source
 pins. The loader validates the manifest and Humanizer version metadata, then
-loads each required skill, license, and support file as a regular asset before
-adding the instructions to Coach and Interviewer skills.
-It migrates an unmodified stock version-3 manifest and fills missing files
-without replacing unrelated profile edits. The bundle revision includes the
-manifest, each skill and license, and all support files.
+loads each required skill, license, and support file as a regular asset.
+The bundle revision includes the manifest, each skill and license, and all
+support files. Older pins retain their original provenance.
 
-Humanizer is a lower-priority prose-only style pass. It cannot change system,
-safety, logic, or output-contract instructions. Technical identifiers, facts,
-claims, code, quotes, citations, IDs, numeric claims, ratings, and scoring
-decisions remain unchanged.
+The editable folder has a `.defaults.json` file with the SHA-256 of each
+shipped default. Updates replace a file when its hash matches a known default.
+The app keeps custom edits and extra files. It removes obsolete `tools`
+metadata without changing the prompt body. Pinned bundles do not contain the
+default hash file.
 
 ## Electron main integration
 
@@ -70,9 +90,11 @@ const plan = await agent.interviewer.prepare(questionPreparationInput);
 
 For each committed answer, give the same immutable `SubmittedTurn` to
 `agent.interviewer.proposeProbe(turn, allowedAnchorIds, followUpPolicy)` and
-`agent.coach.observe(turn)`. Save Coach observations, then pass only saved
-observations and their interview, evidence, bundle, and rubric revisions to
+`agent.coach.observe(turn, answerHistory, coachingContext)`. Save Coach
+observations, then pass them with their revisions and the coaching context to
 `agent.coach.review(...)`.
+The coaching context contains the role, round, and a short list of relevant
+employer, framework, and round-packet claims, with general advice as a fallback.
 The runtime also supplies the base question and earlier answers from that
 question's follow-up chain as `answerHistory` to probing and observation. Keep
 that context scoped to the same story; separate examples remain separate

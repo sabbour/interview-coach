@@ -7,10 +7,12 @@ import { DESKTOP_APP_NAME, isDesktopSmokeRun, resolveSmokeUserDataPath } from '.
 import {
   app,
   BrowserWindow,
+  dialog,
   ipcMain,
   protocol,
   shell,
   session,
+  utilityProcess,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
   type MessagePortMain,
@@ -48,6 +50,9 @@ import {
   assertPrefetchRequest,
   assertReviewReply,
   assertReviewRequest,
+  assertResearchBrowserBoundsRequest,
+  assertResearchBrowserCloseRequest,
+  assertResearchBrowserReply,
   assertSkipQuestionRequest,
   assertSpeechStatusReply,
   assertSpeechStatusRequest,
@@ -58,7 +63,6 @@ import {
   assertSpeechSynthesizeRequest,
   assertSubmitTurnRequest,
   SUBMIT_TURN_FAILED_MESSAGE,
-  type PrepareRequest,
   type ProbeReply,
   type ProviderSettings,
   type SpeechSettings,
@@ -77,9 +81,11 @@ import {
   AgentRuntime,
   PRESENTATION_PROBE_DEADLINE_MS,
   type CoachOperationDiagnostic,
+  type PrepareRequest,
 } from './agent-runtime';
 import { createFixtureAgentAdapters } from './fixture-responses';
 import { CopilotSdkRuntime } from './copilot-sdk';
+import { EmbeddedResearchBrowser } from './browser-page-reader';
 import {
   createSetupFailureLog,
   setupHttpSummary,
@@ -91,6 +97,8 @@ import {
   assertSetupReply,
   assertSetupRequest,
   assertSetupResult,
+  sanitizeSetupUrlDisplay,
+  type SetupResearchUpdate,
 } from './setup-chat';
 import { createActivityRecorder, runDeciderActivity, type ActivityTarget } from './activity';
 import { replyWithValidActivities, submitTurnFailureReason, validSubmitTurnReply } from './ipc-replies';
@@ -108,7 +116,15 @@ import {
   testSpeechConnection,
 } from './provider-connections';
 import { WindowsCredentialSecretStore, type SecretStore } from './secret-store';
-import { AgentAdapterError, type AgentAdapters } from '@agent-core';
+import { AgentAdapterError, type AgentAdapters, type SourceExcerpt } from '@agent-core';
+import {
+  FoundryLocalSpeechClient,
+  type FoundryLocalWorkerProcess,
+} from './foundry-local-client';
+import {
+  InitialNavigationRecovery,
+  type NavigationFailure,
+} from './window-recovery';
 
 const APP_URL = 'app://interview/';
 const APP_HOST = 'interview';
@@ -190,12 +206,14 @@ protocol.registerSchemesAsPrivileged([{
 }]);
 
 let mainWindow: BrowserWindow | null = null;
+let researchBrowser: EmbeddedResearchBrowser | null = null;
 const hasSingleInstanceLock = verificationScreenshotsMode || app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) app.quit();
 if (hasSingleInstanceLock && !desktopSmokeRun) {
   app.on('second-instance', () => {
     if (!mainWindow) return;
     if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
     mainWindow.focus();
   });
 }
@@ -204,7 +222,8 @@ let agentRuntime: AgentRuntime;
 let copilotSdkRuntime: CopilotSdkRuntime | undefined;
 let copilotQuitDone = false;
 let speechCaptureManager: SpeechCaptureManager;
-let foundryLocalSpeech: FoundryLocalSpeech;
+let foundryLocalSpeech: FoundryLocalSpeech | FoundryLocalSpeechClient;
+let agentRuntimeReady: Promise<void> = Promise.resolve();
 let secretStore: SecretStore;
 let connectionKeys: ConnectionKeyManager;
 let defaultProviderSettings: ProviderSettings;
@@ -221,6 +240,14 @@ const smokeSpeechRequests: {
 const activeConnectionSecrets = new Map<string, ActiveConnectionSecrets>();
 const decisionCoverageCache = createDecisionCoverageCache();
 const turnActivityRecorders = new Map<string, ReturnType<typeof createActivityRecorder>>();
+// Live Setup research per conversation: status, source URLs, and pages the user explored.
+const setupResearchState = new Map<string, {
+  status: SetupResearchUpdate['status'];
+  run?: symbol;
+  read: Set<string>;
+  unreadable: Set<string>;
+  explored: Map<string, { title: string; text: string; truncated: boolean }>;
+}>();
 const smokePrefetches: {
   afterQuestionId: string;
   sequence: number;
@@ -448,6 +475,47 @@ function createActivities(target: ActivityTarget) {
   });
 }
 
+function setupResearchFor(conversationId: string) {
+  let state = setupResearchState.get(conversationId);
+  if (!state) {
+    state = { status: 'completed', read: new Set(), unreadable: new Set(), explored: new Map() };
+    setupResearchState.set(conversationId, state);
+  }
+  return state;
+}
+
+function sendSetupResearch(conversationId: string) {
+  const state = setupResearchState.get(conversationId);
+  if (!state || !mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+  const labels = (urls: Set<string>) => [...new Set([...urls]
+    .map((url) => sanitizeSetupUrlDisplay(url))
+    .filter((label) => !/[?#@]/.test(label)))].slice(-10);
+  const update: SetupResearchUpdate = {
+    conversationId,
+    status: state.status,
+    readUrls: labels(state.read),
+    unreadableUrls: labels(state.unreadable),
+  };
+  mainWindow.webContents.send('setup.research', update);
+}
+
+function exploredSourcesFor(conversationId: string | undefined): SourceExcerpt[] {
+  const explored = conversationId ? setupResearchState.get(conversationId)?.explored : undefined;
+  return [...explored ?? []].map(([url, page], index) => {
+    const text = page.text.slice(0, 12_000);
+    return {
+      id: `explored-${index + 1}`,
+      kind: 'employer_public',
+      title: page.title || new URL(url).hostname,
+      locator: url,
+      url,
+      text,
+      contentHash: createHash('sha256').update(text).digest('hex'),
+      partial: page.truncated || text.length < page.text.length,
+    };
+  });
+}
+
 function activitiesForTurn(interviewId: string, turnId: string) {
   const key = `${interviewId}:${turnId}`;
   let activities = turnActivityRecorders.get(key);
@@ -502,6 +570,30 @@ function registerIpcHandlers() {
     assertWindowStateReply(reply);
     return reply;
   });
+  ipcMain.handle('researchBrowser.setupActive', (event, active: unknown) => {
+    requireTrustedFrame(event);
+    if (typeof active !== 'boolean') throw new TypeError('Invalid Setup state.');
+    if (active) researchBrowser?.beginSetup();
+    else researchBrowser?.endSetup();
+  });
+  ipcMain.handle('researchBrowser.bounds', (event, request: unknown) => {
+    requireTrustedFrame(event);
+    assertResearchBrowserBoundsRequest(request);
+    if (!researchBrowser?.setBounds(request.readId, request)) {
+      throw new Error('Research browser read is no longer active.');
+    }
+    const reply = { active: true as const };
+    assertResearchBrowserReply(reply);
+    return reply;
+  });
+  ipcMain.handle('researchBrowser.close', (event, request: unknown) => {
+    requireTrustedFrame(event);
+    assertResearchBrowserCloseRequest(request);
+    researchBrowser?.close(request.readId);
+    const reply = { closed: true as const };
+    assertResearchBrowserReply(reply);
+    return reply;
+  });
 
   ipcMain.on('speech.capture', (event, request: unknown) => {
     const port = event.ports[0];
@@ -518,6 +610,7 @@ function registerIpcHandlers() {
   ipcMain.handle('agent.status', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertAgentStatusRequest(request);
+    await agentRuntimeReady;
     const reply = await agentRuntime.status();
     assertAgentStatusReply(reply);
     return reply;
@@ -526,6 +619,7 @@ function registerIpcHandlers() {
   ipcMain.handle('agent.restoreDefaults', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertAgentStatusRequest(request);
+    await agentRuntimeReady;
     try {
       const reply = await agentRuntime.restoreDefaults();
       assertAgentStatusReply(reply);
@@ -546,7 +640,13 @@ function registerIpcHandlers() {
   ipcMain.handle('interview:clear-setup', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertClearSetupRequest(request);
+    if (researchBrowser && !researchBrowser.setupSignal.aborted) {
+      researchBrowser.endSetup();
+      researchBrowser.beginSetup();
+    }
+    await agentRuntimeReady;
     agentRuntime.clearSetupResearch(request.conversationId);
+    setupResearchState.delete(request.conversationId);
     await copilotSdkRuntime?.clearSetupConversation(request.conversationId);
     const reply = { cleared: true as const };
     assertClearSetupReply(reply);
@@ -556,10 +656,13 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.setup', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSetupRequest(request);
+    const setupSignal = researchBrowser?.setupSignal;
+    await agentRuntimeReady;
     let activities: ReturnType<typeof createActivityRecorder> | undefined;
     try {
       const apiKey = smokeMode ? 'fixture-key'
         : requireConnectionKey(await connectionKeys.resolve('foundry', request.endpoint));
+      if (setupSignal?.aborted) throw new Error('Setup closed.');
       const userTurnCount = request.messages.filter((message) => message.role === 'user').length;
       activities = createActivities({
         kind: 'setup',
@@ -619,7 +722,10 @@ function registerIpcHandlers() {
         fetch: smokeFetch,
       });
       assertSetupReply(reply);
-      if (request.conversationId && reply.kind === 'plan' && reply.role.trim()) {
+      const company = reply.company?.trim() || request.company?.trim() || 'Not specified';
+      if (!smokeMode && !setupSignal?.aborted
+        && request.conversationId && reply.kind === 'plan' && reply.role.trim()) {
+        const conversationId = request.conversationId;
         const userText = request.messages
           .filter(({ role }) => role === 'user')
           .map(({ text }) => text)
@@ -629,12 +735,15 @@ function registerIpcHandlers() {
           label: excerpt.name,
           locator: excerpt.name,
           text: excerpt.text,
+          ...(excerpt.contentHash ? { contentHash: excerpt.contentHash } : {}),
+          ...(excerpt.extractionStatus ? { extractionStatus: excerpt.extractionStatus } : {}),
+          ...(excerpt.extractionReason ? { extractionReason: excerpt.extractionReason } : {}),
         }));
         const researchRequest: PrepareRequest = {
-          interviewId: request.conversationId,
-          setupConversationId: request.conversationId,
+          interviewId: conversationId,
+          setupConversationId: conversationId,
           publicContext: {
-            company: request.company ?? 'Not specified',
+            company,
             role: reply.role,
           },
           interviewType: reply.interviewType,
@@ -642,33 +751,57 @@ function registerIpcHandlers() {
           questionCount: 1,
           publicLinks: extractSetupUrls(request.messages).map((url) => ({ url })),
           privateExcerpts,
+          exploredSources: exploredSourcesFor(conversationId),
           providerSettings: {
             ...defaultProviderSettings,
             responsesEndpoint: request.endpoint,
             responsesDeployment: request.deployment,
           },
         };
-        const researchAdapters = smokeMode
-          ? undefined
-          : copilotSdkRuntime?.createAgentAdapters({
-              endpoint: request.endpoint,
-              deployment: request.deployment,
-              apiKey,
-              activities,
-              privateExcerpts,
-              searchContext: {
-                company: researchRequest.publicContext.company,
-                role: researchRequest.publicContext.role,
-                interviewType: researchRequest.interviewType,
-              },
-            });
-        if (researchAdapters) {
-          await agentRuntime.prewarmSetupResearch(researchRequest, researchAdapters, activities)
-            .catch(() => {});
-        }
+        const prefetchActivities = createActivities({
+          kind: 'prefetch', interviewId: conversationId, sequence: userTurnCount,
+        });
+        const research = setupResearchFor(conversationId);
+        const run = Symbol();
+        const researchAdapters = copilotSdkRuntime.createAgentAdapters({
+          endpoint: request.endpoint,
+          deployment: request.deployment,
+          apiKey,
+          activities: prefetchActivities,
+          privateExcerpts,
+          conversationId,
+          exploredSources: researchRequest.exploredSources,
+          onSource: (url, read) => {
+            if (research.status !== 'running') return;
+            if (read) {
+              research.read.add(url);
+              research.unreadable.delete(url);
+            } else if (!research.read.has(url)) {
+              research.unreadable.add(url);
+            }
+            sendSetupResearch(conversationId);
+          },
+          searchContext: {
+            company: researchRequest.publicContext.company,
+            role: researchRequest.publicContext.role,
+            interviewType: researchRequest.interviewType,
+          },
+        });
+        const settle = (status: SetupResearchUpdate['status']) => {
+          if (research.run !== run) return;
+          research.status = status;
+          sendSetupResearch(conversationId);
+        };
+        research.run = run;
+        research.status = 'running';
+        sendSetupResearch(conversationId);
+        void agentRuntime.prewarmSetupResearch(researchRequest, researchAdapters, prefetchActivities, setupSignal)
+          .then(() => settle('completed'), () => settle('failed'));
       }
+      const { company: _replyCompany, ...replyFields } = reply;
       const result = {
-        ...reply,
+        ...replyFields,
+        ...(company !== 'Not specified' ? { company } : {}),
         activities: activities.snapshot(),
         ...(sources ? { sources } : {}),
       };
@@ -686,6 +819,8 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.prepare', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertPrepareRequest(request);
+    const setupSignal = researchBrowser?.setupSignal.aborted ? undefined : researchBrowser?.setupSignal;
+    await agentRuntimeReady;
     const activities = createActivities({ kind: 'prepare', interviewId: request.interviewId });
     let captured: ActiveConnectionSecrets;
     try {
@@ -697,13 +832,18 @@ function registerIpcHandlers() {
         throw new Error('Foundry endpoint, deployment, and key are required for tailored interviews.');
       }
       captured = await captureInterviewSecrets(request.providerSettings, connectionKeys);
+      if (setupSignal?.aborted) throw new Error('Setup closed.');
       activeConnectionSecrets.set(request.interviewId, captured);
-      const reply = await agentRuntime.prepare(request, activities);
+      const reply = await agentRuntime.prepare({
+        ...request,
+        exploredSources: exploredSourcesFor(request.setupConversationId),
+      }, activities);
       assertPrepareReply(reply, request);
       if (request.setupConversationId) {
         agentRuntime.clearSetupResearch(request.setupConversationId);
+        setupResearchState.delete(request.setupConversationId);
       }
-      if (!request.restore) {
+      if (!request.restore && !setupSignal?.aborted) {
         await copilotSdkRuntime?.clearSetupConversations();
       }
       return reply;
@@ -729,9 +869,10 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('interview.skipQuestion', (event, request: unknown) => {
+  ipcMain.handle('interview.skipQuestion', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSkipQuestionRequest(request);
+    await agentRuntimeReady;
     agentRuntime.skipQuestion(request);
     return true;
   });
@@ -739,6 +880,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.submitTurn', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSubmitTurnRequest(request);
+    await agentRuntimeReady;
     let reply: ProbeReply;
     try {
       const activities = activitiesForTurn(request.interviewId, request.turnId);
@@ -758,6 +900,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.coverage', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSubmitTurnRequest(request);
+    await agentRuntimeReady;
     const activities = activitiesForTurn(request.interviewId, request.turnId);
     const validated = agentRuntime.validateCoverageTurn(request);
     const fallback = agentRuntime.coachCoverage(request);
@@ -822,6 +965,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.coachFeedback', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSubmitTurnRequest(request);
+    await agentRuntimeReady;
     try {
       const reply = await agentRuntime.coachFeedback(request);
       assertCoachFeedbackReply(reply, request);
@@ -834,6 +978,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.askCoach', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertCoachAskRequest(request);
+    await agentRuntimeReady;
     const activities = createActivities({
       kind: 'askCoach',
       interviewId: request.interviewId,
@@ -851,6 +996,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.prefetch', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertPrefetchRequest(request);
+    await agentRuntimeReady;
     const activities = createActivities({
       kind: 'prefetch',
       interviewId: request.interviewId,
@@ -866,9 +1012,10 @@ function registerIpcHandlers() {
     return reply;
   });
 
-  ipcMain.handle('interview.cancelPrefetch', (event, request: unknown) => {
+  ipcMain.handle('interview.cancelPrefetch', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertCancelPrefetchRequest(request);
+    await agentRuntimeReady;
     const reply = agentRuntime.cancelPrefetch(request);
     assertCancelPrefetchReply(reply, request);
     return reply;
@@ -877,6 +1024,7 @@ function registerIpcHandlers() {
   ipcMain.handle('interview.review', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertReviewRequest(request);
+    await agentRuntimeReady;
     const activities = createActivities({ kind: 'review', interviewId: request.interviewId });
     try {
       const reply = await agentRuntime.review(request, activities);
@@ -887,9 +1035,10 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('interview.close', (event, request: unknown) => {
+  ipcMain.handle('interview.close', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertCloseRequest(request);
+    await agentRuntimeReady;
     agentRuntime.closeInterview(request.interviewId);
     activeConnectionSecrets.delete(request.interviewId);
     decisionCoverageCache.clearScope(request.interviewId);
@@ -958,26 +1107,26 @@ function registerIpcHandlers() {
     return reply;
   });
 
-  ipcMain.handle('foundryLocal.download', (event, request: unknown) => {
+  ipcMain.handle('foundryLocal.download', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertAgentStatusRequest(request);
-    const reply = foundryLocalSpeech.startDownload();
+    const reply = await foundryLocalSpeech.startDownload();
     assertFoundryLocalModelStatusReply(reply);
     return reply;
   });
 
-  ipcMain.handle('foundryLocal.cancelDownload', (event, request: unknown) => {
+  ipcMain.handle('foundryLocal.cancelDownload', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertAgentStatusRequest(request);
-    const reply = foundryLocalSpeech.cancelDownload();
+    const reply = await foundryLocalSpeech.cancelDownload();
     assertFoundryLocalModelStatusReply(reply);
     return reply;
   });
 
-  ipcMain.handle('foundryLocal.retry', (event, request: unknown) => {
+  ipcMain.handle('foundryLocal.retry', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertAgentStatusRequest(request);
-    const reply = foundryLocalSpeech.retry();
+    const reply = await foundryLocalSpeech.retry();
     assertFoundryLocalModelStatusReply(reply);
     return reply;
   });
@@ -1786,7 +1935,10 @@ async function runSetupChatSmoke(window: BrowserWindow) {
 
 async function runSmoke(window: BrowserWindow) {
   if (failSmokeMode) throw new Error('Smoke failure requested.');
+  assert.equal(window.isVisible(), true, 'The desktop window must be visible after startup.');
   if (window.webContents.getURL() !== APP_URL) throw new Error('Renderer did not load the app origin.');
+  const firstPaint = await window.webContents.capturePage();
+  assert.equal(firstPaint.isEmpty(), false, 'Chromium must paint the first page before the smoke check.');
   const result = await window.webContents.executeJavaScript(`(async () => {
     const bridge = window.interviewCoach;
     if (!bridge) throw new Error('Desktop bridge is missing.');
@@ -2027,11 +2179,12 @@ async function runSmoke(window: BrowserWindow) {
       'https://resource.cognitiveservices.azure.com/',
     );
     decisionEndpoint.dispatchEvent(new Event('input', { bubbles: true }));
-    document.querySelector('[aria-label="Assess submitted answers with Decision-1"]').click();
+    const decisionSwitch = document.querySelector('[aria-label="Use Decision-1 during practice"]');
+    if (decisionSwitch?.getAttribute('aria-checked') === 'false') decisionSwitch.click();
     await waitFor(
-      () => document.querySelector('[aria-label="Assess submitted answers with Decision-1"]')
+      () => document.querySelector('[aria-label="Use Decision-1 during practice"]')
         ?.getAttribute('aria-checked') === 'true',
-      'Decision coverage opt-in',
+      'Decision coverage setting',
     );
     await new Promise((resolve) => setTimeout(resolve, 50));
     const speechStatusText = document.querySelector('.speech-status')?.textContent?.trim();
@@ -2299,30 +2452,25 @@ async function runSmoke(window: BrowserWindow) {
     }
     approachButton.click();
     await waitFor(
-      () => document.querySelectorAll('.coach-thread-turn').length === coachTurnsBeforeApproach + 2
-        && document.querySelector('.coach-approach button')?.textContent?.trim() === 'Hear approach',
+      () => document.querySelectorAll('.coach-thread-turn').length === coachTurnsBeforeApproach
+        && document.getElementById('coach-approach-text')?.textContent?.trim().length
+        && document.querySelector('.coach-approach button')?.textContent?.includes('Stop approach'),
       'Coach approach reply',
     );
-    const approachTurns = Array.from(document.querySelectorAll('.coach-thread-turn'));
-    if (!approachTurns.at(-2)?.textContent?.includes('How should I approach my answer to this question?')
-      || recipientToggle.textContent?.trim() !== 'To: Interviewer'
+    if (recipientToggle.textContent?.trim() !== 'To: Interviewer'
       || document.getElementById('answer-draft')?.value !== capturedInterviewDraft) {
-      throw new Error('Hear approach changed the recipient, the draft, or the Coach conversation.');
+      throw new Error('Hear approach changed the recipient or the draft.');
     }
+    document.querySelector('.coach-approach button')?.click();
     await waitFor(
-      () => document.querySelector('.coach-thread-turn:last-child button')?.textContent?.includes('Stop reply'),
-      'Coach approach autoplay',
-    );
-    document.querySelector('.coach-thread-turn:last-child button')?.click();
-    await waitFor(
-      () => document.querySelector('.coach-thread-turn:last-child button')?.textContent?.includes('Hear reply'),
+      () => document.querySelector('.coach-approach button')?.textContent?.includes('Hear approach'),
       'Coach approach playback cancellation',
     );
     const firstSendButton = document.querySelector('.answer-composer .primary-button');
     const firstSendStartedAt = performance.now();
     const firstQuestion = document.querySelector('#question-title')?.textContent?.trim();
     const expectedFirstAdvance = slowProbeMode
-      ? 'Tell me about a difficult trade-off.'
+      ? 'Walk me through a difficult trade-off you made.'
       : 'What did you decide, and why?';
     let activeCaptureSubmitted = false;
     if (slowProbeMode) {
@@ -2382,7 +2530,7 @@ async function runSmoke(window: BrowserWindow) {
         answerSaved,
         playButtonText,
         firstQuestion,
-        secondBaseQuestion: 'Tell me about a difficult trade-off.',
+        secondBaseQuestion: 'Walk me through a difficult trade-off you made.',
         firstSendElapsedMs,
         secondSendElapsedMs,
         activeCaptureSubmitted,
@@ -2438,7 +2586,7 @@ async function runSmoke(window: BrowserWindow) {
   assert.ok(smokeSpeechRequests.some(({ voice, interviewId }) =>
     voice === 'en-US-Harper:MAI-Voice-2.1' && interviewId));
   assert.equal(smokeSpeechRequests.filter(({ text, interviewId }) =>
-    text === 'Tell me about a project you led.' && interviewId).length, 1);
+    text === 'Tell me about a project you led?' && interviewId).length, 1);
   if (!slowProbeSmokeMode) {
     assert.ok(smokeSpeechRequests.some(({ voice, interviewId }) =>
       voice === 'en-US-Sage:MAI-Voice-2.1' && interviewId));
@@ -2446,8 +2594,8 @@ async function runSmoke(window: BrowserWindow) {
       text === 'What did you decide, and why?' && interviewId).length, 2);
   }
   if (slowProbeSmokeMode) {
-    assert.equal(rendererFlow.firstQuestion, 'Tell me about a project you led.');
-    assert.equal(rendererFlow.secondBaseQuestion, 'Tell me about a difficult trade-off.');
+    assert.equal(rendererFlow.firstQuestion, 'Tell me about a project you led?');
+    assert.equal(rendererFlow.secondBaseQuestion, 'Walk me through a difficult trade-off you made.');
     assert.equal(rendererFlow.question, 'How did you handle conflicting feedback?');
     assert.ok(rendererFlow.firstSendElapsedMs < 3000);
     assert.ok(rendererFlow.secondSendElapsedMs < 3000);
@@ -2574,8 +2722,6 @@ async function runSmoke(window: BrowserWindow) {
 }
 
 async function initializeAgentRuntime() {
-  app.setAppLogsPath(path.join(app.getPath('userData'), 'logs'));
-  setupFailureLog = createSetupFailureLog(app.getPath('logs'));
   const moduleDirectory = path.dirname(fileURLToPath(import.meta.url));
   const assetRoots = resolveAgentAssetRoots({
     packaged: app.isPackaged,
@@ -2586,8 +2732,6 @@ async function initializeAgentRuntime() {
   assetStore = new AgentAssetStore(assetRoots.defaultRoot, assetRoots.localRoot);
   await assetStore.initialize();
 
-  initializeConnectionKeys();
-  defaultProviderSettings = readProviderSettings(process.env);
   const endpoint = defaultProviderSettings.responsesEndpoint;
   const deployment = defaultProviderSettings.responsesDeployment;
   if (foundrySmokeMode && (!endpoint || !deployment || !process.env.INTERVIEW_COACH_FOUNDRY_API_KEY)) {
@@ -2601,6 +2745,7 @@ async function initializeAgentRuntime() {
     packaged: app.isPackaged,
     resourcesPath: process.resourcesPath,
     setupFailureLog,
+    getBrowser: (_operation, conversationId) => researchBrowser?.forSetup(conversationId),
   });
   if ((smokeMode && !verificationScreenshotsMode) || foundrySmokeMode) {
     await copilotSdkRuntime.warmup();
@@ -2623,6 +2768,8 @@ async function initializeAgentRuntime() {
           apiKey: captured?.key ?? (foundrySmokeMode ? process.env.INTERVIEW_COACH_FOUNDRY_API_KEY ?? '' : ''),
           activities,
           privateExcerpts: request.privateExcerpts,
+          conversationId: request.setupConversationId,
+          exploredSources: request.exploredSources,
           searchContext: {
             company: request.publicContext.company,
             role: request.publicContext.role,
@@ -2644,15 +2791,51 @@ async function initializeAgentRuntime() {
       };
     }
     return { adapters: fixtureAdapters, backend: 'fixture' };
-  }, backend);
-  foundryLocalSpeech = new FoundryLocalSpeech({
-    appDataPath: app.getPath('userData'),
-    packaged: app.isPackaged,
-    resourcesPath: process.resourcesPath,
-    forceFixture: smokeMode,
-    samplePcmPath: transcriptionSamplePath(),
+  }, backend, (request) => {
+    if (smokeMode || request.sample) return undefined;
+    const secrets = activeConnectionSecrets.get(request.interviewId);
+    const decision = secrets?.decision;
+    if (!decision?.coverageEnabled || !decision.key || !decision.deployment) return undefined;
+    return {
+      endpoint: decision.endpoint,
+      model: decision.deployment,
+      apiKey: decision.key,
+      redact: [secrets?.foundry?.key, secrets?.speech?.key].filter((key): key is string => Boolean(key)),
+    };
   });
-  if (!smokeMode) void foundryLocalSpeech.initialize();
+}
+
+function initializeLocalServices() {
+  app.setAppLogsPath(path.join(app.getPath('userData'), 'logs'));
+  setupFailureLog = createSetupFailureLog(app.getPath('logs'));
+  initializeConnectionKeys();
+  defaultProviderSettings = readProviderSettings(process.env);
+  if (smokeMode) {
+    foundryLocalSpeech = new FoundryLocalSpeech({
+      appDataPath: app.getPath('userData'),
+      packaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+      forceFixture: true,
+      samplePcmPath: transcriptionSamplePath(),
+    });
+  } else {
+    const workerPath = path.join(
+      path.dirname(fileURLToPath(import.meta.url)),
+      'foundry-local-worker.mjs',
+    );
+    const worker = utilityProcess.fork(
+      workerPath,
+      [`--options=${JSON.stringify({
+        appDataPath: app.getPath('userData'),
+        packaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+        samplePcmPath: transcriptionSamplePath(),
+      })}`],
+      { serviceName: 'Foundry Local Speech' },
+    );
+    foundryLocalSpeech = new FoundryLocalSpeechClient(worker as FoundryLocalWorkerProcess);
+    void foundryLocalSpeech.initialize().catch(() => {});
+  }
   speechCaptureManager = new SpeechCaptureManager(() => ({
     backend: smokeMode
       ? 'fixture'
@@ -2665,6 +2848,32 @@ async function initializeAgentRuntime() {
       ? fixtureStreamFactory()
       : foundryLocalStreamFactory(foundryLocalSpeech),
   });
+}
+
+async function showInitialNavigationFailure(window: BrowserWindow, failure: NavigationFailure) {
+  if (window.isDestroyed()) return;
+  window.show();
+  const result = await dialog.showMessageBox(window, {
+    type: 'error',
+    title: 'Interview Coach could not load',
+    message: 'Interview Coach could not finish loading.',
+    detail: failure.message,
+    buttons: ['Retry', 'Quit'],
+    defaultId: 0,
+    cancelId: 1,
+    noLink: true,
+  });
+  if (result.response === 1) {
+    app.quit();
+    return;
+  }
+  try {
+    await window.loadURL(APP_URL);
+  } catch (error) {
+    await showInitialNavigationFailure(window, {
+      message: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 async function runFoundrySmoke() {
@@ -2738,13 +2947,31 @@ async function createWindow() {
       webSecurity: true,
     },
   });
+  researchBrowser = new EmbeddedResearchBrowser(mainWindow);
+  researchBrowser.onExplore = (conversationId, page) => {
+    const research = setupResearchFor(conversationId);
+    research.explored.delete(page.url);
+    research.explored.set(page.url, { title: page.title, text: page.text, truncated: page.truncated });
+    if (research.explored.size > 10) research.explored.delete(research.explored.keys().next().value!);
+    research.read.add(page.url);
+    research.unreadable.delete(page.url);
+    sendSetupResearch(conversationId);
+  };
 
   const contents = mainWindow.webContents;
-  if (!smokeMode && !foundryCaptureSmokeMode) {
-    mainWindow.once('ready-to-show', () => {
+  const readyToShow = new Promise<void>((resolve) => {
+    mainWindow?.once('ready-to-show', () => {
       mainWindow?.show();
+      resolve();
     });
-  }
+  });
+  const navigationRecovery = new InitialNavigationRecovery({
+    load: () => mainWindow!.loadURL(APP_URL),
+    terminalFailure: (failure) => {
+      if (smokeMode || foundryCaptureSmokeMode) finishSmoke(new Error(failure.message));
+      else void showInitialNavigationFailure(mainWindow!, failure);
+    },
+  });
   const sendWindowState = () => {
     if (contents.isDestroyed()) return;
     const reply = windowStateReply();
@@ -2763,21 +2990,32 @@ async function createWindow() {
     if (externalUrl) void shell.openExternal(externalUrl).catch(() => {});
   });
   contents.on('will-redirect', (event) => event.preventDefault());
+  contents.on('did-start-navigation', () => navigationRecovery.navigationStarted());
+  contents.on('did-navigate', () => navigationRecovery.pageCommitted());
+  contents.on('did-finish-load', () => navigationRecovery.pageLoaded());
   contents.on('render-process-gone', (_event, details) => {
-    if (smokeMode || foundryCaptureSmokeMode) finishSmoke(new Error(`Renderer exited: ${details.reason}`));
+    navigationRecovery.rendererFailed(details.reason);
   });
   contents.on('did-fail-load', (_event, errorCode, errorDescription, _validatedUrl, isMainFrame) => {
     if (!isMainFrame) return;
-    const error = new Error(`Renderer failed to load (${errorCode}): ${errorDescription}`);
-    if (smokeMode || foundryCaptureSmokeMode) finishSmoke(error);
-    else console.error(error.message);
+    navigationRecovery.loadFailed(errorCode, errorDescription);
   });
+  const recoverNetworkService = (
+    _event: Electron.Event,
+    details: Electron.Details,
+  ) => {
+    navigationRecovery.networkServiceFailed(details.serviceName);
+  };
+  app.on('child-process-gone', recoverNetworkService);
+  mainWindow.once('closed', () => app.off('child-process-gone', recoverNetworkService));
 
   if (smokeMode) {
     smokeTimeout = setTimeout(() => finishSmoke(new Error('Timed out waiting for the Electron smoke check.')), 45_000);
   }
   try {
-    await mainWindow.loadURL(APP_URL);
+    const loaded = await navigationRecovery.start();
+    if (!loaded) return;
+    await readyToShow;
     if (verificationScreenshotsMode) await runVerificationScreenshots(mainWindow);
     else if (setupChatSmokeMode) await runSetupChatSmoke(mainWindow);
     else if (smokeMode && setupCueScreenshotMode) await runSetupCueScreenshot(mainWindow);
@@ -2872,9 +3110,15 @@ app.whenReady().then(async () => {
       && details.mediaTypes?.includes('audio') === true;
     callback(audioOnly && isTrustedContents(contents));
   });
-  await initializeAgentRuntime();
+  initializeLocalServices();
   protocol.handle('app', serveRenderer);
+  agentRuntimeReady = initializeAgentRuntime();
   registerIpcHandlers();
+  if (smokeMode || foundrySmokeMode) await agentRuntimeReady;
+  else void agentRuntimeReady.catch((error) => {
+    console.error('Could not initialize Interview Coach:', error);
+    app.quit();
+  });
   if (foundrySmokeMode) {
     try {
       await runFoundrySmoke();

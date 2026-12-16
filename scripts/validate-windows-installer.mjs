@@ -1,6 +1,8 @@
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import AdmZip from 'adm-zip';
+import { assertExecutableUsesIcon } from './windows-icon.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const archIndex = process.argv.indexOf('--arch');
@@ -11,9 +13,27 @@ const packageJson = (await import('../package.json', { with: { type: 'json' } })
 if (!['arm64', 'x64'].includes(arch)) {
   console.error(
     'Usage: node scripts/validate-windows-installer.mjs --arch arm64|x64 '
-      + '[--artifact path] [--require-signed]',
+      + '[--artifact appx-or-exe] [--require-signed]',
   );
   process.exit(1);
+}
+
+const iconBuffer = await readFile(path.join(root, 'assets', 'app.ico'));
+const expectedMachine = arch === 'arm64' ? 0xaa64 : 0x8664;
+function validateExecutable(data, label) {
+  const peOffset = data.readUInt32LE(0x3c);
+  const machine = data.readUInt16LE(peOffset + 4);
+  if (machine !== expectedMachine) {
+    throw new Error(`${label} has PE machine 0x${machine.toString(16)}, expected 0x${expectedMachine.toString(16)}.`);
+  }
+  assertExecutableUsesIcon(data, iconBuffer, label);
+}
+
+if (customArtifact && path.extname(customArtifact).toLowerCase() === '.exe') {
+  const executablePath = path.resolve(root, customArtifact);
+  validateExecutable(await readFile(executablePath), executablePath);
+  console.log(`Validated ${arch} executable icon: ${executablePath}`);
+  process.exit(0);
 }
 
 const expectedIdentity = 'InterviewCoach.App';
@@ -41,9 +61,7 @@ const suffixes = [
   `app/resources/app.asar.unpacked/node_modules/foundry-local-sdk/prebuilds/win32-${arch}/foundry_local_node.node`,
   `app/resources/app.asar.unpacked/node_modules/foundry-local-sdk/prebuilds/win32-${arch}/onnxruntime.dll`,
   `app/resources/app.asar.unpacked/node_modules/foundry-local-sdk/prebuilds/win32-${arch}/onnxruntime-genai.dll`,
-  `app/resources/app.asar.unpacked/node_modules/@github/copilot-sdk-win32-${arch}/prebuilds/win32-${arch}/copilot-runtime.exe`,
-  `app/resources/app.asar.unpacked/node_modules/@github/copilot-sdk-win32-${arch}/prebuilds/win32-${arch}/runtime.node`,
-  `app/resources/app.asar.unpacked/node_modules/@koromix/koffi-win32-${arch}/win32_${arch}/koffi.node`,
+  'app/resources/copilot-cli/copilot.exe',
 ];
 
 for (const suffix of suffixes) {
@@ -51,7 +69,6 @@ for (const suffix of suffixes) {
   if (!found) throw new Error(`${artifactPath} is missing ${suffix}.`);
 }
 
-const opposite = arch === 'arm64' ? 'x64' : 'arm64';
 const foundryPlatforms = new Set(
   [...entries.keys()].flatMap((name) => {
     const match = name.match(/\/foundry-local-sdk\/prebuilds\/([^/]+)\//);
@@ -64,13 +81,6 @@ for (const platform of foundryPlatforms) {
     throw new Error(`${artifactPath} contains unexpected Foundry prebuilds: ${platform}.`);
   }
 }
-const oppositeRuntime = [...entries.keys()].find(
-  (name) => name.includes(`/@github/copilot-sdk-win32-${opposite}/`)
-    || name.includes(`/@koromix/koffi-win32-${opposite}/`)
-    || name.includes(`/@github/copilot-sdk-win32-${arch}/ripgrep/bin/win32-${opposite}/`)
-    || name.includes(`/@github/copilot-sdk-win32-${arch}/tgrep/bin/win32-${opposite}/`),
-);
-if (oppositeRuntime) throw new Error(`${artifactPath} contains the ${opposite} runtime: ${oppositeRuntime}.`);
 
 const manifest = zip.readAsText(entries.get('AppxManifest.xml')).replace(/<!--[\s\S]*?-->/g, '');
 if (!manifest) throw new Error(`${artifactPath} has no readable AppxManifest.xml.`);
@@ -122,19 +132,20 @@ if (!signature && requireSigned) {
   throw new Error(`${artifactPath} is unsigned; signed package validation expected a signature.`);
 }
 
-const expectedMachine = arch === 'arm64' ? 0xaa64 : 0x8664;
 for (const suffix of [
   'app/Interview Coach.exe',
   `app/resources/app.asar.unpacked/node_modules/foundry-local-sdk/prebuilds/win32-${arch}/foundry_local.dll`,
-  `app/resources/app.asar.unpacked/node_modules/@github/copilot-sdk-win32-${arch}/prebuilds/win32-${arch}/copilot-runtime.exe`,
-  `app/resources/app.asar.unpacked/node_modules/@koromix/koffi-win32-${arch}/win32_${arch}/koffi.node`,
+  'app/resources/copilot-cli/copilot.exe',
 ]) {
   const name = [...entries.keys()].find((entry) => entry === suffix || entry.endsWith(`/${suffix}`));
   const data = entries.get(name).getData();
-  const peOffset = data.readUInt32LE(0x3c);
-  const machine = data.readUInt16LE(peOffset + 4);
-  if (machine !== expectedMachine) {
-    throw new Error(`${suffix} has PE machine 0x${machine.toString(16)}, expected 0x${expectedMachine.toString(16)}.`);
+  if (suffix === 'app/Interview Coach.exe') validateExecutable(data, suffix);
+  else {
+    const peOffset = data.readUInt32LE(0x3c);
+    const machine = data.readUInt16LE(peOffset + 4);
+    if (machine !== expectedMachine) {
+      throw new Error(`${suffix} has PE machine 0x${machine.toString(16)}, expected 0x${expectedMachine.toString(16)}.`);
+    }
   }
 }
 

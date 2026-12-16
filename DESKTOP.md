@@ -4,6 +4,9 @@
 
 Install dependencies with `npm ci`. Start the development app with `npm run desktop:dev`.
 
+For live Foundry sessions on Windows, stage the Copilot CLI with `npm run desktop:copilot-runtime`.
+The app uses the staged executable in `build\copilot-cli` for source runs.
+
 Run the fixture-backed Electron check with `npm run desktop:smoke`. It needs no API keys or microphone.
 
 Run `npm run desktop:slow-probe-smoke` to verify that a five-second fixture probe does not delay Send-to-Next. It also checks that the next base question can be submitted.
@@ -24,6 +27,14 @@ pwsh -NoProfile -File .\scripts\Build-WindowsInstallers.ps1 -Architecture all
 ```
 
 Each installer contains the app icon, agent assets, Windows credential-store helper, and the matching Copilot and Foundry local native runtimes. Files for the other architecture are removed before the package is created.
+Package validation also compares the executable's primary embedded icon resources byte-for-byte with `assets\app.ico`.
+
+The Windows packaging scripts download Copilot CLI `v1.0.125-5` from GitHub Releases. They verify the archive against the published SHA-256 checksum.
+
+The npm lock file pins `@microsoft/copilot-sdk` to the local archive in `vendor`. The Microsoft package feed does not carry `2.0.11`.
+The archive contains the compiled Node SDK and license from [GitHub tag `v2.0.11`](https://github.com/microsoft/copilot-sdk/tree/v2.0.11).
+Its source commit is `fb287b4e21c276b3f44d5d6901538d323cd8a4cc`.
+Rebuild the archive with `node scripts/vendor-copilot-sdk.mjs`.
 
 Both AppX manifests declare `Microsoft.VCLibs.140.00.UWPDesktop` version `14.0.33728.0` or later for the Foundry native runtime. Package validation checks the framework declaration and its Microsoft publisher. The build does not bundle or download the framework.
 
@@ -56,6 +67,7 @@ The Windows Packages GitHub Actions workflow builds and validates unsigned ARM64
 ## Signing and publishing
 
 Signing is a separate, manual step after reviewing the unsigned packages. It uses the Azure CLI session for the operator's current identity and does not accept credentials in source or command-line arguments.
+Electron Builder edits Windows executable resources during the build, including the branded icon, but executable signing remains disabled. The AppX package is still signed only by the separate step below.
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Sign-WindowsInstallers.ps1 `
@@ -77,7 +89,7 @@ Signing uses the x64 `SignTool.exe` and `Azure.CodeSigning.Dlib.dll`. On ARM64, 
 
 Before signing, the script validates every selected unsigned package for identity `InterviewCoach.App`, the exact publisher, version `0.2.1.0`, the requested architecture, required package contents, and absence of a signature. It then copies each package to `release\signed` and signs only that copy. The signed copies retain the stable filenames `Interview-Coach-0.2.1-arm64.appx` and `Interview-Coach-0.2.1-x64.appx`; the unsigned originals remain unchanged.
 
-To upload signed packages after signing to an existing release, confirm the same manual signing step and add `-Upload`. The script verifies that `v0.2.1` exists in `sabbour/interview-coach` and does not create a release:
+To upload signed packages after signing to an existing release, confirm the same manual signing step and add `-Upload`. The script requires an existing `v0.2.1` release in `sabbour/interview-coach`:
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Sign-WindowsInstallers.ps1 `
@@ -98,7 +110,7 @@ The installer reads signed packages from `release\signed`. It checks the package
 
 The installer selects the native SignTool first. The fallback on Windows 11 ARM64 is x64, then x86. On Windows 10 ARM64 and on x64 Windows, the fallback is x86.
 
-If the matching Microsoft Visual C++ desktop framework is not installed, supply its AppX with `-DependencyPath`. Use the Microsoft download for [ARM64](https://aka.ms/Microsoft.VCLibs.arm64.14.00.Desktop.appx) or [x64](https://aka.ms/Microsoft.VCLibs.x64.14.00.Desktop.appx). The install script checks the framework name, publisher, architecture, and minimum version. Windows installs the framework with the app.
+To install the matching Microsoft Visual C++ desktop framework from a local AppX, pass it with `-DependencyPath`. Use the Microsoft download for [ARM64](https://aka.ms/Microsoft.VCLibs.arm64.14.00.Desktop.appx) or [x64](https://aka.ms/Microsoft.VCLibs.x64.14.00.Desktop.appx). The install script checks the framework name, publisher, architecture, and minimum version. Windows installs the framework with the app.
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Install-SignedWindowsInstaller.ps1 `
@@ -128,7 +140,11 @@ A tailored desktop interview requires a Foundry endpoint, deployment, and saved 
 
 Activity traces show live Setup, Call, Ask Coach, and Review steps. They show status, bundled skill names, counts, and fixed error codes. Browser sample sessions show local question selection, answer scoring, and review steps.
 
-Sending a setup message sends the conversation text to the configured Foundry Responses endpoint. Link credentials, queries, and fragments are removed from setup requests. When a setup plan names a role, setup researches that role and can read the attached packet text. Review the plan and select **Start practice** to begin; send another message to change it. **Start practice** uses that research again when the company, role, interview type, links, packets, endpoint, and deployment are the same. When one of them changes, or when the setup research fails, **Start practice** researches the role again. Question preparation then uses the researched brief and packet files without another web search.
+Sending a setup message sends the conversation text to the configured Foundry Responses endpoint. Setup removes link credentials, queries, and fragments from the request. Setup shows the plan and packet results while role research runs. **Start practice** appears after research completes or fails, then reuses matching research. If the research fails or the company, role, interview type, links, packets, endpoint, or deployment changes, **Start practice** researches the role again. Question preparation uses the researched brief and packet findings without another web search.
+
+Setup and interview preparation share one research browser. The browser stays on Setup and closes when you clear Setup or enter the call. The file reader reads PDF, JSON, XML, and supported text within size limits. A site that returns HTTP 403 stays unreadable.
+
+Setup gives each of up to ten unique packets one isolated Copilot worker. Each worker can read only its staged file through the host permission boundary. The workers return host-verified findings, and the main research session receives the merged findings without raw packet files. Completed role-independent findings are cached by content hash. The source summary shows analyzed, partial, failed, duplicate, limited, and empty file states.
 
 The Foundry connection test sends one synthetic request with a 1,024-token response budget and retries once on an empty completed reply. A passing test confirms endpoint and deployment access. Setup puts its JSON reply contract in the system instructions and omits `text.format`. The app parses the JSON and validates each reply before use. Setup uses 8,192 response tokens, and interview skill requests use at least 4,096 response tokens. Failed setup requests keep the message for **Retry**.
 
@@ -168,7 +184,9 @@ Settings stores keys in Windows Credential Manager for the current Windows user.
 
 Voice settings store a separate choice for Interviewer and Coach. MAI Voice 2 stores an explicit voice ID for each role. Active and saved interviews keep both choices.
 
-Decision-1 coverage is off by default. Turn on **Assess submitted answers** in Settings to send each committed answer and its frozen criteria to the pinned Decision endpoint. The Coach assessment stays the fallback. The request does not delay the next question.
+Decision-1 is on by default and runs when you save a key for its endpoint. It checks questions, follow-ups, suggested approaches, and Coach feedback. It also checks submitted answers against their criteria without delaying the next question.
+
+Turn off **Quality checks and answer coverage** in Settings to stop Decision-1 on new interviews. If Decision-1 is unavailable, the interview continues.
 
 The API key field masks a draft key. **Save** stores the draft and clears the field. **Cancel** clears the draft. **Remove** deletes the key for the current endpoint.
 
@@ -218,7 +236,10 @@ Without a Speech endpoint and saved key, voice output uses the bundled or local 
 
 ## Agent profiles
 
-On Windows, the app keeps editable profiles in `%APPDATA%\Interview Coach\agent-assets`. It copies the packaged defaults there on first launch. Each interview keeps the profile revision that it started with.
+On Windows, the app keeps editable profiles in `%APPDATA%\Interview Coach\agent-assets`. It copies the packaged defaults there on first launch.
+Each interview keeps the profile revision that it started with.
+At startup, the app replaces files under `schemas` with the packaged contract files. This keeps the code and schemas compatible.
+Prompt and role edits stay preserved.
 
 New interviews use pinned upstream `sabbour/dehedge`, `AminBlg/SimpleEnglish`,
 and `blader/humanizer` finishing skills. Humanizer is pinned to commit

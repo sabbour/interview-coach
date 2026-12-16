@@ -1,14 +1,40 @@
+import type { CoachFeedbackText } from '../desktop/contracts';
 import type { AnswerResult, InterviewSession } from './attempts';
 import type { Question } from './data';
+import type { ScorecardEntry } from './scorecard';
 
 export type CoachFeedbackLine = { label: 'Strength' | 'Next step'; text: string };
 
 export type CoachFeedbackView =
-  | { status: 'ready'; lines: CoachFeedbackLine[]; speech: string }
+  | {
+      status: 'ready';
+      lines: CoachFeedbackLine[];
+      missedOpportunities: NonNullable<CoachFeedbackText['missedOpportunities']>;
+      answerStructure: NonNullable<CoachFeedbackText['answerStructure']>;
+      rewrite: NonNullable<CoachFeedbackText['rewrite']> | null;
+      speech: string;
+    }
   | { status: 'pending' }
   | { status: 'unavailable' };
 
 export type CoachEvaluationStatus = 'pending' | 'completed' | 'unavailable';
+
+// The runtime observe deadline is 30 seconds, and at most one other Coach turn runs ahead of an awaited one.
+export const COACH_FEEDBACK_WAIT_MS = 75_000;
+
+const RUBRIC_RATING_LABELS: Record<ScorecardEntry['rating'], string> = {
+  covered: 'Covered',
+  partial: 'Partial',
+  missing: 'Missing',
+  not_assessed: 'Not assessed',
+  pending: 'Checking',
+  unavailable: 'Unavailable',
+};
+
+export function rubricGradeLabel(entry: Pick<ScorecardEntry, 'rating' | 'score'>) {
+  const label = RUBRIC_RATING_LABELS[entry.rating];
+  return entry.score === null ? label : `${label} · ${entry.score}/2`;
+}
 
 export type CoachEvaluationView = {
   interviewId: string;
@@ -72,16 +98,33 @@ export function coachFeedbackLines(
   return lines;
 }
 
-export function coachFeedbackSpeech(lines: readonly CoachFeedbackLine[]) {
-  return lines.map(({ text }) => text).join(' ');
+export function coachFeedbackSpeech(
+  lines: readonly CoachFeedbackLine[],
+  missedOpportunities: readonly { text: string }[] = [],
+) {
+  return [...lines.map(({ text }) => text), ...missedOpportunities.map(({ text }) => text)]
+    .join(' ');
 }
 
 export function coachFeedbackView(answer: AnswerResult | undefined): CoachFeedbackView | null {
   if (!answer) return null;
   if (answer.coachFeedbackStatus === 'pending') return { status: 'pending' };
   const lines = coachFeedbackLines(answer.coachFeedback);
-  if (answer.coachFeedbackStatus !== 'ready' || lines.length === 0) return { status: 'unavailable' };
-  return { status: 'ready', lines, speech: coachFeedbackSpeech(lines) };
+  const missedOpportunities = answer.coachFeedback?.missedOpportunities ?? [];
+  const answerStructure = answer.coachFeedback?.answerStructure ?? [];
+  const rewrite = answer.coachFeedback?.rewrite ?? null;
+  if (answer.coachFeedbackStatus !== 'ready'
+    || (lines.length === 0 && missedOpportunities.length === 0 && answerStructure.length === 0 && !rewrite)) {
+    return { status: 'unavailable' };
+  }
+  return {
+    status: 'ready',
+    lines,
+    missedOpportunities,
+    answerStructure,
+    rewrite,
+    speech: coachFeedbackSpeech(lines, missedOpportunities),
+  };
 }
 
 export function feedbackSpeechText(
@@ -127,39 +170,3 @@ export function interviewerStatusText(state: {
   if (state.preparing) return 'Interviewer is preparing…';
   return 'Interviewer ready';
 }
-
-export type CoachAutoplayItem =
-  | { key: string; text: string; source: 'reply'; questionKey: string }
-  | { key: string; text: string; source: 'feedback' };
-
-// A Coach reply belongs to the question where it was asked.
-// Feedback on the last answer stays with its interview, so it can show on the next question.
-export function coachAutoplayBelongsTo(item: CoachAutoplayItem, interviewId: string, questionKey: string) {
-  return item.source === 'feedback'
-    ? item.key.startsWith(`feedback:${interviewId}:`)
-    : item.questionKey === questionKey;
-}
-
-export type CoachAutoplayState = {
-  alreadyPlayed: boolean;
-  forCurrentQuestion: boolean;
-  onCallScreen: boolean;
-  visible: boolean;
-  settingsOpen: boolean;
-  questionAutoplayStarted: boolean;
-  userSpeaking: boolean;
-  answerSubmitting: boolean;
-  audioBusy: boolean;
-};
-
-// A queued Coach response plays once, after the question, and never over other audio.
-export function coachAutoplayDecision(state: CoachAutoplayState): 'play' | 'wait' | 'drop' {
-  if (state.alreadyPlayed || !state.forCurrentQuestion || !state.onCallScreen || state.userSpeaking) return 'drop';
-  if (!state.visible || state.settingsOpen || !state.questionAutoplayStarted
-    || state.answerSubmitting || state.audioBusy) {
-    return 'wait';
-  }
-  return 'play';
-}
-
-export const COACH_APPROACH_MESSAGE = 'How should I approach my answer to this question?';

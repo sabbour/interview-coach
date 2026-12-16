@@ -227,3 +227,78 @@ it('shows live Foundry Local words in the Setup composer before Stop, then adds 
       .every((element) => element.classList.contains('setup-chat-message--assistant')),
   ).toBe(true);
 });
+
+it('shows live Setup research status and sources under the Setup plan', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let conversationId = '';
+  let pushResearch!: Parameters<InterviewCoachAPI['interview']['onSetupResearch']>[0];
+  window.interviewCoach = {
+    agent: { onActivity: () => () => {} },
+    connections: { defaults: () => Promise.reject(new Error('Not used.')) },
+    foundryLocal: { status: () => Promise.reject(new Error('Not used.')) },
+    interview: {
+      onSetupResearch: (listener: typeof pushResearch) => {
+        pushResearch = listener;
+        return () => {};
+      },
+      setup: async (request: { conversationId: string }) => {
+        conversationId = request.conversationId;
+        return {
+          kind: 'plan', message: 'Practice the PM-T loop at Amazon.', choices: [], optional: false,
+          role: 'PM-T', interviewType: 'Loop', company: 'Amazon', activities: [],
+        };
+      },
+    },
+    speech: {
+      captureStatus: async () => ({ backend: 'foundry-local', ready: false, locale: 'en-US' }),
+      status: () => Promise.reject(new Error('Not used.')),
+    },
+  } as unknown as InterviewCoachAPI;
+  const { default: App } = await import('./App');
+  const container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () => root!.render(createElement(App)));
+
+  const draft = container.querySelector<HTMLTextAreaElement>('#setup-draft')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'PM-T at Amazon');
+    draft.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => container.querySelector<HTMLButtonElement>('.send-button')!.click());
+  await waitFor(() => container.textContent?.includes('Practice the PM-T loop at Amazon.') === true, 'the Setup plan');
+  const startPractice = () => container.querySelector<HTMLButtonElement>('.setup-start-button');
+  expect(startPractice()).not.toBeNull();
+  expect(startPractice()!.disabled).toBe(false);
+
+  await act(async () => pushResearch({ conversationId: 'other', status: 'failed', readUrls: [], unreadableUrls: [] }));
+  expect(container.querySelector('.setup-research')).toBeNull();
+  await act(async () => pushResearch({
+    conversationId, status: 'running', readUrls: ['atoz.amazon.work/pmt-prep'], unreadableUrls: ['amazon.jobs/en/jobs/123'],
+  }));
+  const research = () => container.querySelector('.setup-research')?.textContent ?? '';
+  await waitFor(() => research().includes('Researching role\u2026'), 'the running research status');
+  expect(startPractice()).toBeNull();
+  expect(research()).toContain('Read: atoz.amazon.work/pmt-prep');
+  expect(research()).toContain('Cannot read: amazon.jobs/en/jobs/123');
+  await act(async () => pushResearch({
+    conversationId,
+    status: 'completed',
+    readUrls: ['atoz.amazon.work/pmt-prep'],
+    unreadableUrls: ['amazon.jobs/en/jobs/123'],
+  }));
+  await waitFor(() => research().includes('Research captured 1 source.'), 'the completed research status');
+  expect(startPractice()).not.toBeNull();
+  expect(startPractice()!.disabled).toBe(false);
+  await act(async () => pushResearch({
+    conversationId, status: 'running', readUrls: [], unreadableUrls: [],
+  }));
+  await waitFor(() => research().includes('Researching role\u2026'), 'the restarted research status');
+  expect(startPractice()).toBeNull();
+  await act(async () => pushResearch({
+    conversationId, status: 'failed', readUrls: [], unreadableUrls: [],
+  }));
+  await waitFor(() => research().includes('Research failed.'), 'the failed research status');
+  expect(startPractice()).not.toBeNull();
+  expect(startPractice()!.disabled).toBe(false);
+});

@@ -4,6 +4,9 @@ export const SETUP_COMMANDS = [
   { name: '/sample', description: 'Start a sample interview', action: 'Start' },
   { name: '/settings', description: 'Open Settings', action: 'Open' },
   { name: '/start', description: 'Start the ready interview plan', action: 'Start' },
+  { name: '/interview', description: 'Use Interview practice mode', action: 'Mode' },
+  { name: '/case', description: 'Use Case practice mode', action: 'Mode' },
+  { name: '/writing', description: 'Use Writing / Pitch practice mode', action: 'Mode' },
 ] as const;
 
 export type SetupCommand = (typeof SETUP_COMMANDS)[number];

@@ -2,15 +2,23 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import Ajv2020 from 'ajv/dist/2020.js';
 import { searchFoundryPublicWeb } from '../copilot-sdk';
-import { fetchPublicWebPage, PublicFetchError, SEARCH_BLOCKED_HOSTS } from '../web-fetch';
+import { fetchPublicWebPage, publicWebUrlKey, PublicFetchError, SEARCH_BLOCKED_HOSTS, type BrowserPageReader } from '../web-fetch';
 import {
+  adapterError,
   completedOutputText,
+  FoundryResponseError,
   normalizeFoundryEndpoint,
   unwrapJsonCodeFence,
 } from '../foundry';
 
 type JsonRecord = Record<string, unknown>;
 const RESPONSE_TIMEOUT_MS = 90_000;
+const SAFE_PROTOCOL_PROVIDER_CODES = new Set([
+  'access_denied', 'content_filter', 'deployment_not_found', 'invalid_api_key',
+  'invalid_deployment', 'invalid_model', 'invalid_request_error', 'model_not_found',
+  'not_found', 'rate_limit_exceeded', 'unauthorized', 'unsupported_parameter',
+  'unsupported_tool',
+]);
 
 type EvaluationPhase =
   | 'candidate'
@@ -46,7 +54,7 @@ export type AutomaticProtocolOptions = {
   schemaDirectory: string;
   maxPasses: number;
   fetch?: typeof globalThis.fetch;
-  fetchPage?: typeof fetchPublicWebPage;
+  readBrowserPage?: BrowserPageReader;
 };
 
 function isRecord(value: unknown): value is JsonRecord {
@@ -132,13 +140,12 @@ async function fetchResearchPage(
   url: string,
   options: AutomaticProtocolOptions,
 ) {
-  const fetchPage = options.fetchPage ?? fetchPublicWebPage;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      return await fetchPage(url, {
+      return await fetchPublicWebPage(url, {
         maxLength: 12_000,
         blockedRedirectHosts: SEARCH_BLOCKED_HOSTS,
-      });
+      }, { readBrowserPage: options.readBrowserPage });
     } catch (error) {
       const code = error instanceof PublicFetchError
         ? error.code
@@ -245,22 +252,19 @@ async function findQuestionJudgeResearch(
           let acceptedForQuery = 0;
           for (const raw of result.sources) {
             if (!isRecord(raw) || typeof raw.url !== 'string') continue;
-            let parsedUrl: URL;
-            try {
-              parsedUrl = new URL(raw.url);
-            } catch {
-              continue;
-            }
-            if (parsedUrl.protocol !== 'https:' || !parsedUrl.hostname
-              || parsedUrl.username || parsedUrl.password || seenUrls.has(parsedUrl.href)) continue;
+            const pageUrl = publicWebUrlKey(raw.url);
+            if (!pageUrl || seenUrls.has(pageUrl)) continue;
+            seenUrls.add(pageUrl);
             let text = '';
             let title = typeof raw.title === 'string' && raw.title.trim()
               ? raw.title.trim().slice(0, 300)
-              : parsedUrl.href;
+              : pageUrl;
+            let finalUrl = pageUrl;
             try {
-              const fetched = await fetchResearchPage(parsedUrl.href, options);
+              const fetched = await fetchResearchPage(pageUrl, options);
               text = fetched.text;
               title = fetched.title || title;
+              finalUrl = fetched.url;
             } catch (error) {
               sourceFailure = error instanceof PublicFetchError
                 ? error.code
@@ -273,11 +277,10 @@ async function findQuestionJudgeResearch(
               sourceFailure ??= 'empty_source';
               continue;
             }
-            seenUrls.add(parsedUrl.href);
             sources.push({
               sourceId: `research-${sources.length + 1}`,
               title,
-              url: parsedUrl.href,
+              url: finalUrl,
               text: text.trim().slice(0, 1_200),
               query,
             });
@@ -295,12 +298,14 @@ async function findQuestionJudgeResearch(
             query,
             status: 'failed',
             sourceCount: 0,
-            errorCode: error instanceof Error && /^http_\d+$/.test(error.message)
-              ? error.message
-              : error instanceof DOMException && error.name === 'TimeoutError'
-                ? 'timeout'
-                : 'web_search_failed',
+            errorCode: error instanceof FoundryResponseError
+                ? `http_${error.status}`
+                : error instanceof DOMException && error.name === 'TimeoutError'
+                  ? 'timeout'
+                  : 'web_search_failed',
           });
+            if (error instanceof FoundryResponseError
+              && [400, 401, 403, 404].includes(error.status)) break;
         }
         if (sources.length >= 6 || attempts.length >= 6) break;
       }
@@ -500,25 +505,30 @@ export class AutomaticFoundryResponder {
         try {
           const payload = JSON.parse(responseBody) as unknown;
           const providerError = isRecord(payload) && isRecord(payload.error) ? payload.error : null;
-          const code = providerError && typeof providerError.code === 'string'
-            ? providerError.code
+          const rawCode = providerError && typeof providerError.code === 'string'
+            ? providerError.code.trim().toLowerCase().slice(0, 64)
             : '';
-          const param = providerError && typeof providerError.param === 'string'
-            ? providerError.param
+          const code = SAFE_PROTOCOL_PROVIDER_CODES.has(rawCode) ? rawCode : '';
+          const rawParam = providerError && typeof providerError.param === 'string'
+            ? providerError.param.trim()
             : '';
-          const message = providerError && typeof providerError.message === 'string'
-            ? providerError.message
-            : '';
-          providerDetail = [code, param, message]
+          const param = rawParam.length <= 160
+            && /^(?:model|max_output_tokens|tool_choice|tools|include|text(?:\.format)?|input(?:\[\d+\])?(?:\.[a-z0-9_-]+)*)$/i.test(rawParam)
+            ? rawParam : '';
+          providerDetail = [code, param]
             .filter(Boolean)
             .join(' ')
-            .slice(0, 1_000);
+            .slice(0, 160);
         } catch {
           providerDetail = '';
         }
-        throw new Error(
-          `Foundry protocol request returned HTTP ${response.status}${providerDetail ? `: ${providerDetail}` : '.'}`,
+        const failure = adapterError(
+          response.status,
+          response.headers.get('x-request-id') ?? response.headers.get('apim-request-id'),
+          providerDetail.split(' ')[0] || null,
+          providerDetail.split(' ').slice(1).join(' ') || null,
         );
+        throw failure;
       }
       let parsed: unknown;
       try {

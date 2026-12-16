@@ -13,7 +13,7 @@ export const DEFAULT_PROVIDER_SETTINGS: ProviderSettings = {
   responsesDeployment: '',
   decisionEndpoint: '',
   decisionDeployment: 'Decision-1',
-  decisionCoverageEnabled: false,
+  decisionCoverageEnabled: true,
   speechEndpoint: '',
   speechRegion: '',
   speechLocale: 'en-US',
@@ -34,7 +34,8 @@ export function normalizeProviderSettings(
     decisionDeployment: typeof saved.decisionDeployment === 'string' ? saved.decisionDeployment.slice(0, 128) : defaults.decisionDeployment,
     decisionCoverageEnabled: typeof saved.decisionCoverageEnabled === 'boolean'
       ? saved.decisionCoverageEnabled
-      : false,
+      : defaults.decisionCoverageEnabled,
+    ...(saved.decisionEnabledDefaultV2 === true ? { decisionEnabledDefaultV2: true } : {}),
     speechEndpoint: typeof saved.speechEndpoint === 'string' ? saved.speechEndpoint.slice(0, 500) : defaults.speechEndpoint,
     speechRegion: typeof saved.speechRegion === 'string' ? saved.speechRegion.slice(0, 63) : defaults.speechRegion,
     speechLocale: typeof saved.speechLocale === 'string' && /^[a-z]{2}-[A-Z]{2}$/.test(saved.speechLocale)

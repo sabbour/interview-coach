@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
-import { assertSetupResult, assertSetupRequest } from './setup-chat';
+import { assertSetupResearchUpdate, assertSetupResult, assertSetupRequest } from './setup-chat';
 import {
   assertAgentStatusReply,
   assertAgentStatusRequest,
@@ -31,6 +31,10 @@ import {
   assertProviderSettings,
   assertReviewReply,
   assertReviewRequest,
+  assertResearchBrowserBoundsRequest,
+  assertResearchBrowserCloseRequest,
+  assertResearchBrowserReply,
+  assertResearchBrowserStatus,
   assertSkipQuestionRequest,
   assertSpeechStatusReply,
   assertSpeechStatusRequest,
@@ -115,12 +119,56 @@ const api: InterviewCoachAPI = {
       return reply;
     },
   },
+  researchBrowser: {
+    setSetupActive: async (active) => {
+      if (typeof active !== 'boolean') throw new TypeError('Invalid Setup state.');
+      await ipcRenderer.invoke('researchBrowser.setupActive', active);
+    },
+    setBounds: async (request) => {
+      assertResearchBrowserBoundsRequest(request);
+      const reply: unknown = await ipcRenderer.invoke('researchBrowser.bounds', request);
+      assertResearchBrowserReply(reply);
+      if (!('active' in (reply as object))) throw new TypeError('Invalid research browser bounds response.');
+      return reply as { active: true };
+    },
+    close: async (request) => {
+      assertResearchBrowserCloseRequest(request);
+      const reply: unknown = await ipcRenderer.invoke('researchBrowser.close', request);
+      assertResearchBrowserReply(reply);
+      if (!('closed' in (reply as object))) throw new TypeError('Invalid research browser close response.');
+      return reply as { closed: true };
+    },
+    onStatus: (listener) => {
+      const handler = (_event: IpcRendererEvent, status: unknown) => {
+        try {
+          assertResearchBrowserStatus(status);
+        } catch {
+          return;
+        }
+        listener(status);
+      };
+      ipcRenderer.on('researchBrowser.status', handler);
+      return () => ipcRenderer.removeListener('researchBrowser.status', handler);
+    },
+  },
   interview: {
     setup: async (request) => {
       assertSetupRequest(request);
       const reply: unknown = await ipcRenderer.invoke('interview.setup', request);
       assertSetupResult(reply);
       return reply;
+    },
+    onSetupResearch: (listener) => {
+      const handler = (_event: IpcRendererEvent, update: unknown) => {
+        try {
+          assertSetupResearchUpdate(update);
+        } catch {
+          return;
+        }
+        listener(update);
+      };
+      ipcRenderer.on('setup.research', handler);
+      return () => ipcRenderer.removeListener('setup.research', handler);
     },
     clearSetup: async (request) => {
       assertClearSetupRequest(request);

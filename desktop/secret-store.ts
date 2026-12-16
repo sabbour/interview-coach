@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 
 export type SecretStoreErrorCode = 'store_unavailable' | 'access_denied' | 'timeout';
 
@@ -20,16 +20,46 @@ type StoreReply = { ok: true; found?: boolean; secret?: string } | { ok: false; 
 
 const MAX_SECRET_BYTES = 4_096;
 const MAX_OUTPUT_BYTES = 8_192;
-const STORE_TIMEOUT_MS = 5_000;
+// Each helper run starts Windows PowerShell and compiles its Credential Manager interop with
+// Add-Type. A cold first launch can take several seconds, so allow headroom and run one at a time.
+const STORE_TIMEOUT_MS = 20_000;
+
+// child.kill() only ends powershell.exe and leaves Add-Type's csc.exe running. taskkill /T must
+// walk the tree while the parent is still alive, so kill the parent only after it finishes.
+function terminateHelper(child: ChildProcess) {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+  let killer: ChildProcess;
+  try {
+    killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
+      shell: false,
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+  } catch {
+    child.kill();
+    return;
+  }
+  killer.once('error', () => child.kill());
+  killer.once('exit', () => child.kill());
+  killer.unref();
+}
 
 export class WindowsCredentialSecretStore implements SecretStore {
+  private queue: Promise<unknown> = Promise.resolve();
+
   constructor(
     private readonly scriptPath: string,
     private readonly platform = process.platform,
   ) {}
 
   async get(target: string) {
-    const reply = await this.invoke('read', target);
+    let reply: StoreReply & { ok: true };
+    try {
+      reply = await this.invoke('read', target);
+    } catch (error) {
+      if (!(error instanceof SecretStoreError) || error.code !== 'timeout') throw error;
+      reply = await this.invoke('read', target);
+    }
     if (!reply.found) return null;
     if (typeof reply.secret !== 'string') throw new SecretStoreError('store_unavailable');
     return reply.secret;
@@ -52,6 +82,12 @@ export class WindowsCredentialSecretStore implements SecretStore {
       return Promise.reject(new SecretStoreError('store_unavailable'));
     }
 
+    const run = this.queue.then(() => this.runHelper(operation, target, secret));
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private runHelper(operation: StoreOperation, target: string, secret?: string): Promise<StoreReply & { ok: true }> {
     return new Promise((resolve, reject) => {
       const childEnvironment = { ...process.env };
       delete childEnvironment.INTERVIEW_COACH_FOUNDRY_API_KEY;
@@ -92,21 +128,21 @@ export class WindowsCredentialSecretStore implements SecretStore {
         else reject(new SecretStoreError('store_unavailable'));
       };
       const timeout = setTimeout(() => {
-        child.kill();
+        terminateHelper(child);
         finish(new SecretStoreError('timeout'));
       }, STORE_TIMEOUT_MS);
       const input = child.stdin;
       const output = child.stdout;
       const errorOutput = child.stderr;
       if (!input || !output || !errorOutput) {
-        child.kill();
+        terminateHelper(child);
         finish(new SecretStoreError('store_unavailable'));
         return;
       }
       output.on('data', (chunk: Buffer) => {
         outputBytes += chunk.byteLength;
         if (outputBytes > MAX_OUTPUT_BYTES) {
-          child.kill();
+          terminateHelper(child);
           finish(new SecretStoreError('store_unavailable'));
           return;
         }

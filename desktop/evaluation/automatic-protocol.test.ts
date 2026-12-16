@@ -324,7 +324,7 @@ function validateFor(phase: string, request: Record<string, unknown>) {
 function makeResponder(
   fetch: typeof globalThis.fetch,
   maxPasses = 128,
-  fetchPage?: typeof import('../web-fetch').fetchPublicWebPage,
+  readBrowserPage?: import('../web-fetch').BrowserPageReader,
 ) {
   return new AutomaticFoundryResponder({
     endpoint,
@@ -333,7 +333,7 @@ function makeResponder(
     schemaDirectory,
     maxPasses,
     fetch,
-    ...(fetchPage ? { fetchPage } : {}),
+    readBrowserPage,
   });
 }
 
@@ -355,9 +355,10 @@ describe('automatic Foundry evaluation protocol', () => {
   it('uses separate stateless requests for each phase and validates all phase contracts', async () => {
     const requests = requestByPhase();
     const requestBodies: Record<string, unknown>[] = [];
-    const fetchPage = vi.fn(async (url: string) => ({
-      requestedUrl: url,
-      url,
+    const fetchPage = vi.fn(async (url: URL) => ({
+      kind: 'page' as const,
+      redirects: 0,
+      url: url.href,
       title: searchedTitle,
       contentType: 'text/html',
       text: searchedExcerpt,
@@ -415,7 +416,7 @@ describe('automatic Foundry evaluation protocol', () => {
     expect(JSON.stringify(requests.questionJudge)).not.toMatch(/responsePath|personaTarget|candidate request/i);
     expect(requestBodies.filter((body) => Array.isArray(body.tools))).toHaveLength(2);
     expect(fetchPage).toHaveBeenCalledWith(
-      searchedUrl,
+      new URL(searchedUrl),
       expect.objectContaining({ maxLength: 12_000 }),
     );
   });
@@ -456,9 +457,10 @@ describe('automatic Foundry evaluation protocol', () => {
   it('reuses fetched company research for later questions with the same context', async () => {
     const requests = requestByPhase();
     const requestBodies: Record<string, unknown>[] = [];
-    const fetchPage = vi.fn(async (url: string) => ({
-      requestedUrl: url,
-      url,
+    const fetchPage = vi.fn(async (url: URL) => ({
+      kind: 'page' as const,
+      redirects: 0,
+      url: url.href,
       title: searchedTitle,
       contentType: 'text/html',
       text: searchedExcerpt,
@@ -500,9 +502,10 @@ describe('automatic Foundry evaluation protocol', () => {
 
   it('uses deterministic public queries when research planning returns no queries', async () => {
     const requestBodies: Record<string, unknown>[] = [];
-    const fetchPage = vi.fn(async (url: string) => ({
-      requestedUrl: url,
-      url,
+    const fetchPage = vi.fn(async (url: URL) => ({
+      kind: 'page' as const,
+      redirects: 0,
+      url: url.href,
       title: searchedTitle,
       contentType: 'text/html',
       text: searchedExcerpt,
@@ -529,13 +532,14 @@ describe('automatic Foundry evaluation protocol', () => {
   it('retries research after a temporary empty result', async () => {
     const requestBodies: Record<string, unknown>[] = [];
     let recovered = false;
-    const fetchPage = vi.fn(async (url: string) => {
+    const fetchPage = vi.fn(async (url: URL) => {
       if (!recovered) {
         throw new (await import('../web-fetch')).PublicFetchError('http_429');
       }
       return {
-        requestedUrl: url,
-        url,
+        kind: 'page' as const,
+        redirects: 0,
+        url: url.href,
         title: searchedTitle,
         contentType: 'text/html',
         text: searchedExcerpt,
@@ -621,9 +625,10 @@ describe('automatic Foundry evaluation protocol', () => {
       expect.objectContaining({ status: 'failed', errorCode: 'http_403' }),
     ]));
     expect(fetchPage).toHaveBeenCalledWith(
-      'https://example.com/guide',
+      new URL('https://example.com/guide'),
       expect.objectContaining({ maxLength: 12_000 }),
     );
+    expect(fetchPage).toHaveBeenCalledOnce();
   });
 
   it('records protocol start, finish, elapsed time, and active phase without an operator response', async () => {

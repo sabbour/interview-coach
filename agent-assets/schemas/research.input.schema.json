@@ -30,8 +30,10 @@
         "id": { "type": "string", "minLength": 1, "maxLength": 128 },
         "label": { "type": "string", "minLength": 1, "maxLength": 300 },
         "locator": { "type": "string", "minLength": 1, "maxLength": 300 },
-        "text": { "type": "string", "minLength": 1, "maxLength": 12000 },
-        "contentHash": { "type": "string", "minLength": 1, "maxLength": 128 }
+        "text": { "type": "string", "maxLength": 250000 },
+        "contentHash": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "extractionStatus": { "type": "string", "enum": ["complete", "partial", "failed", "empty"] },
+        "extractionReason": { "type": "string", "minLength": 1, "maxLength": 200 }
       },
       "required": ["id", "label", "locator", "text", "contentHash"],
       "additionalProperties": false

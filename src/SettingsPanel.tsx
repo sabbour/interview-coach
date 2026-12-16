@@ -2,6 +2,7 @@ import { useId, useState, type ReactNode, type RefObject } from 'react';
 import type { Character, InterviewSettings, SavedAttempt } from './attempts';
 import { answeredCount } from './attempts';
 import { BrandMark, Icon } from './ui';
+import { PracticeModeLaunch, type PracticeLaunch } from './PracticeModeLaunch';
 import { WindowControls } from './WindowControls';
 import { keyFieldPresentation } from './connection-key-ui';
 import type { MicrophoneChoice } from './microphones';
@@ -23,6 +24,7 @@ import type {
   SpeechStatusReply,
 } from '../desktop/contracts';
 import { MAX_FOLLOW_UPS_PER_QUESTION } from './agent/types';
+import packageJson from '../package.json';
 
 type SettingsPanelProps = {
   closeRef: RefObject<HTMLButtonElement | null>;
@@ -63,9 +65,10 @@ type SettingsPanelProps = {
   attempts: SavedAttempt[];
   attemptsLoading: boolean;
   attemptsError: string;
-  activeCall: boolean;
   onRefresh: () => void;
   onResume: (attempt: SavedAttempt) => void;
+  onStartFresh: (attempt: SavedAttempt) => void;
+  onPracticeMode: (attempt: SavedAttempt, launch: PracticeLaunch) => void;
   onDelete: (attempt: SavedAttempt) => void;
 };
 
@@ -177,7 +180,7 @@ function connectionErrorCopy(code: ConnectionErrorCode) {
     case 'store_unavailable': return 'Windows Credential Manager is unavailable.';
     case 'access_denied': return 'Windows denied access to the saved key.';
     case 'rate_limited': return 'The service is rate limited. Try again shortly.';
-    case 'timeout': return 'The connection test timed out.';
+    case 'timeout': return 'The request timed out. Try again.';
     case 'redirect_rejected': return 'The service redirect was rejected.';
     case 'provider_unavailable': return 'The service is unavailable. Check the endpoint and deployment.';
   }
@@ -338,9 +341,10 @@ export function SettingsPanel({
   attempts,
   attemptsLoading,
   attemptsError,
-  activeCall,
   onRefresh,
   onResume,
+  onStartFresh,
+  onPracticeMode,
   onDelete,
 }: SettingsPanelProps) {
   const speechReady = Boolean(desktopApp && speechStatus?.ready);
@@ -373,6 +377,7 @@ export function SettingsPanel({
       <div className="settings-content">
         <div className="settings-heading">
           <h1 id="settings-title">Settings</h1>
+          <span className="settings-version">Version {packageJson.version}</span>
           <p>Set up your next interview and manage the ones you save.</p>
         </div>
 
@@ -605,26 +610,27 @@ export function SettingsPanel({
                 >
                   <div className="connection-row-heading">
                     <div>
-                      <h3>Decision-1 coverage</h3>
-                      <p>When enabled, Decision classifies the criteria in each submitted answer.</p>
+                      <h3>Decision-1</h3>
+                      <p>Save a key to use Decision-1 during practice.</p>
                     </div>
                   </div>
                   <label>SystemOne endpoint<input value={providerSettings.decisionEndpoint} onChange={(event) => updateProvider('decisionEndpoint', event.target.value)} autoComplete="url" /></label>
                   <label>Decision deployment<input value={providerSettings.decisionDeployment} onChange={(event) => updateProvider('decisionDeployment', event.target.value)} /></label>
                   <div className="settings-row settings-row--decision-coverage">
                     <div>
-                      <h4>Assess submitted answers</h4>
-                      <p>Each new interview keeps this choice. Coach assessment remains the fallback.</p>
+                      <h4>Quality checks and answer coverage</h4>
+                      <p>Decision-1 checks questions, coaching, and submitted answers. Each new interview keeps this choice.</p>
                     </div>
                     <button
                       className="settings-switch"
                       type="button"
                       role="switch"
                       aria-checked={providerSettings.decisionCoverageEnabled}
-                      aria-label="Assess submitted answers with Decision-1"
+                      aria-label="Use Decision-1 during practice"
                       onClick={() => onProviderSettingsChange({
                         ...providerSettings,
                         decisionCoverageEnabled: !providerSettings.decisionCoverageEnabled,
+                        decisionEnabledDefaultV2: true,
                       })}
                     >
                       <span>{providerSettings.decisionCoverageEnabled ? 'On' : 'Off'}</span>
@@ -724,10 +730,21 @@ export function SettingsPanel({
                       <span aria-hidden="true"> · </span>
                       {attempt.packet.map(({ name }) => name).join(', ') || 'No interview packet'}
                     </span>
+                    <PracticeModeLaunch
+                      session={attempt}
+                      className="saved-attempt-modes"
+                      buttonClassName="secondary-button"
+                      onLaunch={(launch) => onPracticeMode(attempt, launch)}
+                    />
                   </div>
                   <div className="saved-attempt-actions">
-                    <button className="secondary-button" type="button" disabled={activeCall} onClick={() => onResume(attempt)}>
-                      Resume
+                    {!attempt.completed && (
+                      <button className="secondary-button" type="button" onClick={() => onResume(attempt)}>
+                        Resume
+                      </button>
+                    )}
+                    <button className="secondary-button" type="button" onClick={() => onStartFresh(attempt)}>
+                      Start fresh
                     </button>
                     <button className="delete-attempt" type="button" onClick={() => onDelete(attempt)}>
                       Delete

@@ -353,6 +353,31 @@ describe('activity trace', () => {
     expect(markup).not.toContain('private network response');
   });
 
+  it('deduplicates typed search configuration warnings', () => {
+    const cause = {
+      kind: 'configuration' as const,
+      code: 'request_rejected',
+      httpStatus: 400,
+      providerCode: 'unsupported_parameter',
+      retryable: false,
+    };
+    const markup = renderToStaticMarkup(
+      <ActivityTrace steps={[0, 1].map((index) => activity('failed', {
+        id: `scope-1:${index}`,
+        seq: index,
+        category: 'tool',
+        name: 'web-search',
+        meta: {
+          toolName: 'web_search',
+          failureReason: 'HTTP 400',
+          failureCause: cause,
+        },
+      }))} />,
+    );
+    expect(markup.match(/class="activity-trace__tool-failure"/g)).toHaveLength(1);
+    expect(markup).toContain('1 failed');
+  });
+
   it('uses the required icons and labels for skills, file reads, searches, and decider', () => {
     const steps: ActivityStep[] = [
       activity('completed', {

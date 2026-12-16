@@ -245,6 +245,34 @@ describe('desktop IPC contracts', () => {
     expect(() => assertPrepareReply({ ...prepared, questions: [] }, request)).toThrow();
   });
 
+  it('accepts short source labels only for sources the role brief cites', () => {
+    const roleBrief = {
+      ...prepared.roleBrief,
+      employerClaims: [{ id: 'signal', sourceId: 'guide', text: 'Show options.', quote: 'Show options.' }],
+    };
+    const cited = { ...prepared, roleBrief };
+    const restore = {
+      bundleRevision: prepared.bundleRevision,
+      evidenceRevision: prepared.evidenceRevision,
+      rubricVersion: prepared.rubricVersion,
+      questions: prepared.questions,
+      answeredTurns: [],
+      nextQuestionIndex: 0,
+      roleBrief,
+      sourceCount: 1,
+      sourceStatus: 'grounded',
+      warnings: [],
+    } as const;
+    expect(() => assertPrepareReply({ ...cited, sourceLabels: { guide: 'example.com/guide' } }, request))
+      .not.toThrow();
+    expect(() => assertPrepareRequest({ ...request, restore: { ...restore, sourceLabels: { guide: 'Guide' } } }))
+      .not.toThrow();
+    for (const sourceLabels of [{ other: 'Guide' }, { guide: '' }, { guide: 'x'.repeat(121) }, { guide: 1 }]) {
+      expect(() => assertPrepareReply({ ...cited, sourceLabels }, request)).toThrow();
+      expect(() => assertPrepareRequest({ ...request, restore: { ...restore, sourceLabels } })).toThrow();
+    }
+  });
+
   it('binds prefetch and cancellation responses to interview revision and sequence', () => {
     const identity = {
       interviewId: request.interviewId,
@@ -283,7 +311,7 @@ describe('desktop IPC contracts', () => {
 
   it('requires the full operation map and validates probe response identity', () => {
     const operations = {
-      research: { agent: 'interviewer', deadlineMs: 150_000 },
+      research: { agent: 'interviewer', deadlineMs: 600_000 },
       prepare: { agent: 'interviewer', deadlineMs: 30_000 },
       proposeProbe: { agent: 'interviewer', deadlineMs: 20_000 },
       observe: { agent: 'coach', deadlineMs: 30_000 },
@@ -301,6 +329,13 @@ describe('desktop IPC contracts', () => {
       revision: 'a'.repeat(64),
       message: 'Editable agent profiles are ready.',
       operations: { ...operations, proposeProbe: { agent: 'coach', deadlineMs: 20_000 } },
+      backend: 'fixture',
+    })).toThrow();
+    expect(() => assertAgentStatusReply({
+      ready: true,
+      revision: 'a'.repeat(64),
+      message: 'Editable agent profiles are ready.',
+      operations: { ...operations, prepare: { agent: 'interviewer', deadlineMs: 600_000 } },
       backend: 'fixture',
     })).toThrow();
 
@@ -417,7 +452,7 @@ describe('desktop IPC contracts', () => {
       evidenceRevision: turn.evidenceRevision,
       rubricVersion: turn.rubricVersion,
       status: 'ready',
-      feedback: { strength: 'You named the result.', improvement: null },
+      feedback: { strength: 'You named the result.', improvement: null, missedOpportunities: [] },
     } as const;
     expect(() => assertCoachFeedbackReply(feedback, turn)).not.toThrow();
     expect(() => assertCoachFeedbackReply({ ...feedback, status: 'unavailable', feedback: null }, turn)).not.toThrow();
@@ -431,13 +466,37 @@ describe('desktop IPC contracts', () => {
     }, turn)).toThrow();
     expect(() => assertCoachFeedbackReply({
       ...feedback,
-      feedback: { strength: null, improvement: null },
+      feedback: { strength: null, improvement: null, missedOpportunities: [] },
     }, turn)).toThrow();
     expect(() => assertCoachFeedbackReply({
       ...feedback,
-      feedback: { strength: '   ', improvement: 'Add a number.' },
+      feedback: { strength: '   ', improvement: 'Add a number.', missedOpportunities: [] },
     }, turn)).toThrow();
     expect(() => assertCoachFeedbackReply({ ...feedback, status: 'unavailable' }, turn)).toThrow();
+    const grounded = {
+      ...feedback,
+      feedback: {
+        ...feedback.feedback,
+        missedOpportunities: [{ anchorId: anchor.id, text: 'Name the metric.', claimId: 'c1', source: 'example.com/guide' }],
+        answerStructure: [{ anchorId: anchor.id, text: 'Lead with the result.' }],
+        rewrite: {
+          text: 'The result was measurable: [add the metric].',
+          evidenceSpans: [{ start: 0, end: 14, quote: 'The result was' }],
+        },
+      },
+    };
+    expect(() => assertCoachFeedbackReply(grounded, turn)).not.toThrow();
+    expect(() => assertCoachFeedbackReply({
+      ...grounded,
+      feedback: {
+        ...grounded.feedback,
+        rewrite: { ...grounded.feedback.rewrite, evidenceSpans: [{ start: 0, end: 14, quote: 'The outcome was' }] },
+      },
+    }, turn)).toThrow();
+    expect(() => assertCoachFeedbackReply({
+      ...grounded,
+      feedback: { ...grounded.feedback, answerStructure: [{ anchorId: 'other', text: 'Lead with the result.' }] },
+    }, turn)).toThrow();
   });
 
   it('validates speech configuration and bounded synthesis payloads', () => {

@@ -27,6 +27,16 @@ describe('activity recorder', () => {
     expect(recorder.snapshot().map(({ status }) => status)).toEqual(['completed', 'completed']);
   });
 
+  it('sends each step to subscribers until they unsubscribe', () => {
+    const recorder = createActivityRecorder(target);
+    const seen: string[] = [];
+    const unsubscribe = recorder.subscribe!((step) => seen.push(step.status));
+    const handle = recorder.start('skill', 'interviewer/research');
+    unsubscribe();
+    handle.complete();
+    expect(seen).toEqual(['running']);
+  });
+
   it('records safe output counts and a terminal error while preserving the rejection', async () => {
     const emitted = vi.fn();
     const recorder = createActivityRecorder({ kind: 'prepare', interviewId: 'interview-2' }, emitted);

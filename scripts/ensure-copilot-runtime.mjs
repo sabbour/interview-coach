@@ -1,95 +1,63 @@
-import { execFileSync } from 'node:child_process';
-import { access, cp, mkdir, readFile, rm } from 'node:fs/promises';
-import { createRequire } from 'node:module';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import AdmZip from 'adm-zip';
 
-const require = createRequire(import.meta.url);
+const version = 'v1.0.125-5';
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const targetIndex = process.argv.indexOf('--target');
-const target = targetIndex >= 0 ? process.argv[targetIndex + 1] : null;
-const targets = new Set(['win32-arm64', 'win32-x64']);
+// Archive digests are from SHA256SUMS.txt on the pinned GitHub release.
+const releases = {
+  'win32-arm64': {
+    archive: 'c5cf3578e681f9cba570e96771b50197fb3bc3ce188d9c734d6c5abde634d5cd',
+    executable: 'ea1a8f33017920ddc2dda32ab2325cf9d9033c024cb98e95773c11c82407c41f',
+  },
+  'win32-x64': {
+    archive: 'b611e381b2959f843e0a3c39dd9dff10310bfa89f2946ebd973b0579a96303ed',
+    executable: 'c1554d75ecee9190b59cca9369c47c1f876bfb39a9c6ca458789f4e295b37fc5',
+  },
+};
 
-if (!target || !targets.has(target)) {
-  console.error('Usage: node scripts/ensure-copilot-runtime.mjs --target win32-arm64|win32-x64');
-  process.exit(1);
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+export function extractCopilotExecutable(archive, expected) {
+  if (sha256(archive) !== expected.archive) throw new Error('Copilot CLI archive checksum does not match.');
+  const executable = new AdmZip(archive).readFile('copilot.exe');
+  if (!executable || sha256(executable) !== expected.executable) {
+    throw new Error('Copilot CLI executable checksum does not match.');
+  }
+  return executable;
 }
 
-const packageJson = JSON.parse(await readFile(path.join(projectRoot, 'package.json'), 'utf8'));
-const version = packageJson.dependencies['@github/copilot-sdk'];
-const arch = target.replace('win32-', '');
-const packageName = `@github/copilot-sdk-${target}`;
-const packageRoot = path.join(projectRoot, 'node_modules', '@github', `copilot-sdk-${target}`);
-const wrapperPath = path.join(packageRoot, 'prebuilds', target, 'copilot-runtime.exe');
-const runtimePath = path.join(packageRoot, 'prebuilds', target, 'runtime.node');
-const koffiPackageName = `@koromix/koffi-${target}`;
-const koffiPackageRoot = path.join(projectRoot, 'node_modules', '@koromix', `koffi-${target}`);
-const koffiRuntimePath = path.join(koffiPackageRoot, `win32_${arch}`, 'koffi.node');
+export async function stageCopilotRuntime(target) {
+  if (!Object.hasOwn(releases, target)) throw new Error(`Unsupported Copilot CLI target: ${target}.`);
+  const expected = releases[target];
+  const directory = path.join(projectRoot, 'build', 'copilot-cli', target);
+  const executable = path.join(directory, 'copilot.exe');
+  const cached = await readFile(executable).catch((error) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  if (cached && sha256(cached) === expected.executable) return executable;
 
-async function hasFiles(files) {
+  const url = `https://github.com/github/copilot-cli/releases/download/${version}/copilot-${target}.zip`;
+  const response = await fetch(url, { signal: AbortSignal.timeout(300_000) });
+  if (!response.ok) throw new Error(`Copilot CLI download failed: HTTP ${response.status}.`);
+  const bytes = extractCopilotExecutable(Buffer.from(await response.arrayBuffer()), expected);
+  await mkdir(directory, { recursive: true });
+  const staging = `${executable}.${randomUUID()}.partial`;
   try {
-    await Promise.all(files.map((file) => access(file)));
-    return true;
-  } catch {
-    return false;
+    await writeFile(staging, bytes, { flag: 'wx' });
+    await rename(staging, executable);
+  } finally {
+    await rm(staging, { force: true });
   }
+  return executable;
 }
 
-async function stagePackage(name, packageVersion, destination, requiredFiles) {
-  if (await hasFiles(requiredFiles)) {
-    console.log(`[copilot-sdk] Runtime is ready: ${name}@${packageVersion}.`);
-    return;
-  }
-
-  const packDirectory = path.join(projectRoot, 'build', 'native-packages');
-  await mkdir(packDirectory, { recursive: true });
-  const packArguments = [
-    'pack',
-    `${name}@${packageVersion}`,
-    '--pack-destination',
-    packDirectory,
-    '--json',
-    '--silent',
-  ];
-  const npmCli = process.env.npm_execpath;
-  const options = {
-    cwd: projectRoot,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'inherit'],
-  };
-  const output = npmCli
-    ? execFileSync(process.execPath, [npmCli, ...packArguments], options)
-    : execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', packArguments, {
-      ...options,
-      shell: process.platform === 'win32',
-    });
-  const [packed] = JSON.parse(output);
-  if (!packed?.filename) throw new Error(`npm did not return an archive for ${name}.`);
-
-  const archivePath = path.join(packDirectory, packed.filename);
-  const extractionRoot = path.join(packDirectory, name.replaceAll('/', '-').replaceAll('@', ''));
-  await rm(extractionRoot, { recursive: true, force: true });
-  await mkdir(extractionRoot, { recursive: true });
-  const { x } = require('tar');
-  await x({ file: archivePath, cwd: extractionRoot, strip: 1 });
-  await rm(destination, { recursive: true, force: true });
-  await mkdir(path.dirname(destination), { recursive: true });
-  await cp(extractionRoot, destination, { recursive: true });
-  await rm(archivePath, { force: true });
-  await rm(extractionRoot, { recursive: true, force: true });
-
-  if (!await hasFiles(requiredFiles)) {
-    throw new Error(`${name} was staged without the required Windows runtime files.`);
-  }
-
-  console.log(`[copilot-sdk] Staged cross-architecture runtime: ${name}@${packageVersion}.`);
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const targetIndex = process.argv.indexOf('--target');
+  const target = targetIndex < 0 ? `${process.platform}-${process.arch}` : process.argv[targetIndex + 1];
+  const executable = await stageCopilotRuntime(target);
+  console.log(`Copilot CLI ${version}: ${executable}`);
 }
-
-await stagePackage(packageName, version, packageRoot, [wrapperPath, runtimePath]);
-const koffiPackageJson = JSON.parse(await readFile(path.join(projectRoot, 'node_modules', 'koffi', 'package.json'), 'utf8'));
-await stagePackage(
-  koffiPackageName,
-  koffiPackageJson.optionalDependencies[koffiPackageName],
-  koffiPackageRoot,
-  [koffiRuntimePath],
-);

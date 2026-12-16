@@ -2,6 +2,7 @@ import { resolveJsonSchema, validateJsonValue } from "./schema.ts";
 import {
   DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION,
   MAX_FOLLOW_UPS_PER_QUESTION,
+  packetFieldMatches,
 } from "./types.ts";
 import type {
   AgentAdapters,
@@ -16,6 +17,7 @@ import type {
   Assessment,
   CoachingReview,
   CoachReviewInput,
+  CoachingContext,
   InterviewAgent,
   Observation,
   ObservationProvenance,
@@ -32,17 +34,27 @@ import type {
   ResearchInput,
   ResearchResult,
   RoleBrief,
+  ResponsesRequest,
   RubricAnchor,
   SourceExcerpt,
   SubmittedTurn,
 } from "./types.ts";
+import {
+  spokenVoice,
+  spokenCorrectionIssue,
+  spokenOutputIssue,
+} from "./spoken-output.ts";
+import { questionDiversityIssue } from "./question-diversity.ts";
 
 const MAX_LINKS = 10;
 export const MAX_TOTAL_CHARACTERS = 24_000;
 export const MAX_EXCERPT_CHARACTERS = 12_000;
+const MAX_CANDIDATE_CHARACTERS = 10 * 250_000;
 const MAX_QUESTIONS = 20;
 const MAX_MODEL_INPUT_CHARACTERS = 60_000;
 const MAX_MODEL_OUTPUT_CHARACTERS = 100_000;
+const PREPARE_CLAIM_GROUPS = ["employerClaims", "frameworkClaims", "suppliedClaims"] as const;
+const MIN_PREPARE_QUOTE_CHARACTERS = 160;
 
 function normalizedQuestionText(text: string) {
   return text.trim().replace(/\s+/g, " ").toLocaleLowerCase("en-US");
@@ -94,7 +106,11 @@ interface NormalizedResearchInput {
   privateExcerpts: PrivateExcerpt[];
 }
 
-export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): InterviewAgent {
+export function createAgent(
+  adapters: AgentAdapters,
+  bundle: AgentBundle,
+  outputCorrection?: ResponsesRequest["outputCorrection"],
+): InterviewAgent {
   const interviewer = {
     research: (input: ResearchInput) => research(input),
     prepare: (input: QuestionPreparationInput) => prepareQuestions(input),
@@ -106,7 +122,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     ) => proposeProbe(turn, allowedAnchorIds, policy, answerHistory),
   };
   const coach = {
-    observe: (turn: SubmittedTurn, answerHistory?: AnswerHistoryContext) => observe(turn, answerHistory),
+    observe,
     review: (input: CoachReviewInput) => review(input),
   };
 
@@ -124,7 +140,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
 
     const privateExcerpts = normalized.value.privateExcerpts;
     const privateCharacters = privateExcerpts.reduce((total, excerpt) => total + excerpt.text.length, 0);
-    if (privateCharacters > MAX_TOTAL_CHARACTERS) {
+    if (privateCharacters > MAX_CANDIDATE_CHARACTERS) {
       return failure("invalid_input", "Candidate excerpts exceed the research text limit.");
     }
     const candidateSources = await Promise.all(
@@ -134,6 +150,8 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
         locator: excerpt.locator,
         text: excerpt.text,
         contentHash: await sha256(excerpt.text),
+        ...(excerpt.extractionStatus ? { extractionStatus: excerpt.extractionStatus } : {}),
+        ...(excerpt.extractionReason ? { extractionReason: excerpt.extractionReason } : {}),
       })),
     );
     const candidateIds = new Set<string>();
@@ -207,7 +225,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
         }
         const outputIssue = validateJsonValue(parsedValue, outputSchema);
         if (outputIssue) return failure("invalid_output", outputIssue);
-        const publicSources = await acceptToolSources(reply.sources, MAX_TOTAL_CHARACTERS - privateCharacters, candidateIds);
+        const publicSources = await acceptToolSources(reply.sources, MAX_TOTAL_CHARACTERS, candidateIds);
         const evidence = [
           ...publicSources,
           ...candidateSources.map((source) => ({
@@ -328,17 +346,30 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       bundleRevision: bundle.revision,
       evidenceRevision: input.evidenceRevision,
     };
-    const modelInput = {
+    let modelInput = {
       role: input.role,
+      ...(input.company?.trim() && bundle.schemas["prepare.input"].properties?.company
+        ? { company: input.company.trim() }
+        : {}),
       interviewType: input.interviewType ?? null,
       level: input.level ?? null,
       questionCount: input.questionCount,
+      ...(input.mode && bundle.schemas["prepare.input"].properties?.mode ? { mode: input.mode } : {}),
       evidenceRevision: input.evidenceRevision,
       brief: input.brief,
       ...(previousQuestions.length > 0
         ? { previousQuestions: previousQuestions.map(({ id, text }) => ({ id, text })) }
         : {}),
     };
+    try {
+      modelInput = JSON.parse(JSON.stringify(modelInput)) as typeof modelInput;
+    } catch {
+      return failure("invalid_input", "Model input must contain bounded JSON data.");
+    }
+    // Validate before compaction so dropping claims cannot hide invalid input.
+    const inputIssue = validateJsonValue(modelInput, bundle.schemas[bundle.manifest.operations.prepare.inputSchema]);
+    if (inputIssue) return failure("invalid_input", inputIssue);
+    boundPreparationBrief(modelInput);
     const model = await callModel("prepare", modelInput, correlation);
     if (!model.ok) return model;
 
@@ -347,12 +378,8 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     if (!Array.isArray(questions) || questions.length !== input.questionCount) {
       return failure("invalid_output", "The question count does not match the requested plan.");
     }
-    const claimIds = new Set([
-      ...input.brief.employerClaims.map((claim) => claim.id),
-      ...(input.brief.frameworkClaims ?? []).map((claim) => claim.id),
-      ...input.brief.suppliedClaims.map((claim) => claim.id),
-    ]);
-    const competencies = new Set(input.brief.competencies.map((item) => item.name));
+    const claimIds = new Set(PREPARE_CLAIM_GROUPS.flatMap((key) => modelInput.brief[key]?.map(({ id }) => id) ?? []));
+    const competencies = new Set(modelInput.brief.competencies.map((item) => item.name));
     const questionIds = new Set<string>();
     const questionTexts = new Set<string>();
     const anchorIds = new Set<string>();
@@ -473,7 +500,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     const model = await callModel(
       "proposeProbe",
       {
-        turn: snapshot.value,
+        turn: turnForSchema(snapshot.value, inputSchema),
         allowedAnchorIds: allowed,
         ...(Object.hasOwn(inputProperties, "followUpPolicy")
           ? { followUpPolicy: policy }
@@ -509,6 +536,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
   async function observe(
     submittedTurn: SubmittedTurn,
     suppliedAnswerHistory?: AnswerHistoryContext,
+    coachingContext?: CoachingContext,
   ): Promise<AgentOutcome<ObserveResult>> {
     const snapshot = snapshotTurn(submittedTurn, bundle.revision);
     if (!snapshot.ok) return snapshot;
@@ -517,13 +545,21 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     if (!answerHistory.ok) return answerHistory;
     const inputSchema = bundle.schemas[bundle.manifest.operations.observe.inputSchema];
     const inputProperties = asRecord(asRecord(inputSchema)?.properties) ?? {};
+    const outputSchema = bundle.schemas[bundle.manifest.operations.observe.outputSchema];
+    const outputProperties = asRecord(asRecord(outputSchema)?.properties) ?? {};
+    const feedbackProperties = asRecord(asRecord(outputProperties.feedback)?.properties) ?? {};
+    const supportsMissedOpportunities = Object.hasOwn(
+      feedbackProperties,
+      "missedOpportunities",
+    );
     const model = await callModel(
       "observe",
       {
-        turn,
+        turn: turnForSchema(turn, inputSchema),
         ...(Object.hasOwn(inputProperties, "answerHistory")
           ? { answerHistory: answerHistory.value }
           : {}),
+        ...(coachingContext && Object.hasOwn(inputProperties, "coachingContext") ? { coachingContext } : {}),
       },
       turnCorrelation("observe", turn),
     );
@@ -577,11 +613,55 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
         provenance,
       });
     }
+    const missedOpportunitiesValue = feedbackValue.missedOpportunities ?? (
+      supportsMissedOpportunities ? undefined : []
+    );
+    if (!Array.isArray(missedOpportunitiesValue)
+      || (supportsMissedOpportunities && !Object.hasOwn(
+        feedbackValue,
+        "missedOpportunities",
+      ))) {
+      return failure("invalid_output", "Coach missed opportunities are malformed.");
+    }
+    const availableClaims = new Set([
+      ...(coachingContext?.employerClaims ?? []),
+      ...(coachingContext?.frameworkClaims ?? []),
+      ...(coachingContext?.stagePrepClaims ?? []),
+    ].map(({ id }) => id));
+    const ratings = new Map(observations.map(({ anchorId, rating }) => [anchorId, rating]));
+    const missedOpportunities: NonNullable<
+      ObserveResult["feedback"]["missedOpportunities"]
+    > = [];
+    const opportunityAnchors = new Set<string>();
+    for (const item of missedOpportunitiesValue) {
+      const opportunity = asRecord(item);
+      if (!opportunity
+        || typeof opportunity.anchorId !== "string"
+        || opportunityAnchors.has(opportunity.anchorId)
+        || !["missing", "partial"].includes(String(ratings.get(opportunity.anchorId)))
+        || typeof opportunity.text !== "string"
+        || !opportunity.text.trim()
+        || (opportunity.claimId !== undefined
+          && (typeof opportunity.claimId !== "string" || !availableClaims.has(opportunity.claimId)))) {
+        return failure("invalid_output", "Coach missed opportunities must cite a missing or partial anchor and supplied claim.");
+      }
+      opportunityAnchors.add(opportunity.anchorId);
+      missedOpportunities.push({
+        anchorId: opportunity.anchorId,
+        text: opportunity.text.trim(),
+        ...(opportunity.claimId ? { claimId: opportunity.claimId } : {}),
+      });
+    }
+    const answerStructure = normalizeAnswerStructure(feedbackValue.answerStructure, expected);
+    const rewrite = groundedAnswerRewrite(feedbackValue.rewrite, turn.committedAnswer.text, observations);
     const result = {
       observations,
       feedback: {
         strength: feedbackValue.strength as string | null,
         improvement: feedbackValue.improvement as string | null,
+        missedOpportunities,
+        answerStructure,
+        rewrite,
       },
     };
     return success(result, model.value.metadata, model.value.warnings);
@@ -635,18 +715,32 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       evidenceRevision: input.evidenceRevision,
       rubricVersion: input.rubricVersion,
     };
+    const inputSchema = bundle.schemas[bundle.manifest.operations.review.inputSchema];
+    const inputProperties = asRecord(inputSchema.properties) ?? {};
     const model = await callModel("review", {
       interviewId: input.interviewId,
       evidenceRevision: input.evidenceRevision,
       bundleRevision: input.bundleRevision,
       rubricVersion: input.rubricVersion,
       observations: input.observations,
+      ...(input.committedAnswers && Object.hasOwn(inputProperties, "committedAnswers")
+        ? { committedAnswers: input.committedAnswers }
+        : {}),
+      ...(input.coachingContext && Object.hasOwn(inputProperties, "coachingContext")
+        ? { coachingContext: input.coachingContext } : {}),
     }, correlation);
     if (!model.ok) return model;
 
     const output = asRecord(model.value.value);
     if (!output) return failure("invalid_output", "Review output is malformed.");
-    const reviewValue = output as unknown as CoachingReview;
+    const reviewValue = {
+      ...(output as unknown as CoachingReview),
+      rewrites: Array.isArray(output.rewrites) ? output.rewrites : [],
+    } as CoachingReview;
+    const observationsById = new Map(input.observations.map((observation) =>
+      [observation.id, observation]));
+    const answersById = new Map((input.committedAnswers ?? []).map((answer) =>
+      [answer.turnId, answer]));
     for (const category of [reviewValue.keep, reviewValue.change, reviewValue.exercise]) {
       for (const point of category) {
         if (!Array.isArray(point.observationIds) || point.observationIds.length === 0) {
@@ -666,6 +760,25 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
           return failure("invalid_output", "Final review must not fabricate an interview answer.");
         }
       }
+      for (const rewrite of reviewValue.rewrites ?? []) {
+        const answer = answersById.get(rewrite.answerId);
+        const citedObservations = rewrite.observationIds.map((id) => observationsById.get(id));
+        if (!answer || answer.question.id !== rewrite.questionId
+          || rewrite.observationIds.length === 0
+          || citedObservations.some((observation) =>
+            !observation
+            || observation.answerId !== answer.turnId
+            || observation.questionId !== answer.question.id
+            || observation.provenance.answerVersion !== answer.committedAnswer.version)
+          || /\b(?:hire|hiring|reject(?:ed)? this candidate|recommend(?:ation)? to hire)\b/i.test(rewrite.text)
+          || rewrite.evidenceSpans.length === 0
+          || rewrite.evidenceSpans.some(({ start, end, quote }) =>
+            start < 0 || end <= start
+            || end > answer.committedAnswer.text.length
+            || answer.committedAnswer.text.slice(start, end) !== quote)) {
+          return failure("invalid_output", "A model rewrite must cite one current committed answer exactly.");
+        }
+      }
     }
     return success(reviewValue, model.value.metadata, model.value.warnings);
   }
@@ -678,11 +791,12 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       requestId: `${input.requestId ?? "prepare"}:questions`,
       evidenceRevision: researchResult.value.evidence.revision,
       role: input.publicContext.role,
-      interviewType: input.interviewType ?? null,
-      level: input.level ?? null,
+      company: input.publicContext.company,
+      interviewType: input.interviewType ?? researchResult.value.brief.stage ?? null,
+      level: input.level ?? researchResult.value.brief.seniority,
       questionCount: input.questionCount ?? 5,
       brief: researchResult.value.brief,
-        previousQuestions: [],
+      previousQuestions: [],
     });
     if (!prepared.ok) return prepared;
     return success(
@@ -711,7 +825,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
         ?? DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION,
     });
     if (!probe.ok) return probe;
-    const coached = await observe(turn.value);
+    const coached = await observe(turn.value, undefined, input.coachingContext);
     if (!coached.ok) return coached;
     return success(
       {
@@ -730,6 +844,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
   async function legacyReview(input: {
     evidenceRevision: string;
     observations: readonly Observation[];
+    coachingContext?: CoachingContext;
   }): Promise<AgentOutcome<CoachingReview>> {
     const first = input?.observations?.[0];
     if (!first?.provenance) {
@@ -742,6 +857,7 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
       evidenceRevision: input.evidenceRevision,
       rubricVersion: first.provenance.rubricVersion,
       observations: input.observations,
+      coachingContext: input.coachingContext,
     });
   }
 
@@ -796,59 +912,83 @@ export function createAgent(adapters: AgentAdapters, bundle: AgentBundle): Inter
     };
 
     try {
-      const reply = await adapters.responses.create({
-        operation,
-        roleId: role.id,
-        roleVersion: role.roleVersion,
-        skillId: skill.id,
-        skillVersion: skill.skillVersion,
-        promptVersion,
-        schemaVersion,
-        bundleVersion: bundle.bundleVersion,
-        bundleRevision: bundle.revision,
-        correlation,
-        instructions: `${role.instructions}\n\n${skill.instructions}`,
-        input: serializedInput,
-        text: {
-          format: {
-            type: "json_schema",
-            name: operation,
-            strict: true,
-            schema: resolveJsonSchema(outputSchema),
+      let styleCorrection = "";
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const reply = await adapters.responses.create({
+          operation,
+          roleId: role.id,
+          roleVersion: role.roleVersion,
+          skillId: skill.id,
+          skillVersion: skill.skillVersion,
+          promptVersion,
+          schemaVersion,
+          bundleVersion: bundle.bundleVersion,
+          bundleRevision: bundle.revision,
+          correlation,
+          instructions: [
+            role.instructions,
+            skill.instructions,
+            spokenVoice(operation),
+            outputCorrection?.qualityInstructions,
+            styleCorrection,
+          ].filter(Boolean).join("\n\n"),
+          input: serializedInput,
+          text: {
+            format: {
+              type: "json_schema",
+              name: operation,
+              strict: true,
+              schema: resolveJsonSchema(outputSchema),
+            },
           },
-        },
-        maxOutputTokens: OUTPUT_LIMITS[operation],
-        store: false,
-      });
-      if (
-        typeof reply?.providerVersion !== "string" ||
-        !reply.providerVersion.trim()
-      ) {
-        return failure("provider_unavailable", "The Responses adapter omitted its provider version.", true);
+          maxOutputTokens: OUTPUT_LIMITS[operation],
+          store: false,
+          ...(outputCorrection ? { outputCorrection } : {}),
+        });
+        if (
+          typeof reply?.providerVersion !== "string" ||
+          !reply.providerVersion.trim()
+        ) {
+          return failure("provider_unavailable", "The Responses adapter omitted its provider version.", true);
+        }
+        if (
+          typeof reply.outputText !== "string" ||
+          reply.outputText.length > MAX_MODEL_OUTPUT_CHARACTERS
+        ) {
+          return failure("invalid_output", "Responses output exceeds the result size limit.");
+        }
+        let value: unknown;
+        try {
+          value = JSON.parse(reply.outputText);
+        } catch {
+          return failure("invalid_output", "The model returned malformed JSON.");
+        }
+        const outputIssue = validateJsonValue(value, outputSchema);
+        if (outputIssue) return failure("invalid_output", outputIssue);
+        const brief = operation === "prepare" ? asRecord(asRecord(input)?.brief) : null;
+        const spokenIssue = spokenOutputIssue(operation, value, schemaVersion,
+          brief?.suppliedClaims as RoleBrief["suppliedClaims"] | undefined);
+        const diversityIssue = spokenIssue ? null : questionDiversityIssue(operation, value, inputSnapshot);
+        const styleIssue = spokenIssue ?? diversityIssue;
+        if (styleIssue && attempt === 0 && !outputCorrection?.styleUsed && !outputCorrection?.qualityInstructions) {
+          if (outputCorrection) outputCorrection.styleUsed = true;
+          styleCorrection = spokenCorrectionIssue(operation, styleIssue);
+          continue;
+        }
+        // A follow-up that still reuses an opening is dropped, like any repeated probe.
+        if (diversityIssue && operation === "proposeProbe") value = { ...asRecord(value), followUp: null };
+        else if (styleIssue) return failure("invalid_output", styleIssue);
+        return success(
+          {
+            value,
+            metadata: { ...metadata, providerVersions: [reply.providerVersion] },
+            warnings: [],
+          },
+          { ...metadata, providerVersions: [reply.providerVersion] },
+          [],
+        );
       }
-      if (
-        typeof reply.outputText !== "string" ||
-        reply.outputText.length > MAX_MODEL_OUTPUT_CHARACTERS
-      ) {
-        return failure("invalid_output", "Responses output exceeds the result size limit.");
-      }
-      let value: unknown;
-      try {
-        value = JSON.parse(reply.outputText);
-      } catch {
-        return failure("invalid_output", "The model returned malformed JSON.");
-      }
-      const outputIssue = validateJsonValue(value, outputSchema);
-      if (outputIssue) return failure("invalid_output", outputIssue);
-      return success(
-        {
-          value,
-          metadata: { ...metadata, providerVersions: [reply.providerVersion] },
-          warnings: [],
-        },
-        { ...metadata, providerVersions: [reply.providerVersion] },
-        [],
-      );
+      return failure("invalid_output", "The model returned invalid spoken output.");
     } catch (error) {
       if (error instanceof AgentAdapterError) {
         return failure(error.code, error.message, error.retryable);
@@ -947,7 +1087,7 @@ function normalizeResearchInput(
       excerpt.label.length > 300 ||
       excerpt.locator.length > 300 ||
       typeof excerpt.text !== "string" ||
-      excerpt.text.length > MAX_EXCERPT_CHARACTERS
+      excerpt.text.length > 250_000
     ) {
       return undefined;
     }
@@ -956,6 +1096,9 @@ function normalizeResearchInput(
       label: excerpt.label,
       locator: excerpt.locator,
       text: excerpt.text,
+      ...(excerpt.contentHash ? { contentHash: excerpt.contentHash } : {}),
+      ...(excerpt.extractionStatus ? { extractionStatus: excerpt.extractionStatus } : {}),
+      ...(excerpt.extractionReason ? { extractionReason: excerpt.extractionReason } : {}),
     };
   });
   if (privateExcerpts.some((excerpt) => !excerpt)) {
@@ -1014,6 +1157,8 @@ async function acceptToolSources(
       locator: url,
       text,
       contentHash: await sha256(text),
+      ...(source.partial === true ? { partial: true as const } : {}),
+      ...(source.partialReason === "deadline" ? { partialReason: "deadline" as const } : {}),
     });
   }
   return result;
@@ -1038,6 +1183,9 @@ function validateResearchBrief(
     return invalidOutput("Research claim IDs must be unique.");
   }
   const competencies = output.competencies as RoleBrief["competencies"];
+  const experienceIds = new Set(suppliedClaims
+    .filter(({ packetKind }) => packetKind === "candidate_experience")
+    .map(({ id }) => id));
   if (
     competencies.some(
       (competency) =>
@@ -1045,6 +1193,9 @@ function validateResearchBrief(
     )
   ) {
     return invalidOutput("A competency cites an unknown claim.");
+  }
+  if (competencies.some(({ claimIds }) => claimIds.some((id) => experienceIds.has(id)))) {
+    return invalidOutput("A competency cites a candidate project. Use evidence about the stage or role.");
   }
   const status =
     claims.length > 0
@@ -1060,6 +1211,7 @@ function validateResearchBrief(
     value: {
       roleScope: output.roleScope as string,
       seniority: output.seniority as string,
+      ...(typeof output.stage === "string" ? { stage: output.stage } : {}),
       competencies,
       employerClaims,
       ...(output.frameworkClaims !== undefined ? { frameworkClaims } : {}),
@@ -1140,7 +1292,9 @@ function validateClaims(
       typeof claim.id !== "string" ||
       claimIds.has(claim.id) ||
       typeof claim.sourceId !== "string" ||
-      typeof claim.quote !== "string"
+      typeof claim.quote !== "string" ||
+      ((claim.packetKind !== undefined || claim.packetField !== undefined)
+        && (requiredKind !== "candidate_material" || !packetFieldMatches(claim.packetKind, claim.packetField)))
     ) {
       return undefined;
     }
@@ -1154,8 +1308,14 @@ function validateClaims(
     }
     claimIds.add(claim.id);
     result.push({
-      ...(claim as unknown as RoleBrief["employerClaims"][number]),
+      id: claim.id,
+      text: String(claim.text),
+      sourceId: claim.sourceId,
       quote: canonicalQuote,
+      ...(claim.packetKind !== undefined ? {
+        packetKind: claim.packetKind as RoleBrief["suppliedClaims"][number]["packetKind"],
+        packetField: claim.packetField as RoleBrief["suppliedClaims"][number]["packetField"],
+      } : {}),
     });
   }
   return result;
@@ -1183,6 +1343,65 @@ function validateBriefShape(brief: RoleBrief): string | undefined {
   return undefined;
 }
 
+function boundPreparationBrief(input: { brief: RoleBrief }): void {
+  const { brief } = input;
+  const original = { ...brief };
+  const cited = new Set(brief.competencies.flatMap(({ claimIds }) => claimIds));
+  const claims = PREPARE_CLAIM_GROUPS.flatMap((key) => (brief[key] ?? []).map((claim) => ({ key, claim })));
+  const priority = ({ key, claim }: (typeof claims)[number]) => {
+    if (cited.has(claim.id)) return 0;
+    if (key !== "suppliedClaims" || claim.packetKind === "target_role"
+      || (claim.packetKind === "stage_prep"
+        && (claim.packetField === "answer_method" || claim.packetField === "evaluation_signal" || claim.packetField === "trap"))) return 1;
+    return 2;
+  };
+  const seen = new Map<string, string>();
+  const aliases = new Map<string, string>();
+  const lowestFirst = claims.sort((a, b) => priority(a) - priority(b)).filter(({ claim }) => {
+    const pair = JSON.stringify([claim.sourceId, claim.quote]);
+    const kept = seen.get(pair);
+    if (kept !== undefined) {
+      aliases.set(claim.id, kept);
+      return false;
+    }
+    seen.set(pair, claim.id);
+    return true;
+  }).reverse();
+  const omitted = new Set(aliases.keys());
+  const refreshBrief = () => {
+    for (const key of PREPARE_CLAIM_GROUPS) {
+      if (original[key]) brief[key] = original[key].filter(({ id }) => !omitted.has(id));
+    }
+    brief.competencies = original.competencies.map((competency) => ({
+      ...competency,
+      claimIds: [...new Set(competency.claimIds.map((id) => aliases.get(id) ?? id))]
+        .filter((id) => !omitted.has(id)),
+    }));
+    if (omitted.size === claims.length) {
+      brief.sourceStatus = brief.generalSuggestions.length ? "general_only" : "missing_sources";
+    }
+  };
+  if (omitted.size) refreshBrief();
+
+  let excess = JSON.stringify(input).length - MAX_MODEL_INPUT_CHARACTERS;
+  for (const { claim } of lowestFirst) {
+    if (excess <= 0) return;
+    if (claim.quote.length <= MIN_PREPARE_QUOTE_CHARACTERS) continue;
+    const quote = claim.quote.slice(0, Math.max(MIN_PREPARE_QUOTE_CHARACTERS, claim.quote.length - excess))
+      .replace(/[\uD800-\uDBFF]$/, "").trimEnd();
+    if (!quote) continue;
+    excess += JSON.stringify(quote).length - JSON.stringify(claim.quote).length;
+    claim.quote = quote;
+  }
+  for (const { claim } of lowestFirst) {
+    if (excess <= 0) return;
+    omitted.add(claim.id);
+    refreshBrief();
+    // ponytail: remeasure after each drop; track field sizes if claim limits grow.
+    excess = JSON.stringify(input).length - MAX_MODEL_INPUT_CHARACTERS;
+  }
+}
+
 function snapshotTurn(
   turn: SubmittedTurn,
   expectedBundleRevision: string,
@@ -1192,6 +1411,7 @@ function snapshotTurn(
   if (!turn || typeof turn !== "object") {
     return { ok: false, error: issue("invalid_input", "A submitted turn is required.", false) };
   }
+
   let snapshot: SubmittedTurn;
   try {
     snapshot = deepFreeze(JSON.parse(JSON.stringify(turn)) as SubmittedTurn);
@@ -1212,6 +1432,7 @@ function snapshotTurn(
     snapshot.turnId.length > 128 ||
     snapshot.question.id.length > 128 ||
     snapshot.evidenceRevision.length > 128 ||
+    (snapshot.mode !== undefined && !['interview', 'case', 'writing'].includes(snapshot.mode)) ||
     snapshot.bundleRevision.length > 128 ||
     snapshot.rubricVersion.length > 128 ||
     !isNonEmptyString(snapshot.evidenceRevision) ||
@@ -1222,6 +1443,15 @@ function snapshotTurn(
     snapshot.rubric.length > 10
   ) {
     return { ok: false, error: issue("invalid_input", "Submitted turn is incomplete or stale.", false) };
+  }
+  if (snapshot.replacesTurn
+    && (!isNonEmptyString(snapshot.replacesTurn.turnId)
+      || !isNonEmptyString(snapshot.replacesTurn.answerVersion))) {
+    return { ok: false, error: issue("invalid_input", "Submitted replacement identity is invalid.", false) };
+  }
+  if (snapshot.replacesTurn) {
+    const { replacesTurn: _replacesTurn, ...modelTurn } = snapshot;
+    snapshot = deepFreeze(modelTurn as SubmittedTurn);
   }
   const ids = new Set<string>();
   for (const anchor of snapshot.rubric) {
@@ -1242,6 +1472,15 @@ function snapshotTurn(
     ids.add(anchor.id);
   }
   return { ok: true, value: snapshot };
+}
+
+function turnForSchema(turn: SubmittedTurn, schema: JsonSchema): SubmittedTurn {
+  const definitions = asRecord(schema.definitions);
+  const submittedTurnSchema = asRecord(definitions?.submittedTurn);
+  const properties = asRecord(submittedTurnSchema?.properties);
+  if (properties && Object.hasOwn(properties, "mode")) return turn;
+  const { mode: _mode, ...compatible } = turn;
+  return compatible;
 }
 
 function snapshotAnswerHistory(
@@ -1355,6 +1594,104 @@ function observationProvenance(
     promptVersion: metadata.promptVersion,
     schemaVersion: metadata.schemaVersion,
   };
+}
+
+const HIRING_JUDGMENT = /\b(?:hire|hiring|reject(?:ed)? this candidate|recommend(?:ation)? to hire)\b/i;
+const REWRITE_PLACEHOLDER = /\[add\b[^[\]]*\]/gi;
+// 30–60 seconds of speech.
+const MIN_REWRITE_WORDS = 80;
+const MAX_REWRITE_WORDS = 160;
+// The only words a rewrite adds around the candidate's own words. Negations
+// and intensifiers are left out because they change what the answer claims.
+const REWRITE_FRAMING_WORDS = new Set((
+  "a an the and or but so because then next first second third finally also as at by for from in "
+  + "into of on to with about after before during when while which who that this these those it its "
+  + "i i'm i've i'd me my we our us you your they them their he she his her was were is are am be been "
+  + "being have has had do did does will would could should can if than there here what how why one each "
+  + "both situation context task goal action step result outcome impact reason tradeoff lesson example "
+  + "problem challenge constraint approach role time"
+).split(" "));
+const REWRITE_CLAUSE_BREAK = /[.!?;:,()"“”—–]|\s-\s|\b(?:and|but|so|because|which|then|while|when|after|before)\b/i;
+
+function normalizeAnswerStructure(
+  value: unknown,
+  anchorIds: ReadonlySet<string>,
+): NonNullable<ObserveResult["feedback"]["answerStructure"]> {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const steps: { anchorId: string; text: string }[] = [];
+  for (const item of value) {
+    const step = asRecord(item);
+    const text = boundedText(step?.text, 600);
+    if (!step || typeof step.anchorId !== "string" || !anchorIds.has(step.anchorId)
+      || seen.has(step.anchorId) || !text) continue;
+    seen.add(step.anchorId);
+    steps.push({ anchorId: step.anchorId, text });
+  }
+  return steps.slice(0, 10);
+}
+
+function numericTokens(text: string): string[] {
+  return (text.match(/\d+(?:[.,]\d+)*/g) ?? []).map((token) => token.replace(/,/g, ""));
+}
+
+function rewriteWords(text: string): string[] {
+  return (text.toLowerCase().replace(/’/g, "'").match(/[\p{L}\p{N}]+(?:'[\p{L}]+)*/gu) ?? []);
+}
+
+function groundingWord(word: string): string {
+  const base = word.replace(/'s$/, "");
+  return base.length > 3 && base.endsWith("s") && !base.endsWith("ss") ? base.slice(0, -1) : base;
+}
+
+// Each clause outside an `[add …]` blank must restate one cited excerpt: every
+// word that is not plain framing has to come from that excerpt. New names,
+// numbers, outcomes, and negations therefore fail. Blanks must not carry names
+// or numbers the answer lacks.
+function isGroundedRewrite(text: string, answer: string, quotes: readonly string[]): boolean {
+  const words = text.split(/\s+/).filter(Boolean).length;
+  if (words < MIN_REWRITE_WORDS || words > MAX_REWRITE_WORDS) return false;
+  if (HIRING_JUDGMENT.test(text) && !HIRING_JUDGMENT.test(answer)) return false;
+  const citedNumbers = new Set(quotes.flatMap(numericTokens));
+  if (numericTokens(text).some((token) => !citedNumbers.has(token))) return false;
+  const blanks = text.match(REWRITE_PLACEHOLDER) ?? [];
+  if (blanks.some((blank) => (blank.replace(/^\[add\b/i, "").match(/\b[A-Z][\p{L}'’-]*/gu) ?? [])
+    .some((name) => !/^I(?:['’]\p{L}+)?$/u.test(name) && !answer.includes(name)))) return false;
+  const outsideBlanks = text.replace(REWRITE_PLACEHOLDER, " | ");
+  if (/[[\]]/.test(outsideBlanks)) return false;
+  const citedWords = quotes.map((quote) => new Set(rewriteWords(quote).map(groundingWord)));
+  let factualClauses = 0;
+  for (const clause of outsideBlanks.split("|").flatMap((part) => part.split(REWRITE_CLAUSE_BREAK))) {
+    const claims = rewriteWords(clause).filter((word) => !REWRITE_FRAMING_WORDS.has(word)).map(groundingWord);
+    if (!claims.length) continue;
+    if (!citedWords.some((cited) => claims.every((word) => cited.has(word)))) return false;
+    factualClauses += 1;
+  }
+  return factualClauses > 0;
+}
+
+// Drops, rather than rejects, a rewrite that does not use facts from this answer so
+// the rest of the feedback still reaches the candidate.
+function groundedAnswerRewrite(
+  value: unknown,
+  answer: string,
+  observations: readonly Observation[],
+): ObserveResult["feedback"]["rewrite"] {
+  const rewrite = asRecord(value);
+  const text = boundedText(rewrite?.text, 1500);
+  if (!rewrite || !text || !Array.isArray(rewrite.evidenceQuotes)
+    || !observations.some(({ rating }) => rating === "covered" || rating === "partial")) return null;
+  const evidenceSpans: { start: number; end: number; quote: string }[] = [];
+  for (const quote of rewrite.evidenceQuotes) {
+    if (typeof quote !== "string" || !quote.trim()) return null;
+    const start = answer.indexOf(quote);
+    if (start < 0) return null;
+    if (evidenceSpans.some((span) => span.start === start && span.quote === quote)) continue;
+    evidenceSpans.push({ start, end: start + quote.length, quote });
+  }
+  return evidenceSpans.length && isGroundedRewrite(text, answer, evidenceSpans.map(({ quote }) => quote))
+    ? { text, evidenceSpans }
+    : null;
 }
 
 function httpsUrl(value: unknown): string | undefined {

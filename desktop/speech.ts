@@ -179,8 +179,9 @@ export function buildSpeechSsml(
   role: SpeechRoleType = 'interviewer',
 ) {
   const escapedText = escapeXml(text);
-  const content = role === 'coach'
-    ? `<prosody rate="${Math.round(speechRateForRole(role) * 100)}%">${escapedText}</prosody>`
+  const rate = speechRateForRole(role);
+  const content = rate !== 1
+    ? `<prosody rate="${rate}">${escapedText}</prosody>`
     : escapedText;
   return `<speak version="1.0" xml:lang="${escapeXml(locale)}"><voice name="${escapeXml(voice)}">${content}</voice></speak>`;
 }

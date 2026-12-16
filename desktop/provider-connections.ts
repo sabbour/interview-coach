@@ -29,7 +29,7 @@ export function readProviderSettings(env: Environment = process.env): ProviderSe
       ?? env.INTERVIEW_COACH_SYSTEMONE_ENDPOINT?.trim()
       ?? '',
     decisionDeployment: env.INTERVIEW_COACH_DECISION_DEPLOYMENT?.trim() || 'Decision-1',
-    decisionCoverageEnabled: false,
+    decisionCoverageEnabled: true,
     speechEndpoint: env.INTERVIEW_COACH_SPEECH_ENDPOINT?.trim() ?? '',
     speechRegion: env.INTERVIEW_COACH_SPEECH_REGION?.trim() ?? '',
     speechLocale: env.INTERVIEW_COACH_SPEECH_LOCALE && /^[a-z]{2}-[A-Z]{2}$/.test(env.INTERVIEW_COACH_SPEECH_LOCALE)
@@ -226,7 +226,10 @@ export function prepareFailureMessage(error: unknown): string {
       return 'The agent profiles are invalid. Restore the default profiles in Settings, then try again.';
     }
     if (error.code === 'invalid_input') {
-      return 'The setup text or interview packet exceeds the size limit. Shorten the text or remove a file, then try again.';
+      if (/exceed|too large/i.test(error.message)) {
+        return 'The researched interview plan is too large to prepare. Remove a packet or shorten the setup details, then try again.';
+      }
+      return 'The agent profiles are out of date. Install the latest Interview Coach update, then try again.';
     }
     if (error.code === 'invalid_output'
       || error.message === 'Foundry returned no completed model output.') {

@@ -6,6 +6,9 @@ export type SetupExcerpt = {
   id: string;
   name: string;
   text: string;
+  contentHash?: string;
+  extractionStatus?: 'complete' | 'partial' | 'failed' | 'empty';
+  extractionReason?: string;
 };
 export const MAX_SETUP_PACKETS = 10;
 export const MAX_SETUP_PACKET_CHUNKS = 20;
@@ -20,6 +23,12 @@ export type SetupSourceSummary = {
   readUrls: string[];
   unreadableUrls: string[];
   packetNames: string[];
+  packetStatuses?: readonly {
+    id: string;
+    name: string;
+    status: 'analyzed' | 'retrieval' | 'partial' | 'failed' | 'timed_out' | 'duplicate' | 'limit' | 'empty';
+    reason: string;
+  }[];
 };
 export type SetupReply = {
   kind: 'question' | 'plan';
@@ -28,6 +37,7 @@ export type SetupReply = {
   optional: boolean;
   role: string;
   interviewType: string;
+  company?: string;
 };
 export type SetupRequest = {
   requestId: string;
@@ -42,6 +52,12 @@ export type SetupResult = (SetupReply & {
   activities?: readonly ActivityStep[];
   sources?: SetupSourceSummary;
 }) | { kind: 'error'; message: string; activities?: readonly ActivityStep[] };
+export type SetupResearchUpdate = {
+  conversationId: string;
+  status: 'running' | 'completed' | 'failed';
+  readUrls: string[];
+  unreadableUrls: string[];
+};
 
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -59,13 +75,22 @@ function validSetupExcerpts(value: unknown): value is readonly SetupExcerpt[] {
   const packetContent = new Set<string>();
   for (const item of value) {
     if (!record(item)
-      || !exact(item, ['id', 'name', 'text'])
+      || !exactOptional(item, ['id', 'name', 'text'], [
+        'contentHash', 'extractionStatus', 'extractionReason',
+      ])
       || !text(item.id, 128)
       || ids.has(item.id)
       || !text(item.name, 300)
       || typeof item.text !== 'string'
-      || item.text.length === 0
-      || item.text.length > 12_000) {
+      || (item.text.length === 0 && item.extractionStatus !== 'failed'
+        && item.extractionStatus !== 'empty')
+      || item.text.length > 250_000
+      || (item.contentHash !== undefined
+        && (typeof item.contentHash !== 'string'
+          || !/^[a-f0-9]{64}$/i.test(item.contentHash)))
+      || (item.extractionStatus !== undefined
+        && !['complete', 'partial', 'failed', 'empty'].includes(String(item.extractionStatus)))
+      || (item.extractionReason !== undefined && !text(item.extractionReason, 200))) {
       return false;
     }
     ids.add(item.id);
@@ -73,21 +98,33 @@ function validSetupExcerpts(value: unknown): value is readonly SetupExcerpt[] {
     const priorName = packetNames.get(packetId);
     if (priorName !== undefined && priorName !== item.name) return false;
     packetNames.set(packetId, item.name);
-    if (item.text.trim()) packetContent.add(packetId);
+    if (item.text.trim()
+      || item.extractionStatus === 'failed'
+      || item.extractionStatus === 'empty') packetContent.add(packetId);
     totalChars += item.text.length;
-    if (totalChars > 24_000) return false;
+    if (totalChars > 10 * 250_000) return false;
   }
   return packetNames.size <= MAX_SETUP_PACKETS && packetContent.size === packetNames.size;
 }
 
-export function groupSetupExcerpts(excerpts: readonly SetupExcerpt[]): SetupExcerpt[] {
-  const groups = new Map<string, { order: number; chunks: { part: number; text: string }[]; name: string }>();
+export function groupSetupExcerpts(excerpts: readonly SetupExcerpt[]) {
+  const groups = new Map<string, {
+    order: number;
+    chunks: (SetupExcerpt & { part: number })[];
+    name: string;
+    contentHash?: string;
+    extractionStatus?: 'complete' | 'partial' | 'failed' | 'empty';
+    extractionReason?: string;
+  }>();
   excerpts.forEach((excerpt, order) => {
     const match = excerpt.id.match(/^(.*)-part-(\d+)$/);
     const packetId = match?.[1] ?? excerpt.id;
     const part = Number(match?.[2] ?? 1);
     const group = groups.get(packetId) ?? { order, chunks: [], name: excerpt.name };
-    group.chunks.push({ part, text: excerpt.text });
+    group.chunks.push({ ...excerpt, part });
+    if (excerpt.contentHash) group.contentHash = excerpt.contentHash;
+    if (excerpt.extractionStatus) group.extractionStatus = excerpt.extractionStatus;
+    if (excerpt.extractionReason) group.extractionReason = excerpt.extractionReason;
     groups.set(packetId, group);
   });
   return [...groups.entries()]
@@ -97,12 +134,24 @@ export function groupSetupExcerpts(excerpts: readonly SetupExcerpt[]): SetupExce
       if (leftNumber && rightNumber) return Number(leftNumber) - Number(rightNumber);
       return left.order - right.order;
     })
-    .map(([id, group]) => ({
-      id,
-      name: group.name,
-      text: group.chunks.sort((left, right) => left.part - right.part)
-        .map(({ text: chunk }) => chunk).join(''),
-    }));
+    .map(([id, group]) => {
+      let text = '';
+      const sourceChunks = group.chunks.sort((left, right) => left.part - right.part)
+        .map((chunk) => {
+          const start = text.length;
+          text += chunk.text;
+          return { sourceId: chunk.id, start, end: text.length };
+        });
+      return {
+        id,
+        name: group.name,
+        text,
+        sourceChunks,
+        ...(group.contentHash ? { contentHash: group.contentHash } : {}),
+        ...(group.extractionStatus ? { extractionStatus: group.extractionStatus } : {}),
+        ...(group.extractionReason ? { extractionReason: group.extractionReason } : {}),
+      };
+    });
 }
 
 function validSetupSourceList(value: unknown, requireCleanDisplay = false): value is string[] {
@@ -119,10 +168,19 @@ function validSetupSourceList(value: unknown, requireCleanDisplay = false): valu
 function validSetupSources(value: unknown): value is SetupSourceSummary {
   if (value === undefined) return true;
   return record(value)
-    && exact(value, ['readUrls', 'unreadableUrls', 'packetNames'])
+    && exactOptional(value, ['readUrls', 'unreadableUrls', 'packetNames'], ['packetStatuses'])
     && validSetupSourceList(value.readUrls, true)
     && validSetupSourceList(value.unreadableUrls, true)
-    && validSetupSourceList(value.packetNames, false);
+    && validSetupSourceList(value.packetNames, false)
+    && (value.packetStatuses === undefined
+      || (Array.isArray(value.packetStatuses) && value.packetStatuses.length <= MAX_SETUP_PACKETS
+        && value.packetStatuses.every((item: unknown) => record(item)
+          && exact(item, ['id', 'name', 'status', 'reason'])
+          && text(item.id, 128)
+          && text(item.name, 300)
+          && ['analyzed', 'retrieval', 'partial', 'failed', 'timed_out', 'duplicate', 'limit', 'empty']
+            .includes(String(item.status))
+          && typeof item.reason === 'string' && item.reason.length <= 200)));
 }
 
 export function assertSetupRequest(value: unknown): asserts value is SetupRequest {
@@ -151,8 +209,11 @@ export function assertSetupRequest(value: unknown): asserts value is SetupReques
 
 export function assertSetupReply(value: unknown): asserts value is SetupReply {
   if (!record(value)) throw new SetupContractError('The setup reply must be an object.');
-  if (!optionalFields(value, ['kind', 'message', 'choices', 'optional', 'role', 'interviewType'], ['activities'])) {
+  if (!optionalFields(value, ['kind', 'message', 'choices', 'optional', 'role', 'interviewType'], ['activities', 'company'])) {
     throw new SetupContractError('The setup reply has missing or unsupported fields.');
+  }
+  if (value.company !== undefined && (typeof value.company !== 'string' || value.company.length > 200)) {
+    throw new SetupContractError('The setup reply company must be 200 characters or fewer.');
   }
   if (value.kind !== 'question' && value.kind !== 'plan') {
     throw new SetupContractError('The setup reply kind must be question or plan.');
@@ -191,7 +252,7 @@ export function assertSetupResult(value: unknown): asserts value is SetupResult 
     return;
   }
   if (!record(value)
-    || !optionalFields(value, ['kind', 'message', 'choices', 'optional', 'role', 'interviewType'], ['activities', 'sources'])
+    || !optionalFields(value, ['kind', 'message', 'choices', 'optional', 'role', 'interviewType'], ['activities', 'sources', 'company'])
     || !validSetupSources(value.sources)) {
     throw new Error('Invalid setup response.');
   }
@@ -199,11 +260,28 @@ export function assertSetupResult(value: unknown): asserts value is SetupResult 
   assertSetupReply(replyPart);
 }
 
+export function assertSetupResearchUpdate(value: unknown): asserts value is SetupResearchUpdate {
+  if (!record(value)
+    || !exact(value, ['conversationId', 'status', 'readUrls', 'unreadableUrls'])
+    || !text(value.conversationId, 128) || !/^[A-Za-z0-9:_-]+$/.test(value.conversationId)
+    || !['running', 'completed', 'failed'].includes(String(value.status))
+    || !validSetupSourceList(value.readUrls, true)
+    || !validSetupSourceList(value.unreadableUrls, true)) {
+    throw new TypeError('Invalid Setup research update.');
+  }
+}
+
 function optionalFields(value: Record<string, unknown>, required: string[], optional: string[]): boolean {
   const keys = [...required, ...optional];
   if (!required.every((key) => Object.hasOwn(value, key))
     || !Object.keys(value).every((key) => keys.includes(key))) return false;
   return !Object.hasOwn(value, 'activities') || isActivitySteps(value.activities);
+}
+
+function exactOptional(value: Record<string, unknown>, required: string[], optional: string[]): boolean {
+  const keys = [...required, ...optional];
+  return required.every((key) => Object.hasOwn(value, key))
+    && Object.keys(value).every((key) => keys.includes(key));
 }
 
 export const setupSchema = {
@@ -216,6 +294,7 @@ export const setupSchema = {
     optional: { type: 'boolean' },
     role: { type: 'string', maxLength: 200 },
     interviewType: { type: 'string', maxLength: 80 },
+    company: { type: 'string', maxLength: 200 },
   },
   required: ['kind', 'message', 'choices', 'optional', 'role', 'interviewType'],
 };

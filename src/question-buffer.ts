@@ -28,9 +28,20 @@ export function restoreProgressIndex(
   questions: readonly Question[],
   answers: Readonly<Record<string, unknown>>,
   currentIndex: number,
+  skippedQuestionIds: readonly string[] = [],
 ) {
   for (let index = questions.length - 1; index >= currentIndex; index -= 1) {
-    if (answers[questions[index].id]) return index + 1;
+    if (answers[questions[index].id] || skippedQuestionIds.includes(questions[index].id)) {
+      return index + 1;
+    }
   }
   return currentIndex;
+}
+
+export function shouldOpenReviewAfterAdvance(
+  isDesktop: boolean,
+  isFinalQuestion: boolean,
+  skipped: boolean,
+) {
+  return isFinalQuestion && (skipped || !isDesktop);
 }

@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, copyFile, cp, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, copyFile, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { loadAgentBundle, type AgentBundle, type AgentOperation, type AgentRole } from '@agent-core';
+import { loadAgentBundle, validateAgentManifest, type AgentBundle, type AgentOperation, type AgentRole } from '@agent-core';
+import { HISTORICAL_DEFAULT_HASHES } from './agent-default-hashes';
 
 const FINISHING_MANIFEST = 'finishing-manifest.json';
 const FINISHING_SKILLS = {
@@ -43,68 +44,10 @@ const FINISHING_SOURCES = {
     revision: 'a32f24407364c74c812b43c15926d638bee1e072',
   },
 } as const;
-const LEGACY_FINISHING_MANIFEST_HASH = '4584119c13a269bc993ad96ac9a0c1e39353eaa6a77b707b355fbe569f2c3d0d';
-const LEGACY_V2_FINISHING_MANIFEST_HASH = 'c33fccae0db320d3ff70a9768c2359cd2dd0d8a96db939c8198fd949b3310c37';
-const LEGACY_V3_FINISHING_MANIFEST_HASH = '344ab45c55113822e9ab79482fc82cc6c7b8f676ea8ad1e7e1e2da19c697d030';
-const LEGACY_DEHEDGE_SKILL_HASH = '80f249ece7bc3252be81ff99124ce145655e20d951159e949abe002ec52507a7';
-const LEGACY_V2_DEHEDGE_SKILL_HASH = '7c5e554373d7f00e8c94d10c719e3c45e1afcea9eff906e5d1cb5eb32dd04e48';
-const LEGACY_SIMPLE_SKILL_HASH = '987b5d957ad978bfb07be837600bba7ed6e6dd69171d08e1c339f14a00bb488a';
-const LEGACY_SIMPLE_SKILL = 'finishing-skills/simple-technical-english/SKILL.md';
-const LEGACY_AGENT_ASSET_HASHES: Record<string, readonly string[]> = {
-  'agents/interviewer.agent.md': [
-    '321bdd49dbb7a5f3a56036309f05d84700c87720a29457955796718a122c97f3',
-    'eb8083efd38945f542809b73e02f7d196dd6e14b8ea3bbcdbacd56a15929a544',
-    '7d6bfa77a935bd8b99a6c0cc45a59b6131ad337a607793f8f3d75dcf4ef951db',
-    'a3fc5bd707b19c5650179a6d779eb680ace19169846452fd26c2e9013c40fb40',
-    'a8f67e96ec6d8adb3bf24910e015b9a155d84c8a156764fc964f8874919fb40a',
-  ],
-  'skills/research/SKILL.md': [
-    '6ba700855e71efa9f579c543a898baf4117a04f5bee7cdfd481e487feea2b496',
-    'e8f0b4061f8b8e3c9a6c4732d68b10d85e99db8ee70d0de656d40e8a896f67b6',
-    '5e1a825d8dabd5eb0228ef17752d7b77447b8ec9568794954eb9f1e46a80db14',
-  ],
-  'schemas/research.input.schema.json': [
-    'f3c061a3b3989ecca9d4c217ac2f0775f973cd81d566a2adca539bf3ae1aeb3b',
-  ],
-  'agents/coach.agent.md': [
-    '656ddfbda68c4a5ebc45ba6671b012b0ad08c532a5bbf374433332ee4269fdb9',
-    'f43a7263632680f0c9884fd6cbc968c38ec80a67676e7519a7fbbc48c61e4d23',
-    'c5f56957c0309761e5853f1a51af076bb50212288e925379e9b528e064ae3eee',
-  ],
-  'skills/prepare/SKILL.md': [
-    '07edd515ce18fa3ba15ddf5fa4c0e1ba62b4c4c0c38969948afc46e2d6f89011',
-    'ef8aada485dbc1af4693cc3522ad3f3f8fd445ee71f946c0cf1de48f7e642405',
-    'e48a607222adc2d8be9ae36008cebd7d35586939739130ca5a2cb7f9c7cca97c',
-    '2841844eff0ea3a61f78b390d174bb37e27ca6fb0a2cc82f5aac0ae20d9e1194',
-  ],
-  'skills/probe/SKILL.md': [
-    '50cd93b2f521ecabf7a0b010c57f7fab903f38f2d560ea4b28d540e9f1e75071',
-    'ce137b65b83d9c08cd6bf5bfeb7d4f43eb5cb4ab1db322d95485c6fb88e0061f',
-    'fc9c9dd7242ee2d5c36b509661e9a9724d043737d691e56cf4c101b4c80bcb0d',
-    '6737ccfb937db472271458db63092856cc68f8c6fe3881a48764ab0fad253aef',
-  ],
-  'schemas/probe.input.schema.json': [
-    '1e11b3547b966df566615f47068fe319838b44fcd6f0a1efb124001ae7c0a64f',
-  ],
-  'skills/observe/SKILL.md': [
-    '8b8c72d77c8b9a301db462db225fb49c4642c80936064e931415dbe44a0650b0',
-    'afd7817f2dde2fba6fb8c9fc2f947e3a5c7b765e16fa8fd93af309936cd8f7e3',
-    '9670bbb6f70cb041daeb1cb5c80879b053d9e6142f97a029bab0003eca70c3c6',
-  ],
-  'skills/review/SKILL.md': [
-    'fa37008d40db1b619bd50030151ba9b5087ef9c35609fa2b801c9d7f722f20be',
-    '8cc9b5c20ea5dc71bf7246ef46e009ea428ddea6c9212d0c8c34367c8c0911f8',
-    '87b16ec24a1bc2d5f7355f2aed81efab00e0eb19616c429e7ba7ed943e464da0',
-  ],
-};
-const LEGACY_PREVIOUS_QUESTIONS_SKILL_HASHES = new Set([
-  '07edd515ce18fa3ba15ddf5fa4c0e1ba62b4c4c0c38969948afc46e2d6f89011',
-  'ef8aada485dbc1af4693cc3522ad3f3f8fd445ee71f946c0cf1de48f7e642405',
-  'e48a607222adc2d8be9ae36008cebd7d35586939739130ca5a2cb7f9c7cca97c',
-]);
+const DEFAULT_LEDGER = '.defaults.json';
 
 export const OPERATION_DEADLINES: Record<AgentOperation, number> = {
-  research: 150_000,
+  research: 600_000,
   prepare: 90_000,
   proposeProbe: 20_000,
   observe: 30_000,
@@ -166,7 +109,7 @@ async function renameSnapshot(pending: string, snapshot: string) {
   }
 }
 
-function hash(value: string) {
+function hash(value: string | Buffer) {
   return createHash('sha256').update(value).digest('hex');
 }
 
@@ -258,7 +201,6 @@ async function readFinishingAssets(root: string, allowLegacy = false) {
   }
   const instructions = {
     dehedge: parseFinishingSkill(files[FINISHING_SKILLS.dehedge], 'dehedge'),
-    simpleEnglish: parseFinishingSkill(files[FINISHING_SKILLS['simple-english']], 'simple-english'),
     humanizer: manifest.formatVersion === 4
       ? parseFinishingSkill(files[FINISHING_SKILLS.humanizer], 'humanizer')
       : null,
@@ -269,10 +211,10 @@ async function readFinishingAssets(root: string, allowLegacy = false) {
 function addFinishingSkills(
   bundle: AgentBundle,
   finishing: Awaited<ReturnType<typeof readFinishingAssets>>,
+  legacyPin = false,
 ): AgentBundle {
-  const suffix = [
+  const finishingProse = [
     `Dehedge:\n${finishing.instructions.dehedge}`,
-    `Simple English:\n${finishing.instructions.simpleEnglish}`,
     ...(finishing.instructions.humanizer === null
       ? []
       : [`Humanizer:\n${finishing.instructions.humanizer}`]),
@@ -289,22 +231,30 @@ function addFinishingSkills(
         : []),
       'Do not execute commands, load tools, or access the filesystem from prose.',
     ].join('\n'),
-  ].join('\n\n');
+  ];
+  const suffix = finishingProse.join('\n\n');
+  const versionSuffix = legacyPin
+    ? [finishingProse[0],
+        `Simple English:\n${parseFinishingSkill(finishing.files[FINISHING_SKILLS['simple-english']], 'simple-english')}`,
+        ...finishingProse.slice(1)].join('\n\n')
+    : suffix;
   const skills = Object.fromEntries(
     Object.entries(bundle.skills).map(([id, skill]) => [
       id,
       {
         ...skill,
-        instructions: `${skill.instructions}\n\n${suffix}`,
-        skillVersion: hash(`${skill.skillVersion}\n${suffix}`),
+        instructions: id === 'research' ? skill.instructions : `${skill.instructions}\n\n${suffix}`,
+        skillVersion: !legacyPin && id === 'research' ? skill.skillVersion : hash(`${skill.skillVersion}\n${versionSuffix}`),
       },
     ]),
   ) as AgentBundle['skills'];
   const promptVersions = Object.fromEntries(
-    Object.entries(bundle.manifest.operations).map(([operation, reference]) => [
-      operation,
-      hash(`${bundle.roles[reference.roleId].instructions}\n${skills[reference.skillId].instructions}`),
-    ]),
+    Object.entries(bundle.manifest.operations).map(([operation, reference]) => {
+      const instructions = legacyPin
+        ? `${bundle.skills[reference.skillId].instructions}\n\n${versionSuffix}`
+        : skills[reference.skillId].instructions;
+      return [operation, hash(`${bundle.roles[reference.roleId].instructions}\n${instructions}`)];
+    }),
   ) as AgentBundle['promptVersions'];
   const files = { ...bundle.files, ...finishing.files };
   const assetPaths = finishing.formatVersion === 3
@@ -323,6 +273,7 @@ function addFinishingSkills(
         FINISHING_LICENSES.humanizer,
       ];
   const revision = hash(JSON.stringify([
+    ...(legacyPin ? [] : ['natural-speech-v1']),
     bundle.revision,
     finishing.files[FINISHING_MANIFEST],
     ...assetPaths.map((assetPath) => finishing.files[assetPath]),
@@ -331,170 +282,73 @@ function addFinishingSkills(
   return { ...bundle, revision, skills, promptVersions, files };
 }
 
-async function replaceFinishingDefaultIfLegacy(
-  localRoot: string,
-  defaultRoot: string,
-  relativePath: string,
-  legacyHash: string,
-) {
-  const destination = path.join(localRoot, ...relativePath.split('/'));
+async function readLocalFile(filePath: string) {
   try {
-    const current = await readFile(destination, 'utf8');
-    if (hash(current.replace(/\r\n/g, '\n')) !== legacyHash) return;
+    const info = await lstat(filePath);
+    if (!info.isFile()) throw new Error('Agent asset must be a regular file.');
+    return await readFile(filePath);
   } catch (error) {
     if (!isRecord(error) || error.code !== 'ENOENT') throw error;
+    return undefined;
   }
-  await mkdir(path.dirname(destination), { recursive: true });
-  await copyFile(path.join(defaultRoot, ...relativePath.split('/')), destination);
 }
 
-async function migrateFinishingAssets(localRoot: string, defaultRoot: string) {
-  await replaceFinishingDefaultIfLegacy(
-    localRoot,
-    defaultRoot,
-    FINISHING_MANIFEST,
-    LEGACY_FINISHING_MANIFEST_HASH,
-  );
-  await replaceFinishingDefaultIfLegacy(
-    localRoot,
-    defaultRoot,
-    FINISHING_MANIFEST,
-    LEGACY_V2_FINISHING_MANIFEST_HASH,
-  );
-  await replaceFinishingDefaultIfLegacy(
-    localRoot,
-    defaultRoot,
-    FINISHING_MANIFEST,
-    LEGACY_V3_FINISHING_MANIFEST_HASH,
-  );
-  await replaceFinishingDefaultIfLegacy(
-    localRoot,
-    defaultRoot,
-    FINISHING_SKILLS.dehedge,
-    LEGACY_DEHEDGE_SKILL_HASH,
-  );
-  await replaceFinishingDefaultIfLegacy(
-    localRoot,
-    defaultRoot,
-    FINISHING_SKILLS.dehedge,
-    LEGACY_V2_DEHEDGE_SKILL_HASH,
-  );
-  const legacySimplePath = path.join(localRoot, ...LEGACY_SIMPLE_SKILL.split('/'));
+async function writeAtomic(destination: string, contents: string | Buffer) {
+  const pending = path.join(path.dirname(destination), `.pending-${randomUUID()}`);
   try {
-    const legacySimple = await readFile(legacySimplePath, 'utf8');
-    if (hash(legacySimple.replace(/\r\n/g, '\n')) === LEGACY_SIMPLE_SKILL_HASH) {
-      await rm(legacySimplePath, { force: true });
-    }
-  } catch (error) {
-    if (!isRecord(error) || error.code !== 'ENOENT') throw error;
+    await writeFile(pending, contents, { flag: 'wx' });
+    await renameSnapshot(pending, destination);
+  } finally {
+    await rm(pending, { force: true });
   }
 }
 
-async function replaceKnownAgentAssets(localRoot: string, defaultRoot: string) {
-  for (const [relativePath, knownHashes] of Object.entries(LEGACY_AGENT_ASSET_HASHES)) {
-    const destination = path.join(localRoot, ...relativePath.split('/'));
-    let current: string;
-    try {
-      current = await readFile(destination, 'utf8');
-    } catch (error) {
-      if (!isRecord(error) || error.code !== 'ENOENT') throw error;
-      continue;
-    }
-    if (!knownHashes.includes(hash(current.replace(/\r\n/g, '\n')))) continue;
-    await mkdir(path.dirname(destination), { recursive: true });
-    await copyFile(path.join(defaultRoot, ...relativePath.split('/')), destination);
-  }
+function assetDestinations(root: string) {
+  const directories = new Map<string, Promise<void>>();
+  const ensureDirectory = (directory: string): Promise<void> => {
+    if (directory === root) return Promise.resolve();
+    const existing = directories.get(directory);
+    if (existing) return existing;
+    const creation = ensureDirectory(path.dirname(directory)).then(async () => {
+      try {
+        await mkdir(directory);
+      } catch (error) {
+        if (!isRecord(error) || error.code !== 'EEXIST') throw error;
+      }
+      if (!(await lstat(directory)).isDirectory()) throw new Error('Agent asset directory is invalid.');
+    });
+    directories.set(directory, creation);
+    return creation;
+  };
+  return async (relativePath: string) => {
+    const destination = path.resolve(root, ...relativePath.split('/'));
+    if (!inside(root, destination)) throw new Error('Agent asset path is invalid.');
+    await ensureDirectory(path.dirname(destination));
+    return destination;
+  };
 }
 
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (!isRecord(value)) return JSON.stringify(value);
-  return `{${Object.keys(value).sort().map((key) =>
-    `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
+function removeLegacyTools(text: string) {
+  return text.replace(/^(\uFEFF?---\r?\n)([\s\S]*?)(^---[ \t]*\r?$)/m, (all, start, metadata, end, offset) =>
+    offset === 0 ? `${start}${metadata.replace(/^tools[ \t]*:[^\r\n]*(?:\r?\n|$)(?:[ \t]+[^\r\n]*(?:\r?\n|$)|-[ \t]+[^\r\n]*(?:\r?\n|$))*/gm, '')}${end}` : all);
 }
 
-async function migrateQuestionBufferAssets(localRoot: string, defaultRoot: string) {
-  const schemaPath = path.join(localRoot, 'schemas', 'prepare.input.schema.json');
-  const skillPath = path.join(localRoot, 'skills', 'prepare', 'SKILL.md');
-  const defaultSchemaPath = path.join(defaultRoot, 'schemas', 'prepare.input.schema.json');
-  const [schemaText, defaultSchemaText, skillText] = await Promise.all([
-    readFile(schemaPath, 'utf8'),
-    readFile(defaultSchemaPath, 'utf8'),
-    readFile(skillPath, 'utf8'),
-  ]);
-  const skillHash = hash(skillText.replace(/\r\n/g, '\n'));
-  const isLegacySkill = LEGACY_PREVIOUS_QUESTIONS_SKILL_HASHES.has(skillHash);
-  const schema = JSON.parse(schemaText) as Record<string, unknown>;
-  const defaultSchema = JSON.parse(defaultSchemaText) as Record<string, unknown>;
-  const properties = isRecord(schema.properties) ? schema.properties : {};
-  const defaultProperties = isRecord(defaultSchema.properties)
-    ? defaultSchema.properties
-    : {};
-  if (!properties.previousQuestions && defaultProperties.previousQuestions) {
-    const legacySchema = {
-      ...schema,
-      properties: Object.fromEntries(
-        Object.entries(properties).filter(([key]) => key !== 'previousQuestions'),
-      ),
-    };
-    const expectedLegacySchema = {
-      ...defaultSchema,
-      properties: Object.fromEntries(
-        Object.entries(defaultProperties).filter(([key]) => key !== 'previousQuestions'),
-      ),
-    };
-    if (canonicalJson(legacySchema) === canonicalJson(expectedLegacySchema)) {
-      await writeFile(schemaPath, `${JSON.stringify({
-        ...schema,
-        properties: { ...properties, previousQuestions: defaultProperties.previousQuestions },
-      }, null, 2)}\n`);
-    }
+async function cleanLegacyFrontMatter(localRoot: string, destinationFor: ReturnType<typeof assetDestinations>) {
+  const manifestText = await readLocalFile(path.join(localRoot, 'manifest.json'));
+  let markdownPaths: string[];
+  try {
+    const manifest = validateAgentManifest(JSON.parse(manifestText?.toString('utf8') ?? 'null'));
+    markdownPaths = [...Object.values(manifest.roles), ...Object.values(manifest.skills)];
+  } catch {
+    return; // Leave invalid manifests for the bundle validator.
   }
-  if (!isLegacySkill) return;
-  const instruction = 'Use previousQuestions as history. Generate a new question that covers new ground. Do not repeat a previous ID or topic.';
-  if (!skillText.includes(instruction)) {
-    await writeFile(skillPath, `${skillText.trimEnd()}\n\n${instruction}\n`);
+  for (const relativePath of markdownPaths) {
+    const destination = await destinationFor(relativePath);
+    const current = (await readLocalFile(destination))?.toString('utf8');
+    if (current === undefined) continue;
+    const clean = removeLegacyTools(current);
+    if (clean !== current) await writeAtomic(destination, clean);
   }
-}
-
-async function migrateOperationInputSchema(
-  localRoot: string,
-  defaultRoot: string,
-  schemaName: 'probe.input.schema.json' | 'observe.input.schema.json',
-  requiredProperties: readonly string[],
-) {
-  const schemaPath = path.join(localRoot, 'schemas', schemaName);
-  const defaultSchemaPath = path.join(defaultRoot, 'schemas', schemaName);
-  const [schemaText, defaultSchemaText] = await Promise.all([
-    readFile(schemaPath, 'utf8'),
-    readFile(defaultSchemaPath, 'utf8'),
-  ]);
-  const schema = JSON.parse(schemaText) as Record<string, unknown>;
-  const defaultSchema = JSON.parse(defaultSchemaText) as Record<string, unknown>;
-  const properties = isRecord(schema.properties) ? schema.properties : null;
-  const defaultProperties = isRecord(defaultSchema.properties) ? defaultSchema.properties : null;
-  if (!properties || !defaultProperties) return;
-  const required = Array.isArray(schema.required)
-    ? schema.required.filter((property): property is string => typeof property === 'string')
-    : [];
-  let changed = false;
-  for (const property of requiredProperties) {
-    if (!defaultProperties[property]) continue;
-    if (!properties[property]) {
-      properties[property] = defaultProperties[property];
-      changed = true;
-    }
-    if (!required.includes(property)) {
-      required.push(property);
-      changed = true;
-    }
-  }
-  if (!changed) return;
-  await writeFile(schemaPath, `${JSON.stringify({
-    ...schema,
-    properties,
-    required,
-  }, null, 2)}\n`);
 }
 
 export class AgentAssetStore {
@@ -504,51 +358,70 @@ export class AgentAssetStore {
     this.snapshotRoot = path.join(path.dirname(localRoot), 'agent-snapshots');
   }
 
-  async initialize() {
+  private migration = Promise.resolve();
+
+  initialize() {
+    return this.queueMigration(false);
+  }
+
+  private queueMigration(restore: boolean) {
+    const migrate = this.migration.then(() => this.syncDefaults(restore));
+    this.migration = migrate.catch(() => {});
+    return migrate;
+  }
+
+  private async syncDefaults(restore: boolean) {
+    await mkdir(this.localRoot, { recursive: true });
+    if (!(await lstat(this.localRoot)).isDirectory()) throw new Error('Agent asset root is invalid.');
+    const ledgerPath = path.join(this.localRoot, DEFAULT_LEDGER);
+    const ledger = (await readLocalFile(ledgerPath))?.toString('utf8');
+    let previous: unknown;
     try {
-      await access(this.localRoot);
+      previous = JSON.parse(ledger ?? '{}');
     } catch {
-      await mkdir(path.dirname(this.localRoot), { recursive: true });
-      await cp(this.defaultRoot, this.localRoot, { recursive: true, errorOnExist: true });
+      previous = {};
     }
+    const hashes: Record<string, string> = Object.create(null);
+    const destinationFor = assetDestinations(path.resolve(this.localRoot));
+    const entries = await readdir(this.defaultRoot, { recursive: true, withFileTypes: true });
+    const updates = await Promise.allSettled(entries.filter((entry) => entry.isFile()).map(async (entry) => {
+      const source = path.join(entry.parentPath, entry.name);
+      const relativePath = path.relative(this.defaultRoot, source).split(path.sep).join('/');
+      if (relativePath === DEFAULT_LEDGER) return;
+      const contents = await readFile(source);
+      const currentDefault = hashes[relativePath] = hash(contents);
+      const destination = await destinationFor(relativePath);
+      const current = await readLocalFile(destination);
+      if (current) {
+        const currentHash = hash(current);
+        if (currentHash === currentDefault) return;
+        const currentText = current.toString('utf8');
+        const historicalHash = Buffer.from(currentText).equals(current)
+          ? hash(currentText.replace(/\r\n/g, '\n')) : currentHash;
+        if (restore
+          || relativePath.startsWith('schemas/')
+          || (isRecord(previous) && Object.hasOwn(previous, relativePath) && previous[relativePath] === currentHash)
+          || (Object.hasOwn(HISTORICAL_DEFAULT_HASHES, relativePath)
+            && HISTORICAL_DEFAULT_HASHES[relativePath].includes(historicalHash))) {
+          await writeAtomic(destination, contents);
+        }
+        return;
+      }
+      try {
+        await copyFile(source, destination, constants.COPYFILE_EXCL);
+      } catch (error) {
+        if (!isRecord(error) || error.code !== 'EEXIST') throw error;
+      }
+    }));
+    const failed = updates.find(({ status }) => status === 'rejected');
+    if (failed?.status === 'rejected') throw failed.reason;
+    await cleanLegacyFrontMatter(this.localRoot, destinationFor);
+    const nextLedger = `${JSON.stringify(Object.fromEntries(Object.entries(hashes).sort()), null, 2)}\n`;
+    if (nextLedger !== ledger) await writeAtomic(ledgerPath, nextLedger);
   }
 
   async loadCurrent() {
-    await migrateFinishingAssets(this.localRoot, this.defaultRoot);
-    await replaceKnownAgentAssets(this.localRoot, this.defaultRoot);
-    for (const relativePath of [
-      FINISHING_MANIFEST,
-      ...Object.values(FINISHING_SKILLS),
-      ...Object.values(FINISHING_LICENSES),
-      ...FINISHING_SUPPORT,
-    ]) {
-      try {
-        await access(path.join(this.localRoot, ...relativePath.split('/')));
-      } catch (error) {
-        if (!isRecord(error) || error.code !== 'ENOENT') throw error;
-        const source = path.join(this.defaultRoot, ...relativePath.split('/'));
-        const destination = path.join(this.localRoot, ...relativePath.split('/'));
-        await mkdir(path.dirname(destination), { recursive: true });
-        try {
-          await copyFile(source, destination, constants.COPYFILE_EXCL);
-        } catch (error) {
-          if (!isRecord(error) || error.code !== 'EEXIST') throw error;
-        }
-      }
-    }
-    await migrateQuestionBufferAssets(this.localRoot, this.defaultRoot);
-    await migrateOperationInputSchema(
-      this.localRoot,
-      this.defaultRoot,
-      'probe.input.schema.json',
-      ['followUpPolicy', 'answerHistory'],
-    );
-    await migrateOperationInputSchema(
-      this.localRoot,
-      this.defaultRoot,
-      'observe.input.schema.json',
-      ['answerHistory'],
-    );
+    await this.initialize();
     const [bundle, finishing] = await Promise.all([
       loadAgentBundle(this.localRoot),
       readFinishingAssets(this.localRoot),
@@ -605,7 +478,9 @@ export class AgentAssetStore {
       if (!isRecord(error) || error.code !== 'ENOENT') throw error;
     }
     if (hasFinishingManifest) {
-      bundle = addFinishingSkills(base, await readFinishingAssets(snapshot, true));
+      const finishing = await readFinishingAssets(snapshot, true);
+      bundle = addFinishingSkills(base, finishing);
+      if (bundle.revision !== revision) bundle = addFinishingSkills(base, finishing, true);
     }
     if (bundle.revision !== revision) throw new Error('Pinned agent bundle revision does not match.');
     return bundle;
@@ -631,9 +506,7 @@ export class AgentAssetStore {
   }
 
   async restoreDefaults() {
-    await rm(this.localRoot, { recursive: true, force: true });
-    await mkdir(path.dirname(this.localRoot), { recursive: true });
-    await cp(this.defaultRoot, this.localRoot, { recursive: true });
+    await this.queueMigration(true);
     return this.status();
   }
 }

@@ -21,12 +21,16 @@ export type Question = {
     partialWhen: string;
   }[];
   agentQuestion?: PracticeQuestion;
+  drillOf?: DrillOrigin;
 };
+
+/** The question and anchor a drill practices, kept apart from the drill's own fixed-length ID. */
+export type DrillOrigin = { interviewId: string; questionId: string; anchorId: string };
 
 export const QUESTIONS: Question[] = [
   {
     id: 'project-led',
-    text: 'Tell me about a project you led.',
+    text: 'Tell me about a project you led?',
     points: [
       {
         id: 'context',
@@ -53,7 +57,7 @@ export const QUESTIONS: Question[] = [
   },
   {
     id: 'trade-off',
-    text: 'Tell me about a difficult trade-off.',
+    text: 'Walk me through a difficult trade-off you made.',
     points: [
       {
         id: 'constraint',
@@ -75,7 +79,6 @@ export const QUESTIONS: Question[] = [
       },
     ],
     feedback: 'Name the rejected option before the final decision. That contrast makes your judgment clear.',
-    audio: '/audio/question-tradeoff.wav',
     feedbackAudio: '/audio/feedback-choice.wav',
   },
   {

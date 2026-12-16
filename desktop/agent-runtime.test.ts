@@ -3,12 +3,19 @@ import { performance } from 'node:perf_hooks';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { AgentAdapterError, type PracticeQuestion, type ResponsesAdapter, type ResponsesRequest, type SubmittedTurn } from '@agent-core';
-import { AgentAssetStore } from './agent-assets';
+import {
+  AgentAdapterError,
+  type PracticeQuestion,
+  type ResponsesAdapter,
+  type ResponsesRequest,
+  type SubmittedTurn,
+} from '@agent-core';
+import { AgentAssetStore, OPERATION_DEADLINES } from './agent-assets';
 import { AgentRuntime } from './agent-runtime';
-import { createFixtureAgentAdapters, createFixtureResponsesAdapter } from './fixture-responses';
+import { createFixtureAgentAdapters, createFixtureResponsesAdapter, FIXTURE_REWRITE_FRAME } from './fixture-responses';
 import { createActivityRecorder } from './activity';
-import { assertSubmitTurnReply } from './contracts';
+import { assertPrepareReply, assertPrepareRequest, assertSubmitTurnReply, COACH_APPROACH_MESSAGE } from './contracts';
+import { velocityClaims, velocityExcerpts, velocityQuestion, velocityRole, velocitySpoiler, velocityStage } from './velocity-packet-fixture';
 
 const defaultRoot = path.resolve('agent-assets');
 const providerSettings = {
@@ -187,6 +194,7 @@ function followUpTurnFor(
 
 async function setupRuntime(options: {
   responses?: ResponsesAdapter;
+  decisionFor?: ConstructorParameters<typeof AgentRuntime>[3];
 } = {}) {
   const root = path.resolve('desktop', `.test-runtime-${randomUUID()}`);
   const store = new AgentAssetStore(defaultRoot, path.join(root, 'profile'));
@@ -200,7 +208,37 @@ async function setupRuntime(options: {
     root,
     store,
     fixture,
-    runtime: new AgentRuntime(store, adapters, 'fixture'),
+    runtime: new AgentRuntime(store, adapters, 'fixture', options.decisionFor),
+  };
+}
+
+function qualityDecision(failures: Record<string, string> = {}) {
+  const states: unknown[] = [];
+  const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+    const { state, questions } = JSON.parse(String(init?.body)) as {
+      state: string;
+      questions: Record<string, { criteria: Record<string, string> }>;
+    };
+    states.push(JSON.parse(state));
+    const answers = Object.fromEntries(Object.entries(questions).map(([key, { criteria }]) => {
+      const choices = Object.keys(criteria);
+      const choice = failures[key] ?? choices[0];
+      return [key, {
+        type: 'choice', choice, confidence: 0.9,
+        probabilities: Object.fromEntries(choices.map((name) => [name, name === choice ? 0.9 : 0.1])),
+      }];
+    }));
+    return Response.json({ model: 'Decision-1', answers, usage: { input: 10, output: 5 } });
+  });
+  return {
+    states,
+    fetcher,
+    decisionFor: () => ({
+      endpoint: 'https://resource.services.ai.azure.com',
+      model: 'Decision-1',
+      apiKey: 'decision-test-key',
+      fetch: fetcher,
+    }),
   };
 }
 
@@ -222,12 +260,14 @@ async function setupResearchRuntime(
   await store.initialize();
   const fixture = createFixtureResponsesAdapter();
   let researchCalls = 0;
+  const researchInputs: string[] = [];
   const adapters = {
     ...createFixtureAgentAdapters(),
     responses: {
       create: async (input: ResponsesRequest) => {
         if (input.operation === 'research') {
           researchCalls += 1;
+          researchInputs.push(input.input);
           await beforeResearch?.(researchCalls);
         }
         return fixture.create(input);
@@ -239,10 +279,195 @@ async function setupResearchRuntime(
     adapters,
     runtime: new AgentRuntime(store, adapters, 'fixture'),
     researchCalls: () => researchCalls,
+    researchInputs,
   };
 }
 
 describe('agent runtime acceptance', () => {
+  it('prepares a two-turn Case and blocks all extra probes', async () => {
+    const { root, runtime } = await setupRuntime();
+    try {
+      const prepared = await runtime.prepare({ ...request('case-flow', 1), mode: 'case' });
+      expect(prepared.questions).toHaveLength(2);
+      expect(prepared.questions[0].anchors.map(({ id }) => id)).toEqual([
+        'case-clarifying', 'case-assumptions',
+      ]);
+      expect(prepared.questions[1].anchors.map(({ id }) => id)).toEqual([
+        'case-math', 'case-tradeoff', 'case-thresholds',
+      ]);
+      const turn = { ...submittedTurn(prepared, 0, 'case-turn', 'case-answer'), mode: 'case' as const };
+      await expect(runtime.submitTurn(turn)).resolves.toMatchObject({
+        status: 'completed',
+        followUp: null,
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('labels Writing / Pitch probes as skeptical VP follow-ups', async () => {
+    const { root, runtime } = await setupRuntime();
+    try {
+      const prepared = await runtime.prepare({ ...request('writing-flow', 1), mode: 'writing' });
+      const turn = { ...submittedTurn(prepared, 0, 'writing-turn', 'writing-answer'), mode: 'writing' as const };
+      const reply = await runtime.submitTurn(turn);
+      expect(reply.followUp?.text).toContain('skeptical VP');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['interview', 'case', 'writing'] as const)(
+    'asks the %s model question and its drill verbatim with unchanged anchors',
+    async (mode) => {
+      const { root, runtime, fixture } = await setupRuntime();
+      const create = vi.spyOn(fixture, 'create');
+      try {
+        const prepared = await runtime.prepare({ ...request(`verbatim-${mode}`, 1), mode });
+        const call = create.mock.calls.findIndex(([input]) => input.operation === 'prepare');
+        const planned = JSON.parse((await create.mock.results[call].value).outputText).questions;
+        expect(prepared.questions.map(({ text, anchors }) => ({ text, anchors })))
+          .toEqual(planned.map(({ text, anchors }: PracticeQuestion) => ({ text, anchors })));
+
+        const drill = { ...prepared.questions[0], id: `drill-${mode}`, anchors: [prepared.questions[0].anchors[0]] };
+        const drilled = await runtime.prepare({ ...request(`verbatim-${mode}-drill`, 1), mode, drill: { question: drill } });
+        expect(drilled.questions).toEqual([drill]);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('regenerates once when Decision flags a question spoiler', async () => {
+    const { states, decisionFor } = qualityDecision({ answer_spoiler: 'spoils_answer' });
+    const fixture = createFixtureResponsesAdapter();
+    const prepare = vi.fn<ResponsesAdapter['create']>(async (input) => {
+      const reply = await fixture.create(input);
+      if (input.operation !== 'prepare' || input.instructions.includes('answer_spoiler: spoils_answer')) return reply;
+      const output = JSON.parse(reply.outputText);
+      output.questions[0].anchors[0].label = 'The launch raised adoption by 25%';
+      return { ...reply, outputText: JSON.stringify(output) };
+    });
+    const { runtime, root } = await setupRuntime({ responses: { create: prepare }, decisionFor });
+    try {
+      const prepared = await runtime.prepare(request('decision-spoiler', 1));
+      expect(prepare).toHaveBeenCalledTimes(2);
+      expect(prepare.mock.calls[1][0].instructions).toContain('answer_spoiler: spoils_answer');
+      expect(prepared.questions[0].anchors[0].label).not.toContain('25%');
+      expect(states).toMatchObject([{
+        role: 'Product manager',
+        interviewType: 'Behavioral interview',
+        questions: [{ anchorLabels: expect.arrayContaining(['The launch raised adoption by 25%']) }],
+      }]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('regenerates a misaligned Suggested approach once and does not check other asides', async () => {
+    const { states, decisionFor } = qualityDecision({ company_method: 'misaligned' });
+    const fixture = createFixtureResponsesAdapter();
+    const responses = vi.fn<ResponsesAdapter['create']>(async (input) => {
+      if (input.schemaVersion !== 'coach-aside-v1') return fixture.create(input);
+      return {
+        providerVersion: 'fixture',
+        outputText: JSON.stringify({
+          text: input.instructions.includes('company_method: misaligned')
+            ? 'Start with the decision you owned.'
+            : 'Focus on what the entire team did.',
+        }),
+      };
+    });
+    const { runtime, root } = await setupRuntime({ responses: { create: responses }, decisionFor });
+    try {
+      const prepared = await runtime.prepare(request('decision-aside', 1));
+      const turn = submittedTurn(prepared, 0, 'unused', 'unused');
+      const aside = { ...turn, requestId: 'approach', message: COACH_APPROACH_MESSAGE };
+      await expect(runtime.askCoach(aside)).resolves.toMatchObject({ text: 'Start with the decision you owned.' });
+      expect(responses.mock.calls.filter(([input]) => input.schemaVersion === 'coach-aside-v1')).toHaveLength(2);
+      expect(states).toHaveLength(2);
+      expect(states[1]).toMatchObject({
+        question: turn.question.text,
+        coachText: 'Focus on what the entire team did.',
+        employerClaims: [], frameworkClaims: [], stagePrepClaims: [],
+      });
+      await runtime.askCoach({ ...aside, requestId: 'chat', message: 'How much context should I give?' });
+      expect(states).toHaveLength(2);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the valid question on Decision timeout without asking the Interviewer again', async () => {
+    const { fetcher, decisionFor } = qualityDecision();
+    fetcher.mockRejectedValueOnce(new DOMException('Timed out', 'TimeoutError'));
+    const responses = vi.fn(createFixtureResponsesAdapter().create);
+    const { runtime, root } = await setupRuntime({ responses: { create: responses }, decisionFor });
+    try {
+      const activities = createActivityRecorder({ kind: 'prepare', interviewId: 'decision-timeout' });
+      const prepared = await runtime.prepare(request('decision-timeout', 1), activities);
+      expect(prepared.questions).toHaveLength(1);
+      expect(responses).toHaveBeenCalledTimes(1);
+      expect(activities.snapshot()).toContainEqual(expect.objectContaining({
+        name: 'decision-api', status: 'failed',
+        meta: expect.objectContaining({ decisionErrorCode: 'timeout' }),
+      }));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not spend another correction when the spoken question used the retry', async () => {
+    const { fetcher, decisionFor } = qualityDecision({ stage_realism: 'contrived' });
+    const fixture = createFixtureResponsesAdapter();
+    const responses = vi.fn<ResponsesAdapter['create']>(async (input) => {
+      const reply = await fixture.create(input);
+      if (input.instructions.includes('Correct this issue:')) return reply;
+      const output = JSON.parse(reply.outputText);
+      output.questions[0].text = 'A question without punctuation';
+      return { ...reply, outputText: JSON.stringify(output) };
+    });
+    const { runtime, root } = await setupRuntime({ responses: { create: responses }, decisionFor });
+    try {
+      await expect(runtime.prepare(request('shared-correction', 1))).resolves.toMatchObject({
+        questions: [expect.objectContaining({ text: expect.stringMatching(/[.?]$/) })],
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(responses).toHaveBeenCalledTimes(2);
+      expect(responses.mock.calls[1][0].instructions).not.toContain('stage_realism: contrived');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('checks a probe and observe feedback but leaves final review alone', async () => {
+    const { states, decisionFor } = qualityDecision({
+      single_focus: 'overloaded',
+      actionable_coaching: 'generic_or_scripted',
+    });
+    const responses = vi.fn(createFixtureResponsesAdapter().create);
+    const { runtime, root } = await setupRuntime({ responses: { create: responses }, decisionFor });
+    try {
+      const prepared = await runtime.prepare(request('probe-observe-gate', 1));
+      const turn = submittedTurn(prepared, 0, 'observed', 'answer-version');
+      const submitted = await runtime.submitTurn(turn);
+      expect(submitted).toMatchObject({ status: 'completed', followUp: expect.objectContaining({ text: expect.any(String) }) });
+      await expect(runtime.coachFeedback(turn)).resolves.toMatchObject({ status: 'ready' });
+      const operations = responses.mock.calls.map(([input]) => input);
+      expect(operations.filter(({ operation }) => operation === 'proposeProbe')).toHaveLength(2);
+      expect(operations.filter(({ operation }) => operation === 'observe')).toHaveLength(2);
+      expect(states.slice(1)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ questions: [expect.objectContaining({ text: submitted.followUp?.text })] }),
+        expect.objectContaining({ question: turn.question.text, coachText: expect.any(String) }),
+      ]));
+      expect(states).toHaveLength(3);
+      await expect(runtime.review(turn)).resolves.not.toBeNull();
+      expect(states).toHaveLength(3);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('prewarms setup research, reuses it for prepare, and invalidates by fingerprint or clear', async () => {
     const root = path.resolve('desktop', `.test-setup-research-cache-${randomUUID()}`);
     const store = new AgentAssetStore(defaultRoot, path.join(root, 'profile'));
@@ -280,17 +505,54 @@ describe('agent runtime acceptance', () => {
       expect(started.questions).toHaveLength(1);
       expect(startActivities.snapshot().map(({ name }) => name)).not.toContain('interviewer/research');
 
-      await runtime.prewarmSetupResearch({
+      const changedRole = {
         ...preparedRequest,
         publicContext: { ...preparedRequest.publicContext, role: 'Platform engineer' },
-      }, adapters);
+      };
+      await runtime.prewarmSetupResearch(changedRole, adapters);
       expect(researchCalls).toBe(2);
 
-      runtime.clearSetupResearch('setup-research');
-      await runtime.prewarmSetupResearch(preparedRequest, adapters);
+      const prompt = path.join(store.localRoot, 'skills', 'research', 'SKILL.md');
+      await writeFile(prompt, `${await readFile(prompt, 'utf8')}\nAsk about this team.\n`);
+      await runtime.prewarmSetupResearch(changedRole, adapters);
       expect(researchCalls).toBe(3);
+
+      runtime.clearSetupResearch('setup-research');
+      await runtime.prewarmSetupResearch(changedRole, adapters);
+      expect(researchCalls).toBe(4);
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('lets setup research continue beyond the former 150-second deadline', async () => {
+    let startResearch!: () => void;
+    let releaseResearch!: () => void;
+    const started = new Promise<void>((resolve) => { startResearch = resolve; });
+    const gate = new Promise<void>((resolve) => { releaseResearch = resolve; });
+    const harness = await setupResearchRuntime('long-budget', async () => {
+      startResearch();
+      await gate;
+    });
+    vi.useFakeTimers();
+    let outcome: 'resolved' | unknown;
+    const research = harness.runtime.prewarmSetupResearch(
+      setupResearchRequest('start-long-budget', 'setup-long-budget'),
+      harness.adapters,
+    ).then(() => { outcome = 'resolved'; }, (error) => { outcome = error; });
+    try {
+      await started;
+      expect(OPERATION_DEADLINES.research).toBe(600_000);
+      await vi.advanceTimersByTimeAsync(150_001);
+      expect(outcome).toBeUndefined();
+      releaseResearch();
+      await research;
+      expect(outcome).toBe('resolved');
+    } finally {
+      releaseResearch();
+      await research;
+      vi.useRealTimers();
+      await rm(harness.root, { recursive: true, force: true });
     }
   });
 
@@ -331,29 +593,75 @@ describe('agent runtime acceptance', () => {
     const researchGate = new Promise<void>((resolve) => { releaseResearch = resolve; });
     const harness = await setupResearchRuntime('concurrent', () => researchGate);
     const startRequest = setupResearchRequest('start-concurrent', 'setup-concurrent');
+    const prewarmActivities = createActivityRecorder({ kind: 'prefetch', interviewId: 'setup-concurrent', sequence: 1 });
+    const startActivities = createActivityRecorder({ kind: 'prepare', interviewId: 'start-concurrent' });
     let prewarm: Promise<void> | undefined;
     try {
-      prewarm = harness.runtime.prewarmSetupResearch(startRequest, harness.adapters);
+      prewarm = harness.runtime.prewarmSetupResearch(startRequest, harness.adapters, prewarmActivities);
       await vi.waitFor(
         () => expect(harness.researchCalls()).toBe(1),
         { timeout: 30_000 },
       );
       let started = false;
-      const start = harness.runtime.prepare(startRequest).then((reply) => {
+      const start = harness.runtime.prepare(startRequest, startActivities).then((reply) => {
         started = true;
         return reply;
       });
       await new Promise((resolve) => setTimeout(resolve, 100));
       expect(started).toBe(false);
       expect(harness.researchCalls()).toBe(1);
-
+      await vi.waitFor(() => expect(startActivities.snapshot()).toContainEqual(expect.objectContaining({
+        name: 'interviewer/research', status: 'running',
+      })), { timeout: 30_000 });
+      expect(started).toBe(false);
       releaseResearch();
       await prewarm;
       expect((await start).questions).toHaveLength(1);
       expect(harness.researchCalls()).toBe(1);
+      expect(startActivities.snapshot()).toContainEqual(expect.objectContaining({
+        name: 'interviewer/research', status: 'completed',
+      }));
     } finally {
       releaseResearch();
       await prewarm?.catch(() => {});
+      await rm(harness.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('researches packet links and explored pages and reruns when an explored page changes', async () => {
+    const harness = await setupResearchRuntime('explored');
+    const explored = {
+      id: 'explored-1',
+      kind: 'employer_public' as const,
+      title: 'PM-T Interview Prep',
+      locator: 'https://atoz.amazon.work/pmt-prep',
+      url: 'https://atoz.amazon.work/pmt-prep',
+      text: 'Prepare two stories for each leadership principle.',
+      contentHash: 'a'.repeat(64),
+    };
+    const base = {
+      ...setupResearchRequest('start-explored', 'setup-explored'),
+      privateExcerpts: [{
+        id: 'packet-1', label: 'Invite', locator: 'Invite', text: 'Job: https://amazon.jobs/en/jobs/123 today.',
+      }],
+      exploredSources: [explored],
+    };
+    try {
+      await harness.runtime.prewarmSetupResearch(base, harness.adapters);
+      expect(JSON.parse(harness.researchInputs[0]).publicLinks).toEqual([
+        'https://careers.example.com/role',
+        'https://atoz.amazon.work/pmt-prep',
+        'https://amazon.jobs/en/jobs/123',
+      ]);
+      await harness.runtime.prewarmSetupResearch(base, harness.adapters);
+      expect(harness.researchCalls()).toBe(1);
+
+      await harness.runtime.prepare({
+        ...base,
+        exploredSources: [{ ...explored, text: 'Updated prep.', contentHash: 'b'.repeat(64) }],
+      });
+      expect(harness.researchCalls()).toBe(2);
+    } finally {
       await rm(harness.root, { recursive: true, force: true });
     }
   }, 60_000);
@@ -506,7 +814,7 @@ describe('agent runtime acceptance', () => {
       ]));
       for (const prompt of prompts) {
         expect(prompt.instructions).toContain('Read each sentence in the voice of the announcer');
-        expect(prompt.instructions).toContain('Write plain English that a smart reader outside your field understands on one read.');
+        expect(prompt.instructions).not.toContain('Simple English:');
         expect(prompt.instructions).toContain('Humanizer: remove AI writing patterns');
         expect(prompt.instructions).toContain('Keep the existing JSON shape and scoring fields.');
         expect(prompt.instructions).not.toContain('python scripts/cya_scan.py');
@@ -789,6 +1097,101 @@ describe('agent runtime acceptance', () => {
     } finally {
       releaseFirstProbe();
       releaseCoach();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('replaces the latest committed answer and supersedes its unanswered follow-up', async () => {
+    const { responses, probes, observes } = scriptedProbes(() => 0);
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare({
+        ...request('replace-answer', 1),
+        maxFollowUpsPerQuestion: 3,
+      });
+      const original = submittedTurn(prepared, 0, 'replace-old', 'replace-old-answer');
+      const first = await runtime.submitTurn(original);
+      expect(first.followUp).not.toBeNull();
+      await runtime.coachCoverage(original);
+
+      const replacement: SubmittedTurn = {
+        ...original,
+        turnId: 'replace-new',
+        committedAnswer: {
+          version: 'replace-new-answer',
+          text: 'I weighed the trade-off and improved reliability by 30 percent.',
+        },
+        replacesTurn: {
+          turnId: original.turnId,
+          answerVersion: original.committedAnswer.version,
+        },
+      };
+      const reply = await runtime.submitTurn(replacement);
+      expect(reply.followUp?.text).toBe(PROBE_TEXTS[1]);
+      expect(probes()).toHaveLength(2);
+      expect(probes()[1]).toMatchObject({
+        followUpPolicy: { followUpsUsed: 0 },
+        answerHistory: { priorTurns: [] },
+      });
+      expect(await runtime.coachCoverage(original)).toBeNull();
+      await runtime.coachCoverage(replacement);
+      const review = await runtime.review({
+        interviewId: prepared.interviewId,
+        bundleRevision: prepared.bundleRevision,
+        evidenceRevision: prepared.evidenceRevision,
+        rubricVersion: prepared.rubricVersion,
+      });
+      expect(new Set(review?.observations.map(({ provenance }) => provenance.turnId)))
+        .toEqual(new Set([replacement.turnId]));
+      expect(observes()).toBe(2);
+
+      const staleFollowUp = followUpTurnFor(
+        prepared,
+        savedFollowUp(prepared.questions[0], original, first.followUp!.text),
+        'stale-follow-up',
+        'stale-follow-up-answer',
+      );
+      await expect(runtime.submitTurn(staleFollowUp))
+        .rejects.toThrow('Submitted answer is invalid or duplicated.');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the old committed answer when its replacement probe fails', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    let probes = 0;
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        if (input.operation === 'proposeProbe' && ++probes === 2) {
+          throw new AgentAdapterError('provider_unavailable', 'Replacement probe failed.');
+        }
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('replace-answer-failure', 1));
+      const original = submittedTurn(prepared, 0, 'failure-old', 'failure-old-answer');
+      const first = await runtime.submitTurn(original);
+      await runtime.coachCoverage(original);
+      const replacement = {
+        ...original,
+        turnId: 'failure-new',
+        committedAnswer: { version: 'failure-new-answer', text: 'A refined answer.' },
+        replacesTurn: {
+          turnId: original.turnId,
+          answerVersion: original.committedAnswer.version,
+        },
+      };
+      await expect(runtime.submitTurn(replacement)).resolves.toMatchObject({
+        status: 'failed',
+        followUp: null,
+      });
+      expect(await runtime.submitTurn(original)).toEqual(first);
+      await expect(runtime.coachFeedback(original)).resolves.toMatchObject({ status: 'ready' });
+      await expect(runtime.coachFeedback(replacement)).rejects.toThrow('stale');
+    } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
@@ -1141,10 +1544,18 @@ describe('agent runtime acceptance', () => {
 
   it('refills through the fixed fixture questions and generates unique questions beyond them', async () => {
     const fixture = createFixtureResponsesAdapter();
+    const previousSent: string[][] = [];
     const responses: ResponsesAdapter = {
-      create: async (input) => input.operation === 'proposeProbe'
-        ? { outputText: JSON.stringify({ followUp: null }), providerVersion: 'fixture-v1' }
-        : fixture.create(input),
+      create: async (input) => {
+        if (input.operation === 'proposeProbe') {
+          return { outputText: JSON.stringify({ followUp: null }), providerVersion: 'fixture-v1' };
+        }
+        if (input.operation === 'prepare') {
+          const { previousQuestions = [] } = JSON.parse(input.input) as { previousQuestions?: { text: string }[] };
+          previousSent.push(previousQuestions.map(({ text }) => text));
+        }
+        return fixture.create(input);
+      },
     };
     const { root, runtime } = await setupRuntime({ responses });
     try {
@@ -1169,6 +1580,9 @@ describe('agent runtime acceptance', () => {
       expect(new Set(generated.map(({ text }) => text.trim().toLowerCase())).size).toBe(5);
       expect(generated[3].id).toBe('extended-question-1');
       expect(generated[4].id).toBe('extended-question-2');
+      // Each prefetch sends every earlier question, and no draft needed a correction.
+      expect(previousSent).toHaveLength(5);
+      expect(previousSent.at(-1)).toEqual(generated.slice(0, -1).map(({ text }) => text));
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -1176,18 +1590,17 @@ describe('agent runtime acceptance', () => {
 
   it('does not append duplicate generated IDs or text and permits a clean retry', async () => {
     const fixture = createFixtureResponsesAdapter();
-    let duplicates = true;
     let prepareCalls = 0;
     const responses: ResponsesAdapter = {
       create: async (input) => {
         const reply = await fixture.create(input);
         if (input.operation !== 'prepare') return reply;
         prepareCalls += 1;
-        if (prepareCalls > 1 && duplicates) {
-          duplicates = false;
+        // The duplicate survives the in-call correction, so the whole prefetch fails.
+        if (prepareCalls === 2 || prepareCalls === 3) {
           const output = JSON.parse(reply.outputText) as { questions: { id: string; text: string }[] };
           output.questions[0].id = 'project-led';
-          output.questions[0].text = 'Tell me about a project you led from start to finish.';
+          output.questions[0].text = 'Tell me about a project you led from start to finish?';
           return { ...reply, outputText: JSON.stringify(output) };
         }
         return reply;
@@ -1199,6 +1612,7 @@ describe('agent runtime acceptance', () => {
       const failed = await runtime.prefetch(prefetchRequest(prepared, prepared.questions[0].id, 1));
       expect(failed.status).toBe('failed');
       expect(failed.question).toBeNull();
+      expect(prepareCalls).toBe(3);
       const retry = await runtime.prefetch(prefetchRequest(prepared, prepared.questions[0].id, 2));
       expect(retry.status).toBe('completed');
       expect(retry.question?.id).toBe('trade-off');
@@ -1350,6 +1764,46 @@ describe('agent runtime acceptance', () => {
     }
   });
 
+  it('runs the Coach turn the candidate is waiting on before restored backlog', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    const observed: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        if (input.operation === 'observe') {
+          observed.push(input.correlation.requestId.split(':')[1]);
+          if (observed.length === 1) await firstGate;
+        }
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare({ ...request('restore-priority', 1), maxFollowUpsPerQuestion: 3 });
+      const base = prepared.questions[0];
+      const first = submittedTurn(prepared, 0, 'priority-turn-0', 'priority-answer-0');
+      const firstFollowUp = savedFollowUp(base, first, PROBE_TEXTS[0]);
+      const second = followUpTurnFor(prepared, firstFollowUp, 'priority-turn-1', 'priority-answer-1');
+      const secondFollowUp = savedFollowUp(base, second, PROBE_TEXTS[1], 1);
+      const third = followUpTurnFor(prepared, secondFollowUp, 'priority-turn-2', 'priority-answer-2');
+      const turns = [first, second, third];
+      runtime.closeInterview(prepared.interviewId);
+      await runtime.prepare(savedAttemptRestore(prepared, [base, firstFollowUp, secondFollowUp], turns));
+      await vi.waitFor(() => expect(observed).toHaveLength(1));
+
+      const latest = runtime.coachFeedback(turns[2]);
+      releaseFirst();
+      await expect(latest).resolves.toMatchObject({ status: 'ready' });
+      expect(observed.slice(0, 2)).toEqual(['priority-turn-0', 'priority-turn-2']);
+      await expect(runtime.coachFeedback(turns[1])).resolves.toMatchObject({ status: 'ready' });
+      expect(observed).toEqual(['priority-turn-0', 'priority-turn-2', 'priority-turn-1']);
+    } finally {
+      releaseFirst();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('retries the interviewer for a restored base answer without a second turn or Coach run', async () => {
     const { responses, probes, observes } = scriptedProbes((call) => (call === 4 ? 1 : 0));
     const { root, runtime } = await setupRuntime({ responses });
@@ -1445,6 +1899,43 @@ describe('agent runtime acceptance', () => {
       expect(probes()).toHaveLength(4);
       await runtime.coachCoverage(followUpTurn);
       expect(observes()).toBe(observed);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('restores saved questions that share text and sends unique text history to prefetch', async () => {
+    const { root, runtime, fixture } = await setupRuntime();
+    const create = vi.spyOn(fixture, 'create');
+    try {
+      const prepared = await runtime.prepare(request('restore-repeated-text', 1));
+      const [first] = prepared.questions;
+      // A 0.2.6 prefetch could repeat the model text with other anchors; migration removed both suffixes.
+      const repeated = {
+        ...first,
+        id: 'repeated-prefetch',
+        anchors: [{ ...first.anchors[0], id: 'impact', label: 'Customer impact' }],
+      };
+      const turns = [
+        submittedTurn(prepared, 0, 'repeated-first', 'repeated-first-answer'),
+        {
+          ...submittedTurn(prepared, 0, 'repeated-second', 'repeated-second-answer'),
+          question: { id: repeated.id, text: repeated.text },
+          rubric: repeated.anchors,
+        },
+      ];
+      runtime.closeInterview(prepared.interviewId);
+      const restore = savedAttemptRestore(prepared, [first, repeated], turns);
+      assertPrepareRequest(restore);
+      const restored = await runtime.prepare(restore);
+      assertPrepareReply(restored, restore);
+      expect(restored.questions).toEqual([first, repeated]);
+
+      await expect(runtime.prefetch(prefetchRequest(prepared, repeated.id, 1)))
+        .resolves.toMatchObject({ status: 'completed' });
+      const prefetch = create.mock.calls.filter(([input]) => input.operation === 'prepare').at(-1)![0];
+      expect(JSON.parse(prefetch.input).previousQuestions.map(({ text }: { text: string }) => text))
+        .toEqual([first.text]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -1665,7 +2156,24 @@ describe('agent runtime acceptance', () => {
         evidenceRevision: prepared.evidenceRevision,
         rubricVersion: prepared.rubricVersion,
         status: 'ready',
-        feedback: { strength: 'The answer includes a specific detail.', improvement: null },
+        feedback: {
+          strength: 'The answer includes a specific detail.',
+          improvement: null,
+          missedOpportunities: [],
+          answerStructure: turn.rubric.map(({ id }, index) => ({
+            anchorId: id,
+            text: `${index === 0 ? 'Open with' : 'Then keep'} the detail you already gave for this part.`,
+          })),
+          rewrite: {
+            text: `${turn.committedAnswer.text} ${FIXTURE_REWRITE_FRAME}`,
+            evidenceSpans: [{
+              start: 0,
+              end: turn.committedAnswer.text.length,
+              quote: turn.committedAnswer.text,
+            }],
+          },
+        },
+        observations: expect.any(Array),
       });
       await expect(runtime.coachFeedback({
         ...turn,
@@ -1771,11 +2279,207 @@ describe('agent runtime acceptance', () => {
       });
       expect(asideRequest?.input).not.toContain('privateExcerpts');
       expect(asideRequest?.instructions).toContain(
-        'Format your answer in concise Markdown. Put numbered or bulleted items on separate lines and use bold for key terms. Do not use HTML.',
+        'Use concise Markdown. Put bullets on separate lines.',
       );
       expect(asideRequest?.maxOutputTokens).toBe(900);
       runtime.closeInterview(prepared.interviewId);
       await expect(runtime.askCoach(aside)).rejects.toThrow('stale');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the researched round method and retries a question that gives away the candidate’s choice', async () => {
+    const root = path.resolve('desktop', `.test-runtime-${randomUUID()}`);
+    const fixture = createFixtureResponsesAdapter();
+    const requests: ResponsesRequest[] = [];
+    const signal = 'Show the options you weighed with your partners.';
+    const method = 'Start with the decision, explain the options, and close with the result.';
+    const employerClaims = [{ id: 'signal', sourceId: 'guide', text: signal, quote: signal }];
+    const frameworkClaims = [{ id: 'method', sourceId: 'guide', text: method, quote: method }];
+    const stagePrepClaims = velocityClaims.filter(({ packetKind }) => packetKind === 'stage_prep');
+    const suggested = [
+      'Use the decision, options, and result structure. Choose the AKS agent runtime story.',
+      '- Start with the decision you owned.',
+      '- Name the options you weighed with your partners.',
+      '- Close with the measured result.',
+      'Likely probe: What would have changed your choice?',
+      'Trap: Don’t let “we” hide your role.',
+    ].join('\n');
+    let firstQuestionAttempts = 0;
+    const runtime = new AgentRuntime(new AgentAssetStore(defaultRoot, path.join(root, 'profile')), {
+      researchWithTools: {
+        async research() {
+          return {
+            providerVersion: 'fixture',
+            sources: [{
+              id: 'guide', kind: 'employer_public', title: 'Velocity Labs guide',
+              locator: 'https://velocity.example/manager-round',
+              url: 'https://velocity.example/manager-round',
+              text: `${signal}\n${method}`, contentHash: '',
+            }],
+            outputText: JSON.stringify({
+              roleScope: 'Modernize the deployment platform.', seniority: 'Principal', stage: velocityStage,
+              competencies: [], employerClaims, frameworkClaims, suppliedClaims: velocityClaims,
+              generalSuggestions: [], gaps: [], sourceStatus: 'grounded',
+            }),
+          };
+        },
+      },
+      responses: {
+        async create(input) {
+          requests.push(input);
+          if (input.schemaVersion === 'coach-aside-v1') {
+            return { providerVersion: 'fixture', outputText: JSON.stringify({ text: suggested }) };
+          }
+          const reply = await fixture.create(input);
+          if (input.operation === 'observe') {
+            const output = JSON.parse(reply.outputText);
+            output.observations[0] = { ...output.observations[0], rating: 'missing', quote: null };
+            output.feedback.missedOpportunities = [{
+              anchorId: output.observations[0].anchorId,
+              text: 'Name the options you weighed with your partners.',
+              claimId: 'signal',
+            }];
+            return { ...reply, outputText: JSON.stringify(output) };
+          }
+          if (input.operation !== 'prepare' || JSON.parse(input.input).previousQuestions?.length) return reply;
+          firstQuestionAttempts += 1;
+          const output = JSON.parse(reply.outputText);
+          output.questions[0].text = firstQuestionAttempts === 1 ? velocitySpoiler : velocityQuestion;
+          return { ...reply, outputText: JSON.stringify(output) };
+        },
+      },
+    }, 'fixture');
+    try {
+      const prepared = await runtime.prepare({
+        ...request('velocity', 1),
+        publicContext: { company: 'Velocity Labs', role: velocityRole },
+        interviewType: '',
+        privateExcerpts: velocityExcerpts,
+      });
+      const question = prepared.questions[0];
+      expect(question.text).toBe(velocityQuestion);
+      await expect(runtime.prefetch(prefetchRequest(prepared, question.id, 1)))
+        .resolves.toMatchObject({ status: 'completed' });
+      const prepares = requests.filter(({ operation }) => operation === 'prepare');
+      expect(prepares).toHaveLength(3);
+      expect(prepares[1].instructions).toContain("Remove the candidate's specific choices or results");
+      for (const { input } of prepares) {
+        expect(JSON.parse(input)).toMatchObject({ level: 'Principal', interviewType: velocityStage });
+      }
+
+      const turn = submittedTurn(prepared, 0, 'velocity-turn', 'velocity-answer');
+      const ids = {
+        interviewId: turn.interviewId, bundleRevision: turn.bundleRevision,
+        evidenceRevision: turn.evidenceRevision, rubricVersion: turn.rubricVersion,
+      };
+      await runtime.submitTurn(turn);
+      await expect(runtime.coachFeedback(turn)).resolves.toMatchObject({
+        status: 'ready',
+        feedback: {
+          missedOpportunities: [{
+            text: 'Name the options you weighed with your partners.',
+            claimId: 'signal',
+            source: 'velocity.example/manager-round',
+          }],
+        },
+      });
+      expect(await runtime.review(ids)).not.toBeNull();
+      await expect(runtime.askCoach({
+        ...ids, requestId: 'velocity-aside', question: turn.question, rubric: turn.rubric,
+        message: 'What approach should I use?', history: [],
+      })).resolves.toMatchObject({ text: suggested });
+      const aside = requests.find(({ schemaVersion }) => schemaVersion === 'coach-aside-v1')!;
+      expect(aside.instructions).toContain('Apply the method for this company and round');
+      expect(JSON.parse(aside.input).roleBrief).toMatchObject({
+        employerClaims, frameworkClaims, suppliedClaims: velocityClaims, generalSuggestions: [],
+      });
+      const coachingRequests = requests.filter(({ operation, schemaVersion }) =>
+        operation === 'observe' || (operation === 'review' && schemaVersion !== 'coach-aside-v1'));
+      expect(coachingRequests.map(({ operation }) => operation)).toEqual(['observe', 'review']);
+      for (const { input } of coachingRequests) {
+        expect(JSON.parse(input).coachingContext).toEqual({
+          role: velocityRole, company: 'Velocity Labs', interviewType: velocityStage,
+          employerClaims, frameworkClaims, stagePrepClaims: [stagePrepClaims[4], ...stagePrepClaims.slice(0, 4)],
+          generalSuggestions: [],
+        });
+      }
+
+      expect(prepared.sourceLabels).toMatchObject({ guide: 'velocity.example/manager-round' });
+      runtime.closeInterview('velocity');
+      const restored = await runtime.prepare(structuredClone({
+        ...request('velocity', 2),
+        publicContext: { company: 'Velocity Labs', role: velocityRole },
+        interviewType: '',
+        privateExcerpts: velocityExcerpts,
+        restore: {
+          bundleRevision: prepared.bundleRevision,
+          evidenceRevision: prepared.evidenceRevision,
+          rubricVersion: prepared.rubricVersion,
+          questions: [question],
+          answeredTurns: [],
+          nextQuestionIndex: 0,
+          roleBrief: prepared.roleBrief,
+          sourceLabels: prepared.sourceLabels,
+          sourceCount: prepared.sourceCount,
+          sourceStatus: prepared.sourceStatus,
+          warnings: prepared.warnings,
+        },
+      }));
+      expect(restored.sourceLabels).toEqual(prepared.sourceLabels);
+      const restoredTurn = submittedTurn(restored, 0, 'velocity-restored-turn', 'velocity-restored-answer');
+      await runtime.submitTurn(restoredTurn);
+      await expect(runtime.coachFeedback(restoredTurn)).resolves.toMatchObject({
+        status: 'ready',
+        feedback: {
+          missedOpportunities: [{ claimId: 'signal', source: 'velocity.example/manager-round' }],
+        },
+      });
+    } finally {
+      runtime.closeInterview('velocity');
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('regenerates Coach guidance that uses abstract framing', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    const supplied = 'My take: lead with your deployment decision, then explain what evidence would change it. Treat the pilot deadline as a decision about scope, not as a reason to lower the evidence bar for refunds.';
+    let coachCalls = 0;
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        if (input.operation === 'review' && input.schemaVersion === 'coach-aside-v1') {
+          coachCalls += 1;
+          return {
+            providerVersion: 'fixture-responses-v1',
+            outputText: JSON.stringify({
+              text: coachCalls === 1
+                ? supplied
+                : 'Name the work you will delay and why. Then explain what change would make you bring it back.',
+            }),
+          };
+        }
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare(request('coach-style', 1));
+      const question = prepared.questions[0];
+      const reply = await runtime.askCoach({
+        interviewId: prepared.interviewId,
+        requestId: 'coach-style-request',
+        bundleRevision: prepared.bundleRevision,
+        evidenceRevision: prepared.evidenceRevision,
+        rubricVersion: prepared.rubricVersion,
+        question: { id: question.id, text: question.text },
+        rubric: question.anchors,
+        message: 'How should I explain the scope change?',
+        history: [],
+      });
+      expect(reply.text).toBe('Name the work you will delay and why. Then explain what change would make you bring it back.');
+      expect(coachCalls).toBe(2);
+      runtime.closeInterview(prepared.interviewId);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stageCopilotRuntime } from './ensure-copilot-runtime.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const archIndex = process.argv.indexOf('--arch');
@@ -28,7 +29,7 @@ function run(command, args) {
 }
 
 run(process.execPath, ['scripts/ensure-foundry-local-runtime.mjs', '--target', target]);
-run(process.execPath, ['scripts/ensure-copilot-runtime.mjs', '--target', target]);
+await stageCopilotRuntime(target);
 
 const builder = path.join(root, 'node_modules', 'electron-builder', 'cli.js');
 const args = [builder, '--win', `--${arch}`, '--publish', 'never'];

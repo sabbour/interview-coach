@@ -1,6 +1,7 @@
 {
   "type": "object",
   "properties": {
+    "coachingContext": { "$ref": "#/definitions/coachingContext" },
     "turn": { "$ref": "#/definitions/submittedTurn" },
     "answerHistory": {
       "type": "object",
@@ -41,6 +42,43 @@
     }
   },
   "definitions": {
+    "coachingContext": {
+      "type": "object",
+      "properties": {
+        "role": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "company": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "interviewType": { "type": ["string", "null"], "maxLength": 200 },
+        "employerClaims": { "type": "array", "items": { "$ref": "#/definitions/coachingClaim" }, "maxItems": 6 },
+        "frameworkClaims": { "type": "array", "items": { "$ref": "#/definitions/coachingClaim" }, "maxItems": 6 },
+        "stagePrepClaims": { "type": "array", "items": { "$ref": "#/definitions/coachingClaim" }, "maxItems": 6 },
+        "generalSuggestions": { "type": "array", "items": { "$ref": "#/definitions/coachingSuggestion" }, "maxItems": 6 }
+      },
+      "required": ["role", "interviewType", "employerClaims", "frameworkClaims", "stagePrepClaims", "generalSuggestions"],
+      "additionalProperties": false
+    },
+    "coachingClaim": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sourceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "quote": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "packetKind": { "const": "stage_prep" },
+        "packetField": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["id", "sourceId", "text", "quote"],
+      "additionalProperties": false
+    },
+    "coachingSuggestion": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "label": { "const": "general" }
+      },
+      "required": ["id", "text", "label"],
+      "additionalProperties": false
+    },
     "submittedTurn": {
       "type": "object",
       "properties": {
@@ -51,7 +89,8 @@
         "committedAnswer": { "type": "object", "properties": { "version": { "type": "string" }, "text": { "type": "string" } }, "required": ["version", "text"], "additionalProperties": false },
         "evidenceRevision": { "type": "string" },
         "bundleRevision": { "type": "string" },
-        "rubricVersion": { "type": "string" }
+        "rubricVersion": { "type": "string" },
+        "mode": { "enum": ["interview", "case", "writing"] }
       },
       "required": ["interviewId", "turnId", "question", "rubric", "committedAnswer", "evidenceRevision", "bundleRevision", "rubricVersion"],
       "additionalProperties": false

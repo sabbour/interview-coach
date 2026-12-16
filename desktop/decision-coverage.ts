@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import type { CoachingContext, RoleBrief } from '@agent-core';
+import type { ActivityRecorder } from './activity';
 import type { RubricAnchor } from './contracts';
 import {
   DecisionShadowError,
@@ -40,6 +42,7 @@ export type DecisionTrace = {
 };
 
 const decisionErrorCodes = new Set([
+  'endpoint_invalid',
   'key_required',
   'rate_limited',
   'timeout',
@@ -74,6 +77,27 @@ function makeDecisionTrace(
 }
 
 const TIMEOUT_MS = 15_000;
+const QUALITY_TIMEOUT_MS = 2_500;
+
+export function startDecisionActivity(activities?: ActivityRecorder) {
+  const activity = activities?.start('tool', 'decision-api', { decisionOperation: 'classify' });
+  return (trace: DecisionTrace) => {
+    const meta = {
+      decisionStatus: trace.status,
+      ...(trace.source ? { decisionSource: trace.source } : {}),
+      ...(trace.operation ? { decisionOperation: trace.operation } : {}),
+      decisionStartedAt: trace.startedAt,
+      decisionEndedAt: trace.endedAt,
+      decisionDurationMs: trace.durationMs,
+      decisionErrorCode: trace.errorCode,
+    };
+    if (trace.status === 'failed' || trace.status === 'unavailable') {
+      activity?.fail(trace.errorCode ?? 'provider_unavailable', meta);
+    } else {
+      activity?.complete(meta);
+    }
+  };
+}
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -113,30 +137,36 @@ export function buildCoveragePayload(
   };
 }
 
-function validChoiceAnswer(value: unknown) {
+type ChoiceAnswer = {
+  choice: string;
+  confidence: number;
+  probabilities: Record<string, number>;
+};
+
+function validChoiceAnswer(value: unknown, choices: readonly string[]): value is ChoiceAnswer {
   if (!isRecord(value)
       || !exactKeys(value, ['choice', 'confidence', 'probabilities', 'type'])
       || value.type !== 'choice'
-      || (value.choice !== 'covered' && value.choice !== 'missing')
+      || typeof value.choice !== 'string' || !choices.includes(value.choice)
       || typeof value.confidence !== 'number'
       || !Number.isFinite(value.confidence)
       || value.confidence < 0
       || value.confidence > 1
       || !isRecord(value.probabilities)
-      || !exactKeys(value.probabilities, ['covered', 'missing'])) return false;
+      || !exactKeys(value.probabilities, choices)) return false;
   const probabilities = value.probabilities;
-  return ['covered', 'missing'].every((key) =>
+  return choices.every((key) =>
       typeof probabilities[key] === 'number'
       && Number.isFinite(probabilities[key] as number)
       && (probabilities[key] as number) >= 0
       && (probabilities[key] as number) <= 1);
 }
 
-function validateCoverageReply(
+function validateChoiceReply(
   value: unknown,
   model: string,
-  anchors: readonly RubricAnchor[],
-): DecisionCoverageSummary {
+  questions: Record<string, { criteria: Record<string, string> }>,
+) {
   if (!isRecord(value)
     || !exactKeys(value, ['model', 'answers', 'usage'])
     || typeof value.model !== 'string'
@@ -152,25 +182,36 @@ function validateCoverageReply(
   if (actualModel !== expectedModel && actualModel !== `microsoft-${expectedModel}`) {
     throw new DecisionShadowError('Decision-1 coverage response model does not match.');
   }
-  const keys = anchors.map((_, index) => `criterion_${index}`);
-  const answers = value.answers as JsonRecord;
-  if (!exactKeys(answers, keys)
-    || !keys.every((key) => validChoiceAnswer(answers[key]))) {
-    throw new DecisionShadowError('Decision-1 coverage response is incomplete.');
+  const answers: Record<string, ChoiceAnswer> = {};
+  if (!exactKeys(value.answers, Object.keys(questions))) {
+    throw new DecisionShadowError('Decision-1 response is incomplete.');
   }
+  for (const [key, question] of Object.entries(questions)) {
+    const answer = value.answers[key];
+    if (!validChoiceAnswer(answer, Object.keys(question.criteria))) {
+      throw new DecisionShadowError('Decision-1 response is incomplete.');
+    }
+    answers[key] = answer;
+  }
+  return { model: value.model, answers };
+}
+
+function summarizeCoverage(
+  reply: ReturnType<typeof validateChoiceReply>,
+  anchors: readonly RubricAnchor[],
+): DecisionCoverageSummary {
   const classifiedAnchors: DecisionAnchorClassification[] = anchors.map((anchor, index) => {
-    const answerRecord = answers[keys[index]] as JsonRecord;
-    const probabilities = answerRecord.probabilities as JsonRecord;
+    const answer = reply.answers[`criterion_${index}`];
     return {
       anchorId: anchor.id,
       label: anchor.label,
-      choice: answerRecord.choice as Choice,
-      confidence: answerRecord.confidence as number,
-      coveredProbability: probabilities.covered as number,
+      choice: answer.choice as Choice,
+      confidence: answer.confidence,
+      coveredProbability: answer.probabilities.covered,
     };
   });
   return {
-    model: value.model,
+    model: reply.model,
     coveredAnchorIds: classifiedAnchors
       .filter((anchor) => anchor.choice === 'covered')
       .map((anchor) => anchor.anchorId),
@@ -215,60 +256,78 @@ async function readBoundedJson(response: Response) {
   }
 }
 
-export function createDecisionCoverageClient(options: {
+type DecisionConnection = {
   endpoint: string;
   model: string;
   apiKey: string;
   fetch?: Fetch;
-  onRequestStart?: () => void;
-}) {
-  const url = normalizeDecisionEndpoint(options.endpoint);
+};
+
+async function requestChoices(
+  options: DecisionConnection,
+  url: URL,
+  payload: { model: string; state: string; questions: Record<string, {
+    type: string;
+    instructions: string;
+    criteria: Record<string, string>;
+  }> },
+  signal: AbortSignal,
+  onRequestStart?: () => void,
+) {
+  const body = JSON.stringify(payload);
+  if (Buffer.byteLength(body) > MAX_DECISION_REQUEST_BYTES) {
+    throw new DecisionShadowError('Decision-1 request exceeds the size limit.');
+  }
+  if (!options.apiKey) {
+    throw new DecisionShadowError('Decision-1 API key is required.', 'key_required');
+  }
   const fetcher = options.fetch ?? globalThis.fetch;
-  async function classifyDetailed(
-    answer: string,
-    anchors: readonly RubricAnchor[],
-  ): Promise<DecisionCoverageSummary> {
-    const body = JSON.stringify(buildCoveragePayload(options.model, answer, anchors));
-    if (new TextEncoder().encode(body).byteLength > MAX_DECISION_REQUEST_BYTES) {
-      throw new DecisionShadowError('Decision-1 coverage request exceeds the size limit.');
-    }
-    if (!options.apiKey) {
-      throw new DecisionShadowError('Decision-1 API key is required.', 'key_required');
-    }
-    let response: Response;
-    try {
-      options.onRequestStart?.();
-      response = await fetcher(url, {
-        method: 'POST',
-        redirect: 'error',
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-        headers: {
-          'api-key': options.apiKey,
-          'Content-Type': 'application/json',
-        },
-        body,
-      });
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'TimeoutError') {
-        throw new DecisionShadowError('Decision-1 coverage request timed out.', 'timeout');
-      }
-      const cause = error && typeof error === 'object'
-        ? (error as { cause?: unknown }).cause
-        : undefined;
-      if ([error, cause].some((value) =>
-        value instanceof Error && /redirect/i.test(value.message))) {
-        throw new DecisionShadowError('Decision-1 redirect was rejected.', 'redirect_rejected');
-      }
-      throw new DecisionShadowError('Decision-1 coverage request failed.');
-    }
+  onRequestStart?.();
+  let value: unknown;
+  try {
+    const response = await fetcher(url, {
+      method: 'POST',
+      redirect: 'error',
+      signal,
+      headers: {
+        'api-key': options.apiKey,
+        'Content-Type': 'application/json',
+      },
+      body,
+    });
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) {
         throw new DecisionShadowError('Decision-1 API key was rejected.', 'key_required');
       }
       if (response.status === 429) throw new DecisionShadowError('Decision-1 is rate limited.', 'rate_limited');
-      throw new DecisionShadowError('Decision-1 coverage is unavailable.');
+      throw new DecisionShadowError('Decision-1 is unavailable.');
     }
-    return validateCoverageReply(await readBoundedJson(response), options.model, anchors);
+    value = await readBoundedJson(response);
+  } catch (error) {
+    if (signal.aborted || (error instanceof DOMException && error.name === 'TimeoutError')) {
+      throw new DecisionShadowError('Decision-1 request timed out.', 'timeout');
+    }
+    if (error instanceof DecisionShadowError) throw error;
+    const cause = error && typeof error === 'object' ? (error as { cause?: unknown }).cause : undefined;
+    if ([error, cause].some((value) => value instanceof Error && /redirect/i.test(value.message))) {
+      throw new DecisionShadowError('Decision-1 redirect was rejected.', 'redirect_rejected');
+    }
+    throw new DecisionShadowError('Decision-1 request failed.');
+  }
+  return validateChoiceReply(value, payload.model, payload.questions);
+}
+
+export function createDecisionCoverageClient(options: DecisionConnection & {
+  onRequestStart?: () => void;
+}) {
+  const url = normalizeDecisionEndpoint(options.endpoint);
+  async function classifyDetailed(
+    answer: string,
+    anchors: readonly RubricAnchor[],
+  ): Promise<DecisionCoverageSummary> {
+    const reply = await requestChoices(options, url, buildCoveragePayload(options.model, answer, anchors),
+      AbortSignal.timeout(TIMEOUT_MS), options.onRequestStart);
+    return summarizeCoverage(reply, anchors);
   }
   return {
     classifyDetailed,
@@ -277,6 +336,147 @@ export function createDecisionCoverageClient(options: {
       return { model: summary.model, coveredAnchorIds: summary.coveredAnchorIds };
     },
   };
+}
+
+const questionCriteria = {
+  answer_spoiler: {
+    type: 'choice',
+    instructions: 'Look for candidate packet details in each question and its anchor labels. A project name alone is not a spoiler.',
+    criteria: {
+      clean: 'No question or label gives away the candidate’s solution, technology, tradeoff, or metric.',
+      spoils_answer: 'A question or label gives away a candidate packet solution, technology, tradeoff, or metric.',
+    },
+  },
+  stage_realism: {
+    type: 'choice',
+    instructions: 'Judge each question for this role, level, and interview stage.',
+    criteria: {
+      realistic: 'Each question is natural and plausible for this interview.',
+      contrived: 'A question feels artificial or does not fit this interview.',
+    },
+  },
+  single_focus: {
+    type: 'choice',
+    instructions: 'Judge the focus of each question.',
+    criteria: {
+      focused: 'Each question asks for one clear thing.',
+      overloaded: 'A question asks for several separate things at once.',
+    },
+  },
+};
+
+const coachingCriteria = {
+  company_method: {
+    type: 'choice',
+    instructions: 'Compare the coaching with the supplied company and stage claims.',
+    criteria: {
+      aligned: 'The coaching does not contradict the researched ownership or answer expectations.',
+      misaligned: 'The coaching contradicts the researched ownership or answer expectations.',
+    },
+  },
+  actionable_coaching: {
+    type: 'choice',
+    instructions: 'Judge whether this coaching gives advice the candidate can use for this question.',
+    criteria: {
+      concrete: 'The coaching gives specific guidance or reinforces a specific strength without writing a script.',
+      generic_or_scripted: 'The coaching gives generic advice or scripts the candidate’s answer.',
+    },
+  },
+};
+
+const qualityFailureChoices = new Set(['spoils_answer', 'contrived', 'overloaded', 'misaligned', 'generic_or_scripted']);
+
+export type DecisionQualityInput =
+  | {
+      role: string;
+      level: string | null;
+      interviewType: string | null;
+      roleBrief: RoleBrief;
+      questions: readonly { text: string; anchors: readonly Pick<RubricAnchor, 'label'>[] }[];
+    }
+  | (Pick<CoachingContext, 'role' | 'interviewType' | 'employerClaims' | 'frameworkClaims' | 'stagePrepClaims'>
+      & { question: string; coachText: string });
+
+export async function checkDecisionQuality(
+  options: DecisionConnection & { redact?: readonly string[] },
+  input: DecisionQualityInput,
+  deadlineAt: number,
+  activities?: ActivityRecorder,
+): Promise<string[]> {
+  const timeLeft = Math.min(QUALITY_TIMEOUT_MS, deadlineAt - Date.now() - 100);
+  if (!options.apiKey || !options.endpoint.trim() || !options.model.trim() || timeLeft <= 0) return [];
+  const recordTrace = startDecisionActivity(activities);
+  const startedAt = Date.now();
+  let url: URL;
+  try {
+    url = normalizeDecisionEndpoint(options.endpoint);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    recordTrace(makeDecisionTrace('unavailable', null, startedAt, 'endpoint_invalid'));
+    return [];
+  }
+  const bounded = (text: string, limit: number) =>
+    [options.apiKey, ...(options.redact ?? [])]
+      .reduce((value, secret) => secret ? value.replaceAll(secret, '[redacted]') : value, text)
+      .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [redacted]')
+      .replace(/([?&](?:api.?key|access_token|token|key|sig|signature|auth)=)[^&\s]*/gi, '$1[redacted]')
+      .replace(/(\b(?:api[_ -]?key|access[_ -]?token|password|secret)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
+      .slice(0, limit);
+  const claims = (items: readonly { text: string }[]) =>
+    items.slice(0, 6).map(({ text }) => bounded(text, 320));
+  const context = {
+    role: bounded(input.role, 300),
+    interviewType: input.interviewType && bounded(input.interviewType, 200),
+  };
+  const state = 'questions' in input ? {
+    ...context,
+    level: input.level && bounded(input.level, 200),
+    roleBrief: {
+      roleScope: bounded(input.roleBrief.roleScope, 800),
+      competencies: input.roleBrief.competencies.slice(0, 8).map(({ name }) => bounded(name, 100)),
+      candidateClaims: input.roleBrief.suppliedClaims
+        .filter(({ packetKind }) => packetKind === 'candidate_experience').slice(0, 16)
+        .map(({ packetField, text }) => ({ field: packetField, text: bounded(text, 320) })),
+    },
+    questions: input.questions.map(({ text, anchors }) => ({
+      text: bounded(text, 1_200),
+      anchorLabels: anchors.map(({ label }) => bounded(label, 120)),
+    })),
+  } : {
+    ...context,
+    employerClaims: claims(input.employerClaims),
+    frameworkClaims: claims(input.frameworkClaims),
+    stagePrepClaims: claims(input.stagePrepClaims),
+    question: bounded(input.question, 1_200),
+    coachText: bounded(input.coachText, 4_000),
+  };
+  const questions = 'questions' in input ? questionCriteria : coachingCriteria;
+  let requestStarted = false;
+  const abort = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const reply = await Promise.race([
+      requestChoices(options, url, { model: options.model, state: JSON.stringify(state), questions },
+        abort.signal, () => { requestStarted = true; }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          abort.abort();
+          reject(new DecisionShadowError('Decision-1 quality check timed out.', 'timeout'));
+        }, timeLeft);
+      }),
+    ]);
+    recordTrace(makeDecisionTrace('called', 'decision-api', startedAt));
+    return Object.entries(reply.answers)
+      .filter(([, { choice, confidence }]) => confidence >= 0.6 && qualityFailureChoices.has(choice))
+      .map(([criterion, { choice }]) => `${criterion}: ${choice}`);
+  } catch (error) {
+    if (!(error instanceof DecisionShadowError)) throw error;
+    recordTrace(makeDecisionTrace(requestStarted ? 'failed' : 'unavailable',
+      requestStarted ? 'decision-api' : null, startedAt, safeDecisionErrorCode(error)));
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export type DecisionCoverageCacheRequest = {

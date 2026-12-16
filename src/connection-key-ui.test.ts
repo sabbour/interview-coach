@@ -35,6 +35,18 @@ describe('saved connection key presentation', () => {
     ).placeholder).toBeUndefined();
   });
 
+  it('keeps a timed-out status distinct from a missing key', () => {
+    expect(keyFieldPresentation(
+      'https://saved.example',
+      { endpoint: 'https://saved.example', configured: false, error: 'timeout' },
+      '',
+    )).toMatchObject({
+      configured: false,
+      placeholder: undefined,
+      statusText: 'Saved-key status unavailable',
+    });
+  });
+
   it('uses a new draft for Test and restores the indicator after Cancel', () => {
     const draft = keyFieldPresentation(
       'https://saved.example',

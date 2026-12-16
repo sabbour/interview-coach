@@ -7,6 +7,7 @@ export type AgentOperation =
 
 export type RoleId = "interviewer" | "coach";
 export type SkillId = "research" | "prepare" | "probe" | "observe" | "review";
+export type PracticeMode = "interview" | "case" | "writing";
 
 export const DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION = 3;
 export const MAX_FOLLOW_UPS_PER_QUESTION = 5;
@@ -17,6 +18,10 @@ export const ACTIVITY_FAILURE_REASONS = [
   "Transport error",
   "Limit reached",
   "Search failed",
+  "Search cancelled",
+  "Search rate limited",
+  "Query had private details",
+  "Invalid search query",
   "DNS lookup failed",
   "Unsafe destination blocked",
   "Unsafe URL",
@@ -26,6 +31,10 @@ export const ACTIVITY_FAILURE_REASONS = [
   "Unsupported page type",
   "Unsupported file type",
   "Unsupported compression",
+  "Invalid compressed file",
+  "No readable page text",
+  "Page read cancelled",
+  "Research browser unavailable",
   "Unreadable PDF",
   "Too many redirects",
   "Invalid redirect",
@@ -145,6 +154,9 @@ export interface PrivateExcerpt {
   label: string;
   locator: string;
   text: string;
+  contentHash?: string;
+  extractionStatus?: "complete" | "partial" | "failed" | "empty";
+  extractionReason?: string;
 }
 
 export interface PublicLink {
@@ -211,6 +223,26 @@ export interface SourceExcerpt {
   url?: string;
   text: string;
   contentHash: string;
+  partial?: boolean;
+  partialReason?: "deadline";
+}
+
+export const PACKET_FIELDS = {
+  stage_prep: [
+    'company', 'stage', 'interviewer_role', 'focus_area', 'expected_question', 'case',
+    'answer_method', 'evaluation_signal', 'trap',
+  ],
+  target_role: ['company', 'title', 'level', 'team_charter', 'responsibility'],
+  candidate_experience: ['project', 'decision', 'technology_choice', 'trade_off', 'root_cause', 'metric', 'outcome'],
+  company_context: ['company', 'product_fact', 'team_fact'],
+} as const;
+
+export type PacketKind = keyof typeof PACKET_FIELDS;
+export type PacketField = (typeof PACKET_FIELDS)[PacketKind][number];
+
+export function packetFieldMatches(kind: unknown, field: unknown): boolean {
+  return typeof kind === 'string' && Object.hasOwn(PACKET_FIELDS, kind)
+    && (PACKET_FIELDS[kind as PacketKind] as readonly unknown[]).includes(field);
 }
 
 export interface SourcedClaim {
@@ -218,6 +250,8 @@ export interface SourcedClaim {
   text: string;
   sourceId: string;
   quote: string;
+  packetKind?: PacketKind;
+  packetField?: PacketField;
 }
 
 export interface GeneralSuggestion {
@@ -237,6 +271,7 @@ export type SourceStatus = "grounded" | "general_only" | "missing_sources";
 export interface RoleBrief {
   roleScope: string;
   seniority: string;
+  stage?: string;
   competencies: readonly Competency[];
   employerClaims: readonly SourcedClaim[];
   frameworkClaims?: readonly SourcedClaim[];
@@ -244,6 +279,16 @@ export interface RoleBrief {
   generalSuggestions: readonly GeneralSuggestion[];
   gaps: readonly string[];
   sourceStatus: SourceStatus;
+}
+
+export interface CoachingContext {
+  role: string;
+  company?: string;
+  interviewType: string | null;
+  employerClaims: readonly SourcedClaim[];
+  frameworkClaims: readonly SourcedClaim[];
+  stagePrepClaims: readonly SourcedClaim[];
+  generalSuggestions: readonly GeneralSuggestion[];
 }
 
 export interface ResearchResult {
@@ -285,11 +330,13 @@ export interface QuestionPreparationInput {
   requestId: string;
   evidenceRevision: string;
   role: string;
+  company?: string;
   interviewType: string | null;
   level: string | null;
   questionCount: number;
   brief: RoleBrief;
   previousQuestions?: readonly Readonly<{ id: string; text: string }>[];
+  mode?: PracticeMode;
 }
 
 export interface PreparedInterview {
@@ -312,6 +359,11 @@ export interface SubmittedTurn {
   readonly evidenceRevision: string;
   readonly bundleRevision: string;
   readonly rubricVersion: string;
+  readonly mode?: PracticeMode;
+  readonly replacesTurn?: Readonly<{
+    turnId: string;
+    answerVersion: string;
+  }>;
 }
 
 export interface AnswerHistoryContext {
@@ -394,7 +446,28 @@ export interface ObserveResult {
   feedback: {
     strength: string | null;
     improvement: string | null;
+    missedOpportunities?: readonly {
+      anchorId: string;
+      text: string;
+      claimId?: string;
+    }[];
+    answerStructure?: readonly AnswerStructureStep[];
+    rewrite?: AnswerRewrite | null;
   };
+}
+
+export interface AnswerStructureStep {
+  anchorId: string;
+  text: string;
+}
+
+export interface AnswerRewrite {
+  text: string;
+  evidenceSpans: readonly {
+    start: number;
+    end: number;
+    quote: string;
+  }[];
 }
 
 export interface ReviewPoint {
@@ -402,10 +475,23 @@ export interface ReviewPoint {
   text: string;
 }
 
+export interface CoachingRewrite {
+  questionId: string;
+  answerId: string;
+  observationIds: readonly string[];
+  text: string;
+  evidenceSpans: readonly {
+    start: number;
+    end: number;
+    quote: string;
+  }[];
+}
+
 export interface CoachingReview {
   keep: readonly ReviewPoint[];
   change: readonly ReviewPoint[];
   exercise: readonly ReviewPoint[];
+  rewrites?: readonly CoachingRewrite[];
 }
 
 export interface CoachReviewInput {
@@ -415,6 +501,8 @@ export interface CoachReviewInput {
   evidenceRevision: string;
   rubricVersion: string;
   observations: readonly Observation[];
+  committedAnswers?: readonly SubmittedTurn[];
+  coachingContext?: CoachingContext;
 }
 
 export interface AssessInput {
@@ -422,6 +510,7 @@ export interface AssessInput {
   question: PracticeQuestion;
   answer: CommittedAnswer;
   followUp: FollowUpPolicy;
+  coachingContext?: CoachingContext;
   interviewId?: string;
   requestId?: string;
   rubricVersion?: string;
@@ -437,6 +526,7 @@ export interface Assessment extends ObserveResult {
 
 export interface ReviewInput {
   evidenceRevision: string;
+  coachingContext?: CoachingContext;
   observations: readonly Observation[];
 }
 
@@ -463,6 +553,11 @@ export interface ResponsesRequest {
   };
   maxOutputTokens: number;
   store: false;
+  outputCorrection?: {
+    deadlineAt: number;
+    styleUsed?: boolean;
+    qualityInstructions?: string;
+  };
 }
 
 export interface ResponsesReply {
@@ -494,6 +589,7 @@ export interface Coach {
   observe(
     turn: SubmittedTurn,
     answerHistory?: AnswerHistoryContext,
+    coachingContext?: CoachingContext,
   ): Promise<AgentOutcome<ObserveResult>>;
   review(input: CoachReviewInput): Promise<AgentOutcome<CoachingReview>>;
 }

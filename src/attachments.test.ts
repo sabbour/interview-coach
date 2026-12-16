@@ -21,26 +21,57 @@ describe('packet attachments', () => {
     expect(remaining.map(({ file }) => file)).toEqual([pdf, laterPdf]);
   });
 
-  it('preserves packet text across raw chunk boundaries and emits at most ten packets', () => {
+  it('preserves packet text across raw chunk boundaries and reports the eleventh packet', async () => {
     const text = `${' '.repeat(12_000)}Role detail with preserved spaces.`;
     const packet = {
       id: 'packet-source',
       name: 'Role notes.txt',
       text,
-      file: new File([], 'Role notes.txt'),
+      file: new File([text], 'Role notes.txt'),
     };
-    const excerpts = buildPacketExcerpts([packet], 24_000);
+    const { excerpts } = await buildPacketExcerpts([packet], 24_000);
     expect(groupSetupExcerpts(excerpts)[0].text).toBe(text);
-    expect(excerpts[0].text).toBe(' '.repeat(12_000));
+    expect(excerpts).toHaveLength(1);
+    expect(excerpts[0].text).toBe(text);
 
     const elevenPackets = Array.from({ length: 11 }, (_, index) => ({
       id: `packet-${index + 1}`,
       name: `Packet ${index + 1}.txt`,
       text: `Role details ${index + 1}.`,
-      file: new File([], `Packet ${index + 1}.txt`),
+      file: new File([`Role details ${index + 1}.`], `Packet ${index + 1}.txt`),
     }));
-    const capped = groupSetupExcerpts(buildPacketExcerpts(elevenPackets, 24_000));
-    expect(capped).toHaveLength(10);
-    expect(capped.map(({ id }) => id)).not.toContain('packet-11');
+    const capped = await buildPacketExcerpts(elevenPackets, 24_000);
+    expect(groupSetupExcerpts(capped.excerpts).map(({ name }) => name)).toEqual(
+      elevenPackets.slice(0, 10).map(({ name }) => name),
+    );
+    expect(capped.packetSources[10]).toMatchObject({
+      name: 'Packet 11.txt', omission: 'packet_limit', omittedChars: elevenPackets[10].text.length,
+    });
+  });
+
+  it('keeps each eligible packet whole without a shared per-file budget', async () => {
+    const texts = ['a'.repeat(24_000), 'b'.repeat(24_000), 'Role detail from the third packet.'];
+    const files = texts.map((text, index) => new File([text], `Packet ${index + 1}.txt`));
+    const { excerpts, packetSources } = await buildPacketExcerpts(await createPackets(files), 24_000);
+    const groups = groupSetupExcerpts(excerpts);
+    expect(groups.map(({ name }) => name)).toEqual(files.map(({ name }) => name));
+    expect(groups[2].text).toBe(texts[2]);
+    expect(excerpts).toHaveLength(3);
+    expect(groups.map(({ text }) => text)).toEqual(texts);
+    expect(packetSources[0]).toMatchObject({ includedChars: texts[0].length, omittedChars: 0 });
+  });
+
+  it('omits exact duplicate bytes and keeps distinct same-name packets with identical extracted text', async () => {
+    const files = [
+      new File(['<b>Role notes</b>'], 'notes.html'),
+      new File(['<b>Role notes</b>'], 'copy.html'),
+      new File(['<i>Role notes</i>'], 'notes.html'),
+    ];
+    const packets = appendPackets([], await createPackets(files));
+    const { excerpts, packetSources } = await buildPacketExcerpts(packets, 24_000);
+    expect(excerpts.map(({ name, text }) => [name, text])).toEqual([
+      ['notes.html', 'Role notes'], ['notes (2).html', 'Role notes'],
+    ]);
+    expect(packetSources[1]).toMatchObject({ name: 'copy.html', omittedChars: 10, omission: 'duplicate' });
   });
 });

@@ -1,5 +1,9 @@
-import type { SetupRequest, SetupResult } from './setup-chat';
+import type { SetupRequest, SetupResearchUpdate, SetupResult } from './setup-chat';
 import type { ActivityMeta, ActivityStep } from './activity';
+import type {
+  ResearchBrowserBounds,
+  ResearchBrowserStatus,
+} from './browser-page-reader';
 import {
   isSafeActivityPageLabel,
   isSafeActivityQueryLabel,
@@ -7,6 +11,10 @@ import {
 import {
   isActivityFailureReason,
   MAX_FOLLOW_UPS_PER_QUESTION,
+  packetFieldMatches,
+  type AnswerRewrite,
+  type AnswerStructureStep,
+  type SourcedClaim,
 } from '../src/agent/types';
 
 type AgentOperation = 'research' | 'prepare' | 'proposeProbe' | 'observe' | 'review';
@@ -20,7 +28,7 @@ export const MAX_SPEECH_CAPTURE_SEGMENTS = 1_000;
 export const SPEECH_CAPTURE_DRAIN_MS = 8_000;
 export const MAX_PACKET_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_PACKET_PAGES = 30;
-export const MAX_PACKET_CHARS = 24_000;
+export const MAX_PACKET_CHARS = 250_000;
 export const SUBMIT_TURN_FAILED_MESSAGE = 'The answer was saved, but the interviewer could not prepare a follow-up.';
 export const SUBMIT_TURN_REJECTED_MESSAGE = 'The answer was saved, but the interviewer follow-up did not pass checks.';
 export type PacketExtractRequest = {
@@ -52,10 +60,11 @@ export type PracticeQuestion = {
 export type RoleBrief = {
   roleScope: string;
   seniority: string;
+  stage?: string;
   competencies: readonly { id: string; name: string; claimIds: readonly string[] }[];
   employerClaims: readonly { id: string; text: string; sourceId: string; quote: string }[];
   frameworkClaims?: readonly { id: string; text: string; sourceId: string; quote: string }[];
-  suppliedClaims: readonly { id: string; text: string; sourceId: string; quote: string }[];
+  suppliedClaims: readonly SourcedClaim[];
   generalSuggestions: readonly { id: string; text: string; label: 'general' }[];
   gaps: readonly string[];
   sourceStatus: SourceStatus;
@@ -69,6 +78,8 @@ export type SubmittedTurn = {
   evidenceRevision: string;
   bundleRevision: string;
   rubricVersion: string;
+  mode?: 'interview' | 'case' | 'writing';
+  replacesTurn?: { turnId: string; answerVersion: string };
 };
 type Observation = {
   id: string;
@@ -100,6 +111,13 @@ type CoachingReview = {
   keep: readonly { observationIds: readonly string[]; text: string }[];
   change: readonly { observationIds: readonly string[]; text: string }[];
   exercise: readonly { observationIds: readonly string[]; text: string }[];
+  rewrites?: readonly {
+    questionId: string;
+    answerId: string;
+    observationIds: readonly string[];
+    text: string;
+    evidenceSpans: readonly { start: number; end: number; quote: string }[];
+  }[];
 };
 type AgentProfileStatus = {
   ready: boolean;
@@ -114,11 +132,21 @@ export type PrepareRequest = {
   brief: string;
   questionCount: number;
   publicLinks: { url: string }[];
-  privateExcerpts: { id: string; label: string; locator: string; text: string }[];
+  privateExcerpts: {
+    id: string;
+    label: string;
+    locator: string;
+    text: string;
+    contentHash?: string;
+    extractionStatus?: 'complete' | 'partial' | 'failed' | 'empty';
+    extractionReason?: string;
+  }[];
   providerSettings: ProviderSettings;
   maxFollowUpsPerQuestion?: number;
   setupConversationId?: string;
   sample?: boolean;
+  mode?: 'interview' | 'case' | 'writing';
+  drill?: { question: PracticeQuestion };
   restore?: {
     bundleRevision: string;
     evidenceRevision: string;
@@ -127,13 +155,14 @@ export type PrepareRequest = {
     answeredTurns: readonly SubmittedTurn[];
     nextQuestionIndex: number;
     roleBrief: RoleBrief;
+    sourceLabels?: Record<string, string>;
     sourceCount: number;
     sourceStatus: SourceStatus;
     warnings: readonly AgentIssue[];
     evaluationObservationsByTurnId?: Record<string, {
       status: 'completed' | 'timeout' | 'unavailable';
       observations: readonly Observation[];
-      feedback: { strength: string | null; improvement: string | null } | null;
+      feedback: CoachFeedbackText | null;
     }>;
   };
 };
@@ -148,6 +177,8 @@ export type PrepareReply = {
   warnings: readonly AgentIssue[];
   backend: 'fixture' | 'foundry';
   roleBrief: RoleBrief;
+  // Short labels for claim sources (a page address or title), never excerpts.
+  sourceLabels?: Record<string, string>;
   activities?: readonly ActivityStep[];
 };
 export type ProbeReply = {
@@ -174,6 +205,14 @@ export type CoverageReply = {
 export type CoachFeedbackText = {
   strength: string | null;
   improvement: string | null;
+  missedOpportunities?: readonly {
+    anchorId: string;
+    text: string;
+    claimId?: string;
+    source?: string;
+  }[];
+  answerStructure?: readonly AnswerStructureStep[];
+  rewrite?: AnswerRewrite | null;
 };
 export type CoachFeedbackReply = {
   key: {
@@ -188,7 +227,9 @@ export type CoachFeedbackReply = {
 } & (
   | { status: 'ready'; feedback: CoachFeedbackText }
   | { status: 'unavailable'; feedback: null }
-);
+)& { observations?: readonly Observation[] };
+export const COACH_APPROACH_MESSAGE = 'How should I approach my answer to this question?';
+
 export type CoachAskRequest = {
   interviewId: string;
   requestId: string;
@@ -284,12 +325,20 @@ export type ProviderSettings = {
   decisionEndpoint: string;
   decisionDeployment: string;
   decisionCoverageEnabled: boolean;
+  decisionEnabledDefaultV2?: true;
   speechEndpoint: string;
   speechRegion: string;
   speechLocale: string;
   speechVoice: string;
   speechCoachVoice: string;
 };
+
+export function migrateDecisionEnabledDefault(settings: ProviderSettings, hasSavedKey: boolean): ProviderSettings {
+  if (!hasSavedKey || !settings.decisionEndpoint.trim()
+    || settings.decisionCoverageEnabled || settings.decisionEnabledDefaultV2) return settings;
+  return { ...settings, decisionCoverageEnabled: true, decisionEnabledDefaultV2: true };
+}
+
 export type ConnectionService = 'foundry' | 'decision' | 'speech';
 export type ConnectionErrorCode =
   | 'endpoint_invalid'
@@ -365,6 +414,8 @@ export type CloseReply = { closed: true };
 export type ClearSetupRequest = { conversationId: string };
 export type ClearSetupReply = { cleared: true };
 export type WindowStateReply = { maximized: boolean; minimized: boolean };
+export type ResearchBrowserBoundsRequest = ResearchBrowserBounds & { readId: string };
+export type ResearchBrowserCloseRequest = { readId: string };
 
 export type InterviewCoachAPI = {
   desktopWindow?: {
@@ -379,8 +430,15 @@ export type InterviewCoachAPI = {
     restoreDefaults: () => Promise<AgentStatusReply>;
     onActivity: (listener: (step: ActivityStep) => void) => () => void;
   };
+  researchBrowser: {
+    setSetupActive: (active: boolean) => Promise<void>;
+    setBounds: (request: ResearchBrowserBoundsRequest) => Promise<{ active: true }>;
+    close: (request: ResearchBrowserCloseRequest) => Promise<{ closed: true }>;
+    onStatus: (listener: (status: ResearchBrowserStatus) => void) => () => void;
+  };
   interview: {
     setup: (request: SetupRequest) => Promise<SetupResult>;
+    onSetupResearch: (listener: (update: SetupResearchUpdate) => void) => () => void;
     clearSetup: (request: ClearSetupRequest) => Promise<ClearSetupReply>;
     extractPacket: (request: PacketExtractRequest) => Promise<PacketExtractReply>;
     prepare: (request: PrepareRequest) => Promise<PrepareReply>;
@@ -477,7 +535,7 @@ function isActivityMeta(value: unknown): value is ActivityMeta | null {
   if (value === null) return true;
   if (!isRecord(value)
     || !Object.keys(value).every((key) => [
-      'sourceCount', 'coveredCount', 'totalCount', 'followUp', 'errorCode', 'failureReason', 'heading', 'body',
+      'sourceCount', 'coveredCount', 'totalCount', 'followUp', 'errorCode', 'failureReason', 'failureCause', 'heading', 'body',
       'toolName', 'skillName', 'pageLabel', 'queryLabel', 'fileName',
       'decisionStatus', 'decisionSource', 'decisionOperation', 'decisionStartedAt', 'decisionEndedAt',
       'decisionDurationMs', 'decisionErrorCode',
@@ -490,6 +548,20 @@ function isActivityMeta(value: unknown): value is ActivityMeta | null {
     && (value.failureReason === undefined || (
       string(value.failureReason, 1, 80)
       && isActivityFailureReason(value.failureReason)
+    ))
+    && (value.failureCause === undefined || (
+      isRecord(value.failureCause)
+      && exact(value.failureCause, [
+        'kind', 'code', ...(value.failureCause.httpStatus !== undefined ? ['httpStatus'] : []),
+        ...(value.failureCause.providerCode !== undefined ? ['providerCode'] : []), 'retryable',
+      ])
+      && ['http', 'timeout', 'transport', 'cancelled', 'limit', 'configuration', 'provider', 'query'].includes(String(value.failureCause.kind))
+      && string(value.failureCause.code, 1, 64) && /^[a-z0-9_-]+$/i.test(value.failureCause.code)
+      && (value.failureCause.httpStatus === undefined || (Number.isInteger(value.failureCause.httpStatus)
+        && Number(value.failureCause.httpStatus) >= 400 && Number(value.failureCause.httpStatus) <= 599))
+      && (value.failureCause.providerCode === undefined || (string(value.failureCause.providerCode, 1, 64)
+        && /^[a-z0-9_.:-]+$/i.test(value.failureCause.providerCode)))
+      && typeof value.failureCause.retryable === 'boolean'
     ))
     && (value.heading === undefined || string(value.heading, 1, 120))
     && (value.body === undefined || string(value.body, 0, 12_000))
@@ -528,7 +600,8 @@ function isActivityStep(value: unknown): value is ActivityStep {
     || ![
       'setup-planner', 'interviewer/research', 'interviewer/prepare', 'interviewer/probe',
       'coach/observe', 'coach/review', 'coach/ask-coach',
-      'web-search', 'web-fetch', 'read-file', 'search-files', 'find-files', 'decider', 'decision-api',
+      'web-search', 'web-fetch', 'browser-interaction', 'run-program', 'read-file',
+      'search-files', 'find-files', 'decider', 'decision-api',
       'skill-invocation',
       'thinking',
       'sample-question', 'local-answer-score', 'local-review',
@@ -539,6 +612,8 @@ function isActivityStep(value: unknown): value is ActivityStep {
     || !isActivityMeta(value.meta)) return false;
   const tool = value.name === 'web-search'
     || value.name === 'web-fetch'
+    || value.name === 'browser-interaction'
+    || value.name === 'run-program'
     || value.name === 'read-file'
     || value.name === 'search-files'
     || value.name === 'find-files'
@@ -620,7 +695,7 @@ function isAgentStatusReply(value: unknown): value is AgentStatusReply {
       && operation.agent === role
       && Number.isInteger(operation.deadlineMs)
       && Number(operation.deadlineMs) > 0
-      && Number(operation.deadlineMs) <= 180_000;
+      && Number(operation.deadlineMs) <= (name === 'research' ? 600_000 : 180_000);
   });
 }
 
@@ -661,16 +736,17 @@ function validEndpointField(value: unknown) {
 
 function isProviderSettings(value: unknown): value is ProviderSettings {
   return isRecord(value)
-    && exact(value, [
+    && exactOptional(value, [
       'responsesEndpoint', 'responsesDeployment', 'decisionEndpoint', 'decisionDeployment',
       'decisionCoverageEnabled',
       'speechEndpoint', 'speechRegion', 'speechLocale', 'speechVoice', 'speechCoachVoice',
-    ])
+    ], ['decisionEnabledDefaultV2'])
     && validEndpointField(value.responsesEndpoint)
     && string(value.responsesDeployment, 0, 128)
     && validEndpointField(value.decisionEndpoint)
     && string(value.decisionDeployment, 0, 128)
     && typeof value.decisionCoverageEnabled === 'boolean'
+    && (value.decisionEnabledDefaultV2 === undefined || value.decisionEnabledDefaultV2 === true)
     && validEndpointField(value.speechEndpoint)
     && string(value.speechRegion, 0, 63)
     && string(value.speechLocale, 5, 5)
@@ -913,7 +989,7 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
     || !exactOptional(value, [
       'interviewId', 'publicContext', 'interviewType',
       'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings',
-    ], ['maxFollowUpsPerQuestion', 'restore', 'sample', 'setupConversationId'])
+    ], ['maxFollowUpsPerQuestion', 'restore', 'sample', 'setupConversationId', 'mode', 'drill'])
     || !string(value.interviewId, 1, 128)
     || !isRecord(value.publicContext)
     || !exact(value.publicContext, ['company', 'role'])
@@ -940,38 +1016,54 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
       || Number(value.maxFollowUpsPerQuestion) < 0
       || Number(value.maxFollowUpsPerQuestion) > MAX_FOLLOW_UPS_PER_QUESTION)) return false;
   if (value.sample !== undefined && typeof value.sample !== 'boolean') return false;
+  if (value.mode !== undefined && !['interview', 'case', 'writing'].includes(String(value.mode))) return false;
+  if (value.drill !== undefined
+    && (!isRecord(value.drill) || !exact(value.drill, ['question'])
+      || !isPracticeQuestion(value.drill.question))) return false;
   if (value.restore !== undefined && !isRestoreState(value.restore)) return false;
   const ids = new Set<string>();
   return value.privateExcerpts.every((excerpt: unknown) => {
     if (!isRecord(excerpt)
-      || !exact(excerpt, ['id', 'label', 'locator', 'text'])
+      || !exactOptional(excerpt, ['id', 'label', 'locator', 'text'],
+        ['contentHash', 'extractionStatus', 'extractionReason'])
       || !string(excerpt.id, 1, 128)
       || ids.has(excerpt.id)
       || !string(excerpt.label, 1, 300)
       || !string(excerpt.locator, 1, 300)
-      || !string(excerpt.text, 1, 12_000)) return false;
+      || typeof excerpt.text !== 'string'
+      || excerpt.text.length > MAX_PACKET_CHARS
+      || (excerpt.text.length === 0 && excerpt.extractionStatus !== 'failed'
+        && excerpt.extractionStatus !== 'empty')
+      || (excerpt.contentHash !== undefined
+        && (!string(excerpt.contentHash, 64, 64) || !/^[a-f0-9]{64}$/i.test(excerpt.contentHash)))
+      || (excerpt.extractionStatus !== undefined
+        && !['complete', 'partial', 'failed', 'empty'].includes(String(excerpt.extractionStatus)))
+      || (excerpt.extractionReason !== undefined && !string(excerpt.extractionReason, 1, 200))) return false;
     ids.add(excerpt.id);
     return true;
   });
 }
 
-function isSourcedClaim(value: unknown) {
+function isSourcedClaim(value: unknown, supplied = false) {
   return isRecord(value)
-    && exact(value, ['id', 'text', 'sourceId', 'quote'])
+    && exactOptional(value, ['id', 'text', 'sourceId', 'quote'], supplied ? ['packetKind', 'packetField'] : [])
     && string(value.id, 1, 128)
     && string(value.text, 1, 2000)
     && string(value.sourceId, 1, 128)
-    && string(value.quote, 0, 2000);
+    && string(value.quote, 0, 2000)
+    && ((value.packetKind === undefined && value.packetField === undefined)
+      || (supplied && packetFieldMatches(value.packetKind, value.packetField)));
 }
 
 function isRoleBrief(value: unknown): value is RoleBrief {
   if (!isRecord(value)
     || !Object.keys(value).every((key) => [
       'roleScope', 'seniority', 'competencies', 'employerClaims', 'frameworkClaims',
-      'suppliedClaims', 'generalSuggestions', 'gaps', 'sourceStatus',
+      'suppliedClaims', 'generalSuggestions', 'gaps', 'sourceStatus', 'stage',
     ].includes(key))
     || !string(value.roleScope, 1, 500)
     || !string(value.seniority, 1, 200)
+    || (value.stage !== undefined && !string(value.stage, 1, 200))
     || !Array.isArray(value.competencies)
     || value.competencies.length > 30
     || !value.competencies.every((competency: unknown) => isRecord(competency)
@@ -981,14 +1073,14 @@ function isRoleBrief(value: unknown): value is RoleBrief {
       && strings(competency.claimIds, 40, 128))
     || !Array.isArray(value.employerClaims)
     || value.employerClaims.length > 60
-    || !value.employerClaims.every(isSourcedClaim)
+    || !value.employerClaims.every((claim: unknown) => isSourcedClaim(claim))
     || (value.frameworkClaims !== undefined
       && (!Array.isArray(value.frameworkClaims)
         || value.frameworkClaims.length > 12
-        || !value.frameworkClaims.every(isSourcedClaim)))
+        || !value.frameworkClaims.every((claim: unknown) => isSourcedClaim(claim))))
     || !Array.isArray(value.suppliedClaims)
     || value.suppliedClaims.length > 60
-    || !value.suppliedClaims.every(isSourcedClaim)
+    || !value.suppliedClaims.every((claim: unknown) => isSourcedClaim(claim, true))
     || !Array.isArray(value.generalSuggestions)
     || value.generalSuggestions.length > 40
     || !value.generalSuggestions.every((suggestion: unknown) => isRecord(suggestion)
@@ -1006,6 +1098,17 @@ function isRoleBrief(value: unknown): value is RoleBrief {
     && Object.hasOwn(value, 'generalSuggestions')
     && Object.hasOwn(value, 'gaps')
     && Object.hasOwn(value, 'sourceStatus');
+}
+
+// One short label per source the role brief cites; nothing else crosses with it.
+function isSourceLabels(value: unknown, roleBrief: RoleBrief): value is Record<string, string> {
+  if (!isRecord(value)) return false;
+  const sourceIds = new Set([
+    ...roleBrief.employerClaims,
+    ...(roleBrief.frameworkClaims ?? []),
+    ...roleBrief.suppliedClaims,
+  ].map(({ sourceId }) => sourceId));
+  return Object.entries(value).every(([sourceId, label]) => sourceIds.has(sourceId) && string(label, 1, 120));
 }
 
 function isPracticeQuestion(value: unknown): value is PracticeQuestion {
@@ -1041,6 +1144,7 @@ function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['re
       'bundleRevision', 'evidenceRevision', 'rubricVersion', 'questions', 'answeredTurns',
       'nextQuestionIndex', 'roleBrief', 'sourceCount', 'sourceStatus', 'warnings',
       ...(value.evaluationObservationsByTurnId === undefined ? [] : ['evaluationObservationsByTurnId']),
+      ...(value.sourceLabels === undefined ? [] : ['sourceLabels']),
     ])
     || typeof value.bundleRevision !== 'string'
     || !/^[a-f0-9]{64}$/.test(value.bundleRevision)
@@ -1057,6 +1161,7 @@ function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['re
     || Number(value.nextQuestionIndex) < value.answeredTurns.length
     || Number(value.nextQuestionIndex) > Number(value.questions.length)
     || !isRoleBrief(value.roleBrief)
+    || (value.sourceLabels !== undefined && !isSourceLabels(value.sourceLabels, value.roleBrief))
     || !Number.isInteger(value.sourceCount)
     || Number(value.sourceCount) < 0
     || Number(value.sourceCount) > 30
@@ -1076,8 +1181,7 @@ function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['re
       || !Array.isArray(saved.observations)
       || saved.observations.length > 200
       || !(saved.feedback === null
-        || (isRecord(saved.feedback)
-          && exact(saved.feedback, ['strength', 'improvement'])
+        || (isCoachFeedbackShape(saved.feedback, turns.get(turnId)!)
           && (saved.feedback.strength === null || string(saved.feedback.strength, 0, 1000))
           && (saved.feedback.improvement === null || string(saved.feedback.improvement, 0, 1000))))
       || (saved.status === 'completed' && saved.feedback === null)
@@ -1088,10 +1192,7 @@ function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['re
         && observation.questionId === turns.get(turnId)!.question.id
         && turns.get(turnId)!.rubric.some(({ id }) => id === observation.anchorId)))) return false;
   }
-  const ids = new Set(value.questions.map(({ id }) => id));
-  const text = new Set(value.questions.map(({ text }) =>
-    text.trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US')));
-  return ids.size === value.questions.length && text.size === value.questions.length;
+  return new Set(value.questions.map(({ id }) => id)).size === value.questions.length;
 }
 
 function isAgentIssue(value: unknown): value is AgentIssue {
@@ -1107,7 +1208,7 @@ function isPrepareReply(value: unknown, request: PrepareRequest): value is Prepa
     || !exactOptional(value, [
       'interviewId', 'bundleRevision', 'evidenceRevision', 'rubricVersion',
       'questions', 'sourceCount', 'sourceStatus', 'warnings', 'backend', 'roleBrief',
-    ], ['activities'])
+    ], ['activities', 'sourceLabels'])
     || !hasActivities(value)
     || value.interviewId !== request.interviewId
     || typeof value.bundleRevision !== 'string'
@@ -1124,14 +1225,16 @@ function isPrepareReply(value: unknown, request: PrepareRequest): value is Prepa
     || value.warnings.length > 20
     || !value.warnings.every(isAgentIssue)
     || (value.backend !== 'fixture' && value.backend !== 'foundry')
-    || !isRoleBrief(value.roleBrief)) return false;
+    || !isRoleBrief(value.roleBrief)
+    || (value.sourceLabels !== undefined && !isSourceLabels(value.sourceLabels, value.roleBrief))) return false;
   const ids = new Set<string>();
   const text = new Set<string>();
   return value.questions.every((question: unknown) => {
     const normalized = isPracticeQuestion(question)
       ? question.text.trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US')
       : null;
-    if (!isPracticeQuestion(question) || ids.has(question.id) || normalized === null || text.has(normalized)) return false;
+    if (!isPracticeQuestion(question) || ids.has(question.id) || normalized === null
+      || (!request.restore && text.has(normalized))) return false;
     ids.add(question.id);
     text.add(normalized);
     return true;
@@ -1189,10 +1292,10 @@ function isCancelPrefetchReply(value: unknown, request: CancelPrefetchRequest): 
 
 function isSubmittedTurn(value: unknown): value is SubmittedTurn {
   if (!isRecord(value)
-    || !exact(value, [
+    || !exactOptional(value, [
       'interviewId', 'turnId', 'question', 'rubric', 'committedAnswer',
       'evidenceRevision', 'bundleRevision', 'rubricVersion',
-    ])
+    ], ['replacesTurn', 'mode'])
     || !string(value.interviewId, 1, 128)
     || !string(value.turnId, 1, 128)
     || !isRecord(value.question)
@@ -1210,6 +1313,12 @@ function isSubmittedTurn(value: unknown): value is SubmittedTurn {
     || typeof value.bundleRevision !== 'string'
     || !/^[a-f0-9]{64}$/.test(value.bundleRevision)
     || !string(value.rubricVersion, 1, 128)) return false;
+  if (value.replacesTurn !== undefined
+    && (!isRecord(value.replacesTurn)
+      || !exact(value.replacesTurn, ['turnId', 'answerVersion'])
+      || !string(value.replacesTurn.turnId, 1, 128)
+      || !string(value.replacesTurn.answerVersion, 1, 128))) return false;
+  if (value.mode !== undefined && !['interview', 'case', 'writing'].includes(String(value.mode))) return false;
   const ids = new Set<string>();
   return value.rubric.every((anchor: unknown) => {
     if (!isRecord(anchor)
@@ -1343,11 +1452,74 @@ function isFeedbackLine(value: unknown) {
   return value === null || (string(value, 1, 1_000) && value.trim().length > 0);
 }
 
+function isMissedOpportunities(
+  value: unknown,
+): value is NonNullable<CoachFeedbackText['missedOpportunities']> {
+  return Array.isArray(value) && value.length <= 10 && value.every((item: unknown) =>
+    isRecord(item)
+    && exactOptional(item, ['anchorId', 'text'], ['claimId', 'source'])
+    && string(item.anchorId, 1, 128)
+    && string(item.text, 1, 1_000)
+    && item.text.trim().length > 0
+    && (item.claimId === undefined || string(item.claimId, 1, 128))
+    && (item.source === undefined || (string(item.source, 1, 120) && item.source.trim().length > 0)));
+}
+
+function isAnswerStructure(
+  value: unknown,
+  rubric: readonly { id: string }[],
+): value is NonNullable<CoachFeedbackText['answerStructure']> | undefined {
+  if (value === undefined) return true;
+  return Array.isArray(value) && value.length <= 10
+    && new Set(value.map((item) => isRecord(item) ? item.anchorId : item)).size === value.length
+    && value.every((item: unknown) =>
+      isRecord(item)
+      && exact(item, ['anchorId', 'text'])
+      && rubric.some(({ id }) => id === item.anchorId)
+      && string(item.text, 1, 600)
+      && item.text.trim().length > 0);
+}
+
+function isAnswerRewrite(
+  value: unknown,
+  answer: string,
+): value is CoachFeedbackText['rewrite'] {
+  if (value === undefined || value === null) return true;
+  return isRecord(value)
+    && exact(value, ['text', 'evidenceSpans'])
+    && string(value.text, 1, 1_500)
+    && value.text.trim().length > 0
+    && Array.isArray(value.evidenceSpans)
+    && value.evidenceSpans.length > 0
+    && value.evidenceSpans.length <= 10
+    && value.evidenceSpans.every((span: unknown) =>
+      isRecord(span)
+      && exact(span, ['start', 'end', 'quote'])
+      && Number.isInteger(span.start)
+      && Number.isInteger(span.end)
+      && Number(span.start) >= 0
+      && Number(span.end) > Number(span.start)
+      && typeof span.quote === 'string'
+      && answer.slice(Number(span.start), Number(span.end)) === span.quote);
+}
+
+// Field shape shared by live Coach replies and the feedback saved for a restore.
+function isCoachFeedbackShape(
+  value: unknown,
+  turn: Pick<SubmittedTurn, 'rubric' | 'committedAnswer'>,
+): value is CoachFeedbackText {
+  return isRecord(value)
+    && exactOptional(value, ['strength', 'improvement', 'missedOpportunities'], ['answerStructure', 'rewrite'])
+    && isMissedOpportunities(value.missedOpportunities)
+    && isAnswerStructure(value.answerStructure, turn.rubric)
+    && isAnswerRewrite(value.rewrite, turn.committedAnswer.text);
+}
+
 function isCoachFeedbackReply(value: unknown, request: SubmittedTurn): value is CoachFeedbackReply {
   if (!isRecord(value)
-    || !exact(value, [
+    || !exactOptional(value, [
       'key', 'bundleRevision', 'evidenceRevision', 'rubricVersion', 'status', 'feedback',
-    ])
+    ], ['observations'])
     || !isRecord(value.key)
     || !exact(value.key, ['interviewId', 'turnId', 'answerVersion', 'questionId'])
     || value.key.interviewId !== request.interviewId
@@ -1357,14 +1529,30 @@ function isCoachFeedbackReply(value: unknown, request: SubmittedTurn): value is 
     || value.bundleRevision !== request.bundleRevision
     || value.evidenceRevision !== request.evidenceRevision
     || value.rubricVersion !== request.rubricVersion) return false;
+  const observationsValid = value.observations === undefined
+    || (Array.isArray(value.observations)
+      && value.observations.length <= 20
+      && value.observations.every((observation: unknown) => isObservation(observation)
+        && observation.answerId === request.turnId
+        && observation.questionId === request.question.id
+        && observation.provenance.answerVersion === request.committedAnswer.version));
+  if (!observationsValid) return false;
   if (value.status === 'unavailable') return value.feedback === null;
   const feedback = value.feedback;
-  return value.status === 'ready'
-    && isRecord(feedback)
-    && exact(feedback, ['strength', 'improvement'])
-    && isFeedbackLine(feedback.strength)
-    && isFeedbackLine(feedback.improvement)
-    && (feedback.strength !== null || feedback.improvement !== null);
+  if (value.status !== 'ready'
+    || !isCoachFeedbackShape(feedback, request)
+    || !isFeedbackLine(feedback.strength)
+    || !isFeedbackLine(feedback.improvement)) return false;
+  const missedOpportunities = feedback.missedOpportunities ?? [];
+  return new Set(missedOpportunities.map(({ anchorId }) => anchorId)).size
+      === missedOpportunities.length
+    && missedOpportunities.every(({ anchorId }) =>
+      request.rubric.some((anchor) => anchor.id === anchorId))
+    && (feedback.strength !== null
+      || feedback.improvement !== null
+      || missedOpportunities.length > 0
+      || Boolean(feedback.answerStructure?.length)
+      || Boolean(feedback.rewrite));
 }
 
 function isReviewRequest(value: unknown): value is ReviewRequest {
@@ -1420,8 +1608,8 @@ function isObservation(value: unknown): value is Observation {
 }
 
 function isCoachingReview(value: unknown, observationIds: Set<string>): value is CoachingReview {
-  if (!isRecord(value) || !exact(value, ['keep', 'change', 'exercise'])) return false;
-  return (['keep', 'change', 'exercise'] as const).every((category) => {
+  if (!isRecord(value) || !exactOptional(value, ['keep', 'change', 'exercise'], ['rewrites'])) return false;
+  const pointsValid = (['keep', 'change', 'exercise'] as const).every((category) => {
     const points = value[category];
     return Array.isArray(points) && points.length <= 30 && points.every((point: unknown) => {
       if (!isRecord(point) || !exact(point, ['observationIds', 'text'])
@@ -1432,6 +1620,25 @@ function isCoachingReview(value: unknown, observationIds: Set<string>): value is
       return true;
     });
   });
+  return pointsValid && (value.rewrites === undefined
+    || (Array.isArray(value.rewrites) && value.rewrites.length <= 10
+      && value.rewrites.every((rewrite: unknown) => isRecord(rewrite)
+        && exact(rewrite, ['questionId', 'answerId', 'observationIds', 'text', 'evidenceSpans'])
+        && string(rewrite.questionId, 1, 128)
+        && string(rewrite.answerId, 1, 128)
+        && Array.isArray(rewrite.observationIds)
+        && rewrite.observationIds.length > 0
+        && rewrite.observationIds.length <= 40
+        && rewrite.observationIds.every((id: unknown) =>
+          string(id, 1, 512) && observationIds.has(id))
+        && string(rewrite.text, 1, 1200)
+        && Array.isArray(rewrite.evidenceSpans)
+        && rewrite.evidenceSpans.length <= 20
+        && rewrite.evidenceSpans.every((span: unknown) => isRecord(span)
+          && exact(span, ['start', 'end', 'quote'])
+          && Number.isInteger(span.start) && Number(span.start) >= 0
+          && Number.isInteger(span.end) && Number(span.end) >= Number(span.start)
+          && string(span.quote, 1, 12000)))));
 }
 
 function isReviewReply(value: unknown, request: ReviewRequest): value is ReviewReply | null {
@@ -1520,6 +1727,57 @@ export function assertWindowRequest(value: unknown): asserts value is undefined 
 
 export function assertWindowStateReply(value: unknown): asserts value is WindowStateReply {
   if (!isWindowStateReply(value)) throw new TypeError('Invalid window state response.');
+}
+
+export function assertResearchBrowserBoundsRequest(
+  value: unknown,
+): asserts value is ResearchBrowserBoundsRequest {
+  if (!isRecord(value)
+    || !exact(value, ['readId', 'x', 'y', 'width', 'height', 'visible'])
+    || !string(value.readId, 36, 36)
+    || !/^[0-9a-f-]{36}$/i.test(value.readId)
+    || ![value.x, value.y, value.width, value.height].every((number) =>
+      typeof number === 'number' && Number.isFinite(number)
+      && number >= -100_000 && number <= 100_000)
+    || !Number.isFinite(Number(value.width)) || Number(value.width) <= 0
+    || !Number.isFinite(Number(value.height)) || Number(value.height) <= 0
+    || typeof value.visible !== 'boolean') {
+    throw new TypeError('Invalid research browser bounds.');
+  }
+}
+
+export function assertResearchBrowserCloseRequest(
+  value: unknown,
+): asserts value is ResearchBrowserCloseRequest {
+  if (!isRecord(value) || !exact(value, ['readId'])
+    || !string(value.readId, 36, 36)
+    || !/^[0-9a-f-]{36}$/i.test(value.readId)) {
+    throw new TypeError('Invalid research browser close request.');
+  }
+}
+
+export function assertResearchBrowserReply(value: unknown) {
+  if (!isRecord(value)
+    || !(exact(value, ['active']) && value.active === true
+      || exact(value, ['closed']) && value.closed === true)) {
+    throw new TypeError('Invalid research browser response.');
+  }
+}
+
+export function assertResearchBrowserStatus(value: unknown): asserts value is ResearchBrowserStatus {
+  if (!isRecord(value)
+    || !['readId', 'state', 'url', 'progress'].every((key) => Object.hasOwn(value, key))
+    || !Object.keys(value).every((key) =>
+      ['readId', 'state', 'url', 'progress', 'title', 'reason'].includes(key))
+    || !string(value.readId, 36, 36)
+    || !/^[0-9a-f-]{36}$/i.test(value.readId)
+    || !['loading', 'reading', 'complete', 'partial', 'error'].includes(String(value.state))
+    || !string(value.url, 1, 2_048)
+    || !(value.progress === null || value.progress === 'indeterminate')
+    || (value.title !== undefined && !string(value.title, 1, 300))
+    || (value.reason !== undefined && !string(value.reason, 1, 200))) {
+    throw new TypeError('Invalid research browser status.');
+  }
 }
 
 export function assertAgentStatusReply(value: unknown): asserts value is AgentStatusReply {

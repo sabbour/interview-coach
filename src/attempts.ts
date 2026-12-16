@@ -1,25 +1,40 @@
-import { QUESTIONS, type Question } from './data';
-import type { PrepareReply, ProviderSettings } from '../desktop/contracts';
+import { QUESTIONS, type DrillOrigin, type Question } from './data';
+import type { CoachFeedbackText, PrepareReply, ProviderSettings } from '../desktop/contracts';
 import {
   DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION,
   MAX_FOLLOW_UPS_PER_QUESTION,
+  type Observation,
+  type PracticeMode,
 } from './agent/types';
+import type { ScorecardEntry } from './scorecard';
 
 export type Packet = {
   id?: string;
   name: string;
   text: string;
   file: File;
+  contentHash?: string;
+  extractionTruncated?: boolean;
+  extractionError?: string;
 };
 
-export type AnswerResult = {
+export type AnswerAttempt = {
   answer: string;
   covered: string[];
   turnId?: string;
   answerRevision?: string;
   coverageStatus?: 'pending' | 'decision' | 'coach' | 'unavailable';
   coachFeedbackStatus?: 'pending' | 'ready' | 'unavailable';
-  coachFeedback?: { strength: string | null; improvement: string | null };
+  observations?: readonly Observation[];
+  coachFeedback?: CoachFeedbackText;
+  replacementOf?: {
+    turnId: string;
+    answerVersion: string;
+  };
+};
+
+export type AnswerResult = AnswerAttempt & {
+  previousAttempts?: AnswerAttempt[];
 };
 
 export type Character = 'supportive' | 'neutral' | 'challenging';
@@ -37,11 +52,19 @@ export type InterviewSession = {
   brief: string;
   role: string;
   interviewType: string;
+  company?: string;
+  mode?: PracticeMode;
+  completed?: boolean;
+  caseRemainingSeconds?: number;
+  scorecard?: readonly ScorecardEntry[];
   packet: Packet[];
   questions: Question[];
   currentIndex: number;
   answers: Record<string, AnswerResult>;
+  suggestedApproaches?: Record<string, { key: string; text: string }>;
   draft: string;
+  retryQuestionId?: string;
+  skippedQuestionIds?: string[];
   settings: InterviewSettings;
   createdAt: number;
   profileRevision?: string;
@@ -53,14 +76,16 @@ export type InterviewSession = {
   providerSettings?: ProviderSettings;
   dynamicQuestions?: boolean;
   roleBrief?: PrepareReply['roleBrief'];
+  sourceLabels?: PrepareReply['sourceLabels'];
   sourceCount?: number;
   sourceStatus?: PrepareReply['sourceStatus'];
   agentWarnings?: PrepareReply['warnings'];
   sampleMode?: boolean;
+  drillOf?: DrillOrigin;
 };
 
 export type SavedAttempt = InterviewSession & {
-  schemaVersion: 2;
+  schemaVersion: 4;
   updatedAt: number;
 };
 
@@ -101,17 +126,63 @@ export function normalizeInterviewSettings(value: unknown): InterviewSettings {
   };
 }
 
+// Schema 3 saves (0.2.5 and 0.2.6) appended the anchor labels to base and drill question text.
+function withoutLegacyRubricFocus(question: Question): Question {
+  const labels = question.rubricAnchors?.map(({ label }) => label.trim()).filter(Boolean) ?? [];
+  if (!labels.length || question.id.startsWith('followup-')) return question;
+  let text = question.text.trim();
+  const strip = (suffix: string) => {
+    if (!text.endsWith(suffix)) return false;
+    text = text.slice(0, -suffix.length).trimEnd();
+    return true;
+  };
+  strip(` Focus on ${labels.join('; ')}.`);
+  if (question.id.startsWith('drill-') && labels.length === 1) {
+    while (strip(` For this drill, focus specifically on ${labels[0]}.`));
+  }
+  if (text === question.text.trim()) return question;
+  return {
+    ...question,
+    text,
+    ...(question.agentQuestion ? { agentQuestion: { ...question.agentQuestion, text } } : {}),
+  };
+}
+
 export function migrateSavedAttempt(value: unknown): SavedAttempt {
   const attempt = value as InterviewSession & { updatedAt: number; schemaVersion?: number };
   const hadProbeLimit = attempt.settings
     && typeof attempt.settings.maxFollowUpsPerQuestion === 'number';
+  const answers = Object.fromEntries(Object.entries(attempt.answers ?? {}).map(([id, answer]) => [
+    id,
+    answer?.coachFeedback
+      ? {
+          ...answer,
+          coachFeedback: {
+            ...answer.coachFeedback,
+            missedOpportunities: answer.coachFeedback.missedOpportunities ?? [],
+          },
+        }
+      : answer,
+  ]));
   return {
     ...attempt,
+    questions: attempt.schemaVersion === 3 && Array.isArray(attempt.questions)
+      ? attempt.questions.map(withoutLegacyRubricFocus)
+      : attempt.questions,
+    mode: attempt.mode === 'case' || attempt.mode === 'writing' ? attempt.mode : 'interview',
+    completed: typeof attempt.completed === 'boolean'
+      ? attempt.completed
+      : attempt.currentIndex >= (attempt.questions?.length ?? 0)
+        && !attempt.draft,
+    caseRemainingSeconds: Number.isFinite(attempt.caseRemainingSeconds)
+      ? Math.max(0, Number(attempt.caseRemainingSeconds))
+      : attempt.mode === 'case' ? 300 : undefined,
+    answers,
     settings: {
       ...normalizeInterviewSettings(attempt.settings),
       ...(!hadProbeLimit ? { maxFollowUpsPerQuestion: 1 } : {}),
     },
-    schemaVersion: 2,
+    schemaVersion: 4,
   };
 }
 
@@ -126,19 +197,31 @@ export function createSession(
   packet: Packet[],
   settings: InterviewSettings,
   questions: Question[] = QUESTIONS,
+  mode: PracticeMode = 'interview',
 ): InterviewSession {
+  const frozenQuestions = questions.map((question) => ({
+    ...structuredClone(question),
+    rubricAnchors: question.rubricAnchors ?? question.points.map((point) => ({
+      id: point.id,
+      label: point.label,
+      coveredWhen: point.keywords.join(' | '),
+      partialWhen: point.tip,
+    })),
+  }));
   return {
     id: createAttemptId(),
     brief,
     role,
     interviewType,
+    mode,
     packet,
-    questions: structuredClone(questions),
+    questions: frozenQuestions,
     currentIndex: 0,
     answers: {},
     draft: '',
     settings: normalizeInterviewSettings(settings),
     createdAt: Date.now(),
+    ...(mode === 'case' ? { caseRemainingSeconds: 300 } : {}),
   };
 }
 
@@ -147,13 +230,67 @@ export function toSavedAttempt(session: InterviewSession, draft: string): SavedA
     ...session,
     draft,
     settings: normalizeInterviewSettings(session.settings),
-    schemaVersion: 2,
+    schemaVersion: 4,
     updatedAt: Date.now(),
   };
 }
 
 export function answeredCount(attempt: Pick<InterviewSession, 'answers'>) {
   return Object.keys(attempt.answers).length;
+}
+
+export function beginAnswerRetry(session: InterviewSession, questionId: string) {
+  const currentIndex = session.questions.findIndex(({ id }) => id === questionId);
+  const answer = session.answers[questionId];
+  if (currentIndex < 0 || !answer?.answer || !canReplaceAnswer(session, questionId)) return null;
+  return {
+    ...session,
+    currentIndex,
+    draft: answer.answer,
+    retryQuestionId: questionId,
+  };
+}
+
+export function canReplaceAnswer(session: InterviewSession, questionId: string) {
+  const currentIndex = session.questions.findIndex(({ id }) => id === questionId);
+  const answer = session.answers[questionId];
+  if (currentIndex < 0 || !answer?.turnId || !answer.answerRevision) return false;
+  return session.questions.slice(currentIndex + 1).every(({ id }) =>
+    !session.answers[id] && !session.skippedQuestionIds?.includes(id));
+}
+
+export function completedCoachSnapshots(answers: InterviewSession['answers']) {
+  return Object.fromEntries(Object.values(answers).flatMap((answer) => {
+    if (!answer.turnId || answer.coachFeedbackStatus !== 'ready'
+      || !answer.observations?.length || !answer.coachFeedback) return [];
+    return [[answer.turnId, {
+      status: 'completed' as const,
+      observations: answer.observations,
+      feedback: answer.coachFeedback,
+    }]];
+  }));
+}
+
+export function commitAnswerRetry(
+  session: InterviewSession,
+  questionId: string,
+  replacement: AnswerAttempt,
+) {
+  const answer = session.answers[questionId];
+  if (!answer || session.retryQuestionId !== questionId) return session;
+  const { previousAttempts = [], ...committed } = answer;
+  return {
+    ...session,
+    retryQuestionId: undefined,
+    draft: '',
+    answers: {
+      ...session.answers,
+      [questionId]: {
+        ...replacement,
+        previousAttempts: [...previousAttempts, committed],
+      },
+    },
+  };
 }
 
 function openDatabase(): Promise<IDBDatabase> {

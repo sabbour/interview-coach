@@ -22,6 +22,9 @@ describe('setup commands', () => {
       'Start',
       'Open',
       'Start',
+      'Mode',
+      'Mode',
+      'Mode',
     ]);
     expect(setupCommandQuery(' /clear')).toBeNull();
   });
@@ -32,6 +35,7 @@ describe('setup commands', () => {
     expect(setupCommandIndexAfterKey(0, 'Enter', 5)).toBeNull();
     expect(setupCommandCompletion('/sta', SETUP_COMMANDS[4])).toBe('/start ');
     expect(setupCommandCompletion('/bad', SETUP_COMMANDS[4])).toBeNull();
+    expect(setupCommandOptions('/wr').map(({ name }) => name)).toEqual(['/writing']);
   });
 
   it('handles command keys and leaves IME input alone', () => {
