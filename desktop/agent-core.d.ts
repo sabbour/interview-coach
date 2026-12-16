@@ -23,9 +23,6 @@ export declare function loadAgentBundle(directory: string): Promise<AgentBundle>
 export declare function validateAgentManifest(value: unknown): import('../src/agent/types.ts').AgentManifest;
 export declare const MAX_EXCERPT_CHARACTERS: number;
 export declare const MAX_TOTAL_CHARACTERS: number;
-export declare function alignedQuestionText(
-  question: Pick<import('../src/agent/types.ts').PracticeQuestion, 'text' | 'anchors'>,
-): string;
 export declare function recoverCanonicalQuote(sourceText: string, quote: string): string | undefined;
 export declare function resolveJsonSchema(schema: JsonSchema): JsonSchema;
 export declare function validateJsonValue(value: unknown, schema: JsonSchema, path?: string): string | undefined;

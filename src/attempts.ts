@@ -85,7 +85,7 @@ export type InterviewSession = {
 };
 
 export type SavedAttempt = InterviewSession & {
-  schemaVersion: 3;
+  schemaVersion: 4;
   updatedAt: number;
 };
 
@@ -126,6 +126,28 @@ export function normalizeInterviewSettings(value: unknown): InterviewSettings {
   };
 }
 
+// Schema 3 saves (0.2.5 and 0.2.6) appended the anchor labels to base and drill question text.
+function withoutLegacyRubricFocus(question: Question): Question {
+  const labels = question.rubricAnchors?.map(({ label }) => label.trim()).filter(Boolean) ?? [];
+  if (!labels.length || question.id.startsWith('followup-')) return question;
+  let text = question.text.trim();
+  const strip = (suffix: string) => {
+    if (!text.endsWith(suffix)) return false;
+    text = text.slice(0, -suffix.length).trimEnd();
+    return true;
+  };
+  strip(` Focus on ${labels.join('; ')}.`);
+  if (question.id.startsWith('drill-') && labels.length === 1) {
+    while (strip(` For this drill, focus specifically on ${labels[0]}.`));
+  }
+  if (text === question.text.trim()) return question;
+  return {
+    ...question,
+    text,
+    ...(question.agentQuestion ? { agentQuestion: { ...question.agentQuestion, text } } : {}),
+  };
+}
+
 export function migrateSavedAttempt(value: unknown): SavedAttempt {
   const attempt = value as InterviewSession & { updatedAt: number; schemaVersion?: number };
   const hadProbeLimit = attempt.settings
@@ -144,6 +166,9 @@ export function migrateSavedAttempt(value: unknown): SavedAttempt {
   ]));
   return {
     ...attempt,
+    questions: attempt.schemaVersion === 3 && Array.isArray(attempt.questions)
+      ? attempt.questions.map(withoutLegacyRubricFocus)
+      : attempt.questions,
     mode: attempt.mode === 'case' || attempt.mode === 'writing' ? attempt.mode : 'interview',
     completed: typeof attempt.completed === 'boolean'
       ? attempt.completed
@@ -157,7 +182,7 @@ export function migrateSavedAttempt(value: unknown): SavedAttempt {
       ...normalizeInterviewSettings(attempt.settings),
       ...(!hadProbeLimit ? { maxFollowUpsPerQuestion: 1 } : {}),
     },
-    schemaVersion: 3,
+    schemaVersion: 4,
   };
 }
 
@@ -205,7 +230,7 @@ export function toSavedAttempt(session: InterviewSession, draft: string): SavedA
     ...session,
     draft,
     settings: normalizeInterviewSettings(session.settings),
-    schemaVersion: 3,
+    schemaVersion: 4,
     updatedAt: Date.now(),
   };
 }

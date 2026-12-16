@@ -1192,10 +1192,7 @@ function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['re
         && observation.questionId === turns.get(turnId)!.question.id
         && turns.get(turnId)!.rubric.some(({ id }) => id === observation.anchorId)))) return false;
   }
-  const ids = new Set(value.questions.map(({ id }) => id));
-  const text = new Set(value.questions.map(({ text }) =>
-    text.trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US')));
-  return ids.size === value.questions.length && text.size === value.questions.length;
+  return new Set(value.questions.map(({ id }) => id)).size === value.questions.length;
 }
 
 function isAgentIssue(value: unknown): value is AgentIssue {
@@ -1236,7 +1233,8 @@ function isPrepareReply(value: unknown, request: PrepareRequest): value is Prepa
     const normalized = isPracticeQuestion(question)
       ? question.text.trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US')
       : null;
-    if (!isPracticeQuestion(question) || ids.has(question.id) || normalized === null || text.has(normalized)) return false;
+    if (!isPracticeQuestion(question) || ids.has(question.id) || normalized === null
+      || (!request.restore && text.has(normalized))) return false;
     ids.add(question.id);
     text.add(normalized);
     return true;

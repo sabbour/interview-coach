@@ -42,7 +42,7 @@ describe('saved interview state', () => {
     const secondSave = toSavedAttempt(attempt, 'updated draft');
 
     expect(secondSave.id).toBe(firstSave.id);
-    expect(secondSave.schemaVersion).toBe(3);
+    expect(secondSave.schemaVersion).toBe(4);
     expect(secondSave.draft).toBe('updated draft');
     expect(secondSave.currentIndex).toBe(attempt.currentIndex);
   });
@@ -63,7 +63,7 @@ describe('saved interview state', () => {
     };
 
     expect(migrateSavedAttempt(legacy)).toMatchObject({
-      schemaVersion: 3,
+      schemaVersion: 4,
       mode: 'interview',
       settings: {
         interviewerVoiceURI: 'legacy-local',
@@ -104,6 +104,59 @@ describe('saved interview state', () => {
 
     expect(migrateSavedAttempt({ ...saved, mode: undefined, caseRemainingSeconds: undefined }))
       .toMatchObject({ mode: 'interview', caseRemainingSeconds: undefined });
+  });
+
+  it('strips the synthetic anchor list only from schema 3 base and drill questions', () => {
+    const attempt = createSession('Brief', 'Product manager', 'Behavioral interview', [], settings);
+    const [base] = attempt.questions;
+    const anchors = base.rubricAnchors!;
+    const labels = anchors.map(({ label }) => label);
+    const otherAnchors = [{ ...anchors[0], id: 'impact', label: 'Customer impact' }];
+    const decorated = `${base.text} Focus on ${labels.join('; ')}.`;
+    const followUp = { ...base, id: 'followup-turn-1', text: `Why? Focus on ${labels[0]}.`, rubricAnchors: [anchors[0]] };
+    const answers = {
+      [base.id]: { answer: 'First answer.', covered: [], turnId: 'turn-1', answerRevision: 'answer-1' },
+      prefetched: { answer: 'Second answer.', covered: [], turnId: 'turn-2', answerRevision: 'answer-2' },
+    };
+    const legacy = {
+      ...toSavedAttempt({
+        ...attempt,
+        answers,
+        questions: [
+          {
+            ...base,
+            text: decorated,
+            agentQuestion: {
+              id: base.id, text: decorated, competency: 'Judgment', difficulty: 'intermediate',
+              claimIds: [], generic: true, followUpIntent: null, anchors,
+            },
+          },
+          followUp,
+          { ...base, id: 'prefetched', text: `${base.text} Focus on Customer impact.`, rubricAnchors: otherAnchors },
+          {
+            ...base,
+            id: 'drill-1',
+            text: `${base.text} For this drill, focus specifically on ${labels[0]}. Focus on ${labels[0]}.`,
+            rubricAnchors: [anchors[0]],
+          },
+        ],
+      }, ''),
+      schemaVersion: 3,
+    };
+
+    const migrated = migrateSavedAttempt(legacy);
+    expect(migrated.schemaVersion).toBe(4);
+    expect(migrated.questions.map(({ id, text, rubricAnchors }) => ({ id, text, rubricAnchors }))).toEqual([
+      { id: base.id, text: base.text, rubricAnchors: anchors },
+      { id: followUp.id, text: followUp.text, rubricAnchors: [anchors[0]] },
+      { id: 'prefetched', text: base.text, rubricAnchors: otherAnchors },
+      { id: 'drill-1', text: base.text, rubricAnchors: [anchors[0]] },
+    ]);
+    expect(migrated.questions[0].agentQuestion).toMatchObject({ text: base.text, anchors });
+    expect(migrated.answers).toEqual(answers);
+
+    const current = toSavedAttempt({ ...attempt, questions: [{ ...base, text: decorated }] }, '');
+    expect(migrateSavedAttempt(current).questions[0].text).toBe(decorated);
   });
 
   it('restores only completed Coach observations so pending work is requeued', () => {

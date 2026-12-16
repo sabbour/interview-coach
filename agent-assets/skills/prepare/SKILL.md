@@ -27,7 +27,7 @@ Read `mode` before planning.
 Choose the answer method for this company and round from `employerClaims`, `frameworkClaims`, and `stage_prep` claims. Use the documented evaluation signals, ownership, metrics, and traps that apply. Cite the claims you use. If there is no company guidance, use `generalSuggestions` or label the advice as general practice for this round.
 Derive `coveredWhen` and `partialWhen` from the relevant signals. Say what complete and partial evidence look like in this answer. Do not score framework names or apply one method to every round.
 Define distinct, frozen observable rubric anchors for each question.
-The question text and ordered anchors are one frozen contract: the spoken prompt, visible guide, Coach grading, feedback, and final scorecard must use those exact anchor labels.
+The ordered anchors are one frozen contract: the visible guide, Coach grading, feedback, and final scorecard must use those exact anchor labels. Keep the spoken question concise and do not list the anchor labels in it.
 Keep labels at the evidence level, such as “Your personal role and decision”, “Options compared and customer trade-off”, or “Metrics and outcome”. Never put the candidate's actual choices or results in a label or criterion.
 Set each question's `claimIds` only from `brief.employerClaims`, `brief.frameworkClaims`, and `brief.suppliedClaims`.
 When no matching claim exists in those arrays, set `claimIds` to `[]` and `generic` to `true`.

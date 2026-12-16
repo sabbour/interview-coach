@@ -9,8 +9,6 @@ import type {
 import type { InterviewSession } from './attempts';
 import { QUESTIONS, type Question } from './data';
 
-export { alignedQuestionText } from './agent/rubric';
-
 // Desktop feedback comes only from Coach for each committed answer.
 export function practiceQuestionToApp(question: PracticeQuestion, index: number): Question {
   const sample = QUESTIONS[index];

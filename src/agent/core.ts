@@ -4,7 +4,6 @@ import {
   MAX_FOLLOW_UPS_PER_QUESTION,
   packetFieldMatches,
 } from "./types.ts";
-import { alignedQuestionText } from "./rubric.ts";
 import type {
   AgentAdapters,
   AgentBundle,
@@ -424,10 +423,7 @@ export function createAgent(
       }
     }
 
-    const planQuestions = (questions as PracticeQuestion[]).map((question) => ({
-      ...question,
-      text: alignedQuestionText(question),
-    }));
+    const planQuestions = questions as PracticeQuestion[];
     const rubricVersion = `sha256:${await sha256(
       JSON.stringify(
         planQuestions.map(({ id, text, anchors }) => ({ id, text, anchors })),

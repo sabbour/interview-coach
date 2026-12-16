@@ -78,12 +78,10 @@ export function createDrillQuestion(
   const anchor = question?.rubricAnchors?.find(({ id }) => id === target.anchorId);
   const point = question?.points.find(({ id }) => id === target.anchorId);
   if (!question || !anchor || !point) return null;
-  const sourceText = question.text.replace(/\s+(?:For this drill, focus specifically on|Focus on) .+$/, '');
   return {
     ...question,
     id: `drill-${crypto.randomUUID()}`,
     drillOf: { interviewId: session.id, questionId: question.id, anchorId: anchor.id },
-    text: `${sourceText} For this drill, focus specifically on ${anchor.label}.`,
     points: [{ ...point, keywords: [...point.keywords] }],
     rubricAnchors: [anchor],
     agentQuestion: undefined,

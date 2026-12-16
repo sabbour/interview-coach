@@ -5,7 +5,7 @@ import { buildHiringCommitteeScorecard, createDrillQuestion, selectDrillTarget }
 
 const question = {
   id: 'base-question',
-  text: 'Walk me through a decision? Focus on Ownership; Trade-off.',
+  text: 'Walk me through a decision?',
   points: [
     { id: 'ownership', label: 'Ownership', keywords: ['I'], tip: 'Name your role.' },
     { id: 'tradeoff', label: 'Trade-off', keywords: ['instead'], tip: 'Name the trade-off.' },
@@ -94,8 +94,8 @@ describe('Hiring Committee Scorecard', () => {
     const target = selectDrillTarget(partial);
     expect(target?.anchorId).toBe('tradeoff');
     expect(createDrillQuestion(session, target!)).toMatchObject({
-      text: expect.stringContaining('focus specifically on Trade-off'),
-      rubricAnchors: [{ id: 'tradeoff' }],
+      text: question.text,
+      rubricAnchors: [question.rubricAnchors[1]],
       points: [{ id: 'tradeoff' }],
     });
   });

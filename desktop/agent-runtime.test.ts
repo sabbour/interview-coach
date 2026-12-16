@@ -8,7 +8,7 @@ import { AgentAssetStore, OPERATION_DEADLINES } from './agent-assets';
 import { AgentRuntime } from './agent-runtime';
 import { createFixtureAgentAdapters, createFixtureResponsesAdapter, FIXTURE_REWRITE_FRAME } from './fixture-responses';
 import { createActivityRecorder } from './activity';
-import { assertSubmitTurnReply, COACH_APPROACH_MESSAGE } from './contracts';
+import { assertPrepareReply, assertPrepareRequest, assertSubmitTurnReply, COACH_APPROACH_MESSAGE } from './contracts';
 import { velocityClaims, velocityExcerpts, velocityQuestion, velocityRole, velocitySpoiler, velocityStage } from './velocity-packet-fixture';
 
 const defaultRoot = path.resolve('agent-assets');
@@ -310,6 +310,27 @@ describe('agent runtime acceptance', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it.each(['interview', 'case', 'writing'] as const)(
+    'asks the %s model question and its drill verbatim with unchanged anchors',
+    async (mode) => {
+      const { root, runtime, fixture } = await setupRuntime();
+      const create = vi.spyOn(fixture, 'create');
+      try {
+        const prepared = await runtime.prepare({ ...request(`verbatim-${mode}`, 1), mode });
+        const call = create.mock.calls.findIndex(([input]) => input.operation === 'prepare');
+        const planned = JSON.parse((await create.mock.results[call].value).outputText).questions;
+        expect(prepared.questions.map(({ text, anchors }) => ({ text, anchors })))
+          .toEqual(planned.map(({ text, anchors }: PracticeQuestion) => ({ text, anchors })));
+
+        const drill = { ...prepared.questions[0], id: `drill-${mode}`, anchors: [prepared.questions[0].anchors[0]] };
+        const drilled = await runtime.prepare({ ...request(`verbatim-${mode}-drill`, 1), mode, drill: { question: drill } });
+        expect(drilled.questions).toEqual([drill]);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('regenerates once when Decision flags a question spoiler', async () => {
     const { states, decisionFor } = qualityDecision({ answer_spoiler: 'spoils_answer' });
@@ -1866,6 +1887,43 @@ describe('agent runtime acceptance', () => {
     }
   });
 
+  it('restores saved questions that share text and sends unique text history to prefetch', async () => {
+    const { root, runtime, fixture } = await setupRuntime();
+    const create = vi.spyOn(fixture, 'create');
+    try {
+      const prepared = await runtime.prepare(request('restore-repeated-text', 1));
+      const [first] = prepared.questions;
+      // A 0.2.6 prefetch could repeat the model text with other anchors; migration removed both suffixes.
+      const repeated = {
+        ...first,
+        id: 'repeated-prefetch',
+        anchors: [{ ...first.anchors[0], id: 'impact', label: 'Customer impact' }],
+      };
+      const turns = [
+        submittedTurn(prepared, 0, 'repeated-first', 'repeated-first-answer'),
+        {
+          ...submittedTurn(prepared, 0, 'repeated-second', 'repeated-second-answer'),
+          question: { id: repeated.id, text: repeated.text },
+          rubric: repeated.anchors,
+        },
+      ];
+      runtime.closeInterview(prepared.interviewId);
+      const restore = savedAttemptRestore(prepared, [first, repeated], turns);
+      assertPrepareRequest(restore);
+      const restored = await runtime.prepare(restore);
+      assertPrepareReply(restored, restore);
+      expect(restored.questions).toEqual([first, repeated]);
+
+      await expect(runtime.prefetch(prefetchRequest(prepared, repeated.id, 1)))
+        .resolves.toMatchObject({ status: 'completed' });
+      const prefetch = create.mock.calls.filter(([input]) => input.operation === 'prepare').at(-1)![0];
+      expect(JSON.parse(prefetch.input).previousQuestions.map(({ text }: { text: string }) => text))
+        .toEqual([first.text]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('rejects stale and changed answers after a restore', async () => {
     const { responses, probes } = scriptedProbes(() => 0);
     const { root, runtime } = await setupRuntime({ responses });
@@ -2284,9 +2342,7 @@ describe('agent runtime acceptance', () => {
         privateExcerpts: velocityExcerpts,
       });
       const question = prepared.questions[0];
-      expect(question.text).toBe(
-        `${velocityQuestion} Focus on ${question.anchors.map(({ label }) => label).join('; ')}.`,
-      );
+      expect(question.text).toBe(velocityQuestion);
       await expect(runtime.prefetch(prefetchRequest(prepared, question.id, 1)))
         .resolves.toMatchObject({ status: 'completed' });
       const prepares = requests.filter(({ operation }) => operation === 'prepare');

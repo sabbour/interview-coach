@@ -1626,7 +1626,7 @@ it('launches Case and a Drill from the active call while keeping the paused inte
   await waitFor(() => call.prepare.mock.calls.length === 3, 'Drill prepare');
   const drillRequest = call.prepare.mock.calls[2][0];
   expect(drillRequest).toMatchObject({ mode: 'interview', brief: first.brief, sample: true });
-  expect(drillRequest.drill?.question.text).toContain('focus specifically on Decision');
+  expect(drillRequest.drill?.question).toMatchObject({ text: QUESTION, anchors: [ANCHORS[0]] });
 });
 
 it.each([
@@ -1685,7 +1685,7 @@ it.each([
   expect(request.interviewId).not.toBe(saved.id);
   expect(request.restore).toBeUndefined();
   if (label.startsWith('Drill')) {
-    expect(request.drill?.question.text).toContain('focus specifically on Decision');
+    expect(request.drill?.question).toMatchObject({ text: QUESTION, anchors: [ANCHORS[0]] });
   } else {
     expect(request.drill).toBeUndefined();
   }

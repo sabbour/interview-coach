@@ -32,8 +32,9 @@ and exact quote. When neither source gives company guidance, research labels
 round advice as general and records unanswered questions in `gaps`.
 
 Preparation uses the relevant evaluation signals to define complete and partial
-rubric evidence. The ordered anchors freeze one contract for the spoken and
-visible question, Answer guide, Coach observations, feedback, and scorecard.
+rubric evidence. The ordered anchors freeze one contract for the Answer guide,
+Coach observations, feedback, and scorecard. The spoken and visible question
+stays the concise model prompt without the anchor labels.
 Interview remains one question at a time. Case uses two prepared turns and no
 extra probes. Writing / Pitch uses one substantial draft followed by skeptical
 VP questions. It keeps candidate choices and results out of the question and

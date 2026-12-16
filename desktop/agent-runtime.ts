@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   AgentAdapterError,
-  alignedQuestionText,
   createAgent,
   COACH_VOICE,
   spokenCorrectionIssue,
@@ -771,14 +770,8 @@ export class AgentRuntime {
     const warnings = researched.warnings;
     const prepareId = `${request.interviewId}:prepare:${randomUUID()}`;
     const prepared = request.drill ? {
-      questions: [{
-        ...structuredClone(request.drill.question),
-        text: alignedQuestionText(request.drill.question),
-      }],
-      rubricVersion: `sha256:${createHash('sha256').update(JSON.stringify([{
-        ...request.drill.question,
-        text: alignedQuestionText(request.drill.question),
-      }])).digest('hex')}`,
+      questions: [structuredClone(request.drill.question)],
+      rubricVersion: `sha256:${createHash('sha256').update(JSON.stringify([request.drill.question])).digest('hex')}`,
       evidenceRevision: research.evidence.revision,
       bundleRevision: bundle.revision,
     } : await runActivity(activities, 'interviewer/prepare', () => this.qualityGate(
@@ -872,7 +865,7 @@ export class AgentRuntime {
     const questions = restore.questions.map((question) => structuredClone(question));
     if (!questions.length
       || questions.length > 200
-      || !validateQuestionSequence(questions)
+      || new Set(questions.map(({ id }) => id)).size !== questions.length
       || restore.nextQuestionIndex < restore.answeredTurns.length
       || restore.nextQuestionIndex > questions.length
       || !Number.isInteger(restore.nextQuestionIndex)) {
@@ -1725,7 +1718,9 @@ export class AgentRuntime {
             level: session.roleBrief.seniority,
             questionCount: 1,
             brief: session.roleBrief,
-            previousQuestions: session.baseQuestions.map(({ id, text }) => ({ id, text })),
+            // Saved interviews can repeat a question's text; the model history must not.
+            previousQuestions: [...new Map(session.baseQuestions.map(({ id, text }) =>
+              [normalizedQuestionText(text), { id, text }])).values()],
           }));
           if (correction?.qualityInstructions && duplicate(plan.questions)) {
             throw new AgentAdapterError('invalid_output', 'Question preparation returned a duplicate question.');

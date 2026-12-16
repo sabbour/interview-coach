@@ -1,6 +1,5 @@
 export { AgentBundleError, loadAgentBundle, validateAgentManifest } from "./bundle.ts";
 export { PACKET_FIELDS } from "./types.ts";
-export { alignedQuestionText } from "./rubric.ts";
 export {
   AgentAdapterError,
   createAgent,
