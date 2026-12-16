@@ -1,9 +1,10 @@
 import { QUESTIONS } from '../src/data';
-import type {
-  AgentAdapters,
-  AgentOperation,
-  ResponsesAdapter,
-  ResponsesRequest,
+import {
+  roleFocusPhrase,
+  type AgentAdapters,
+  type AgentOperation,
+  type ResponsesAdapter,
+  type ResponsesRequest,
 } from '@agent-core';
 
 type JsonRecord = Record<string, unknown>;
@@ -27,6 +28,160 @@ function readInput(request: ResponsesRequest): JsonRecord {
   const value: unknown = JSON.parse(request.input);
   if (!isRecord(value)) throw new Error('Fixture model input is invalid.');
   return value;
+}
+
+interface FixturePoint {
+  id: string;
+  label: string;
+  keywords: string[];
+  tip: string;
+}
+
+function point(id: string, label: string, keywords: string[], tip: string): FixturePoint {
+  return { id, label, keywords, tip };
+}
+
+// Ten question frames, each with anchors that grade what the frame asks for.
+const FRAMES: readonly { text: (subject: string) => string; points: FixturePoint[] }[] = [
+  {
+    text: (s) => `Walk me through ${s} you handled end to end.`,
+    points: [
+      point('context', 'Context and goal', ['goal', 'situation', 'constraint'], 'Name the situation and what you set out to do.'),
+      point('steps', 'Key steps you took', ['first', 'then', 'decided'], 'Explain the main steps and one decision you made.'),
+      point('outcome', 'Outcome', ['result', 'outcome', 'impact'], 'Describe the result, with a measure if you have one.'),
+    ],
+  },
+  {
+    text: (s) => `Tell me about ${s} that shifted your priorities.`,
+    points: [
+      point('change', 'What changed', ['changed', 'shift', 'new information'], 'Say what changed and why it mattered.'),
+      point('reprioritize', 'How you reprioritized', ['priority', 'dropped', 'deferred'], 'Explain what moved up, what moved down, and why.'),
+      point('shift-result', 'Result of the shift', ['result', 'outcome', 'impact'], 'Describe what the new priorities produced.'),
+    ],
+  },
+  {
+    text: (s) => `How did ${s} affect your team's plans?`,
+    points: [
+      point('plan-impact', 'Impact on the plan', ['plan', 'roadmap', 'timeline'], 'Name what the event changed in the plan.'),
+      point('adjustment', 'How you adjusted', ['adjusted', 'replanned', 'communicated'], 'Explain the adjustment you led.'),
+      point('team-outcome', 'Team outcome', ['team', 'delivered', 'result'], 'Describe how the team came through it.'),
+    ],
+  },
+  {
+    text: (s) => `What did ${s} teach you about judgment?`,
+    points: [
+      point('situation', 'The situation', ['situation', 'context', 'decision'], 'Set up the moment that tested your judgment.'),
+      point('lesson', 'Lesson learned', ['learned', 'lesson', 'realized'], 'State the lesson in one sentence.'),
+      point('applied', 'How you apply it now', ['now', 'since', 'apply'], 'Give an example of using the lesson later.'),
+    ],
+  },
+  {
+    text: (s) => `Describe ${s} where you had to persuade a skeptic.`,
+    points: [
+      point('concern', "The skeptic's concern", ['concern', 'skeptic', 'objection'], 'Name the objection fairly.'),
+      point('persuasion', 'How you persuaded', ['evidence', 'data', 'convinced'], 'Explain the evidence or approach that moved them.'),
+      point('persuasion-outcome', 'Outcome', ['agreed', 'result', 'outcome'], 'Describe what changed after the conversation.'),
+    ],
+  },
+  {
+    text: (s) => `Looking back on ${s}, which call would you make differently?`,
+    points: [
+      point('original-call', 'The original call', ['decided', 'call', 'chose'], 'Name the decision you made at the time.'),
+      point('different-call', "What you'd change", ['differently', 'instead', 'change'], 'Say what you would do instead.'),
+      point('reasoning', 'Why it is better', ['because', 'better', 'avoid'], 'Explain why the new call would work better.'),
+    ],
+  },
+  {
+    text: (s) => `Which trade-off in ${s} was hardest to defend?`,
+    points: [
+      point('options', 'Options weighed', ['option', 'versus', 'trade-off'], 'Name the options and what each cost.'),
+      point('defense', 'How you defended the choice', ['defended', 'because', 'rationale'], 'Explain how you justified the choice to others.'),
+      point('tradeoff-result', 'Result', ['result', 'outcome', 'impact'], 'Describe how the trade-off played out.'),
+    ],
+  },
+  {
+    text: (s) => `If ${s} happened again, what would you do first?`,
+    points: [
+      point('first-move', 'First move', ['first', 'start', 'immediately'], 'Name the first action you would take.'),
+      point('rationale', 'Rationale', ['because', 'reason', 'risk'], 'Explain why that action comes first.'),
+      point('signal', 'Signal it is working', ['signal', 'measure', 'know'], 'Say what would tell you it is working.'),
+    ],
+  },
+  {
+    text: (s) => `During ${s}, who disagreed with you, and how did you respond?`,
+    points: [
+      point('disagreement', 'The disagreement', ['disagreed', 'pushback', 'conflict'], 'Name who disagreed and about what.'),
+      point('response', 'Your response', ['listened', 'responded', 'proposed'], 'Explain how you engaged with the disagreement.'),
+      point('resolution', 'Resolution', ['resolved', 'agreed', 'outcome'], 'Describe how it was resolved.'),
+    ],
+  },
+  {
+    text: (s) => `Facing ${s} here, which risk would you reduce, and how would you know it worked?`,
+    points: [
+      point('risk', 'Name the risk', ['risk', 'exposure', 'threat'], 'Name the specific risk and why it matters.'),
+      point('mitigation', 'Mitigation and rationale', ['mitigate', 'reduce', 'because'], 'Explain the mitigation and why you would choose it.'),
+      point('success-measure', 'Success measure', ['measure', 'metric', 'success'], 'Say how you would know the risk went down.'),
+    ],
+  },
+];
+
+// Twenty scenarios. The ones with a preposition add the role's domain when the title names one.
+const SUBJECTS: readonly [string, string?][] = [
+  ['an early bet', 'on'],
+  ['a pricing change'],
+  ['a hiring decision'],
+  ['a slipped deadline'],
+  ['a slow quarter', 'in'],
+  ['a customer escalation'],
+  ['a vendor dispute'],
+  ['a sudden reorg'],
+  ['a messy handoff', 'in'],
+  ['a budget cut'],
+  ['a failed experiment'],
+  ['a compliance audit'],
+  ['a rushed rollout'],
+  ['a risky partnership', 'in'],
+  ['a scope negotiation'],
+  ['a coaching conversation'],
+  ['a metrics debate'],
+  ['a platform migration', 'in'],
+  ['a performance review'],
+  ['a competitive threat'],
+];
+
+// Every extended question pairs a distinct frame and scenario, so the full 200-question history
+// never repeats one. Frames rotate fastest, so nearby questions open differently.
+function extendedQuestion(index: number, input: JsonRecord) {
+  const domain = roleFocusPhrase(
+    typeof input.role === 'string' ? input.role : null,
+    typeof input.level === 'string' ? input.level : null,
+  );
+  const frame = FRAMES[index % FRAMES.length];
+  const cycle = Math.floor(index / FRAMES.length);
+  const [subject, preposition] = SUBJECTS[(11 * cycle + index % FRAMES.length) % SUBJECTS.length];
+  const scenario = preposition && domain ? `${subject} ${preposition} ${domain}` : subject;
+  return { text: frame.text(scenario), points: frame.points };
+}
+
+const PROBE_FOLLOW_UPS: readonly ((subject: string) => string)[] = [
+  (subject) => `What specific decision shaped your answer to ${subject}, and why?`,
+  (subject) => `Which option did you rule out for ${subject}, and what made you rule it out?`,
+  (subject) => `How did you check that ${subject} held up afterward?`,
+  (subject) => `Who disagreed with your approach to ${subject}, and how did you respond?`,
+  (subject) => `If you had half the time for ${subject}, what would you cut first?`,
+];
+
+const WRITING_FOLLOW_UPS: readonly ((subject: string) => string)[] = [
+  (subject) => `What evidence would make a skeptical VP believe ${subject}, and what trade-off would you make explicit?`,
+  (subject) => `Which assumption in ${subject} would a skeptical VP challenge first, and how would you defend it?`,
+  (subject) => `If the VP doubted the customer value in ${subject}, what proof would you bring?`,
+  (subject) => `How would you answer a VP who says ${subject} costs more than it returns?`,
+  (subject) => `Where would a skeptical VP say ${subject} is weakest, and what would you change?`,
+];
+
+function probeDepth(input: JsonRecord) {
+  const history = isRecord(input.answerHistory) ? input.answerHistory : {};
+  return Array.isArray(history.priorTurns) ? history.priorTurns.length : 0;
 }
 
 function fixtureOutput(
@@ -72,29 +227,11 @@ function fixtureOutput(
         };
       }
       const generatedNumber = questionIndex - QUESTIONS.length + 1;
+      const extended = extendedQuestion(generatedNumber - 1, input);
       return {
         id: `extended-question-${generatedNumber}`,
-        text: `Tell me about another project where you handled a distinct challenge ${generatedNumber}?`,
-        points: [
-          {
-            id: `context-${generatedNumber}`,
-            label: 'Relevant context',
-            keywords: [`challenge ${generatedNumber}`],
-            tip: 'Name the situation and constraints.',
-          },
-          {
-            id: `action-${generatedNumber}`,
-            label: 'Your action',
-            keywords: [`decision ${generatedNumber}`],
-            tip: 'Explain one decision you made.',
-          },
-          {
-            id: `result-${generatedNumber}`,
-            label: 'Result',
-            keywords: [`result ${generatedNumber}`],
-            tip: 'Describe the measurable outcome.',
-          },
-        ],
+        text: extended.text,
+        points: extended.points,
       };
     });
     return {
@@ -138,17 +275,16 @@ function fixtureOutput(
     const turn = isRecord(input.turn) ? input.turn : {};
     const question = isRecord(turn.question) ? turn.question : {};
     const questionId = String(question.id ?? '');
+    const depth = probeDepth(input);
+    if (typeof ids[0] !== 'string') return { followUp: null };
+    const followUps = turn.mode === 'writing' ? WRITING_FOLLOW_UPS : PROBE_FOLLOW_UPS;
     return {
-      followUp: typeof ids[0] === 'string'
-        ? {
-            anchorId: ids[0],
-            text: turn.mode === 'writing'
-              ? `What evidence would make a skeptical VP believe ${String(questionId || 'this pitch')}, and what trade-off would you make explicit?`
-              : questionId === 'project-led'
-              ? 'What did you decide, and why?'
-              : `What specific decision shaped your answer to ${questionId}, and why?`,
-          }
-        : null,
+      followUp: {
+        anchorId: ids[0],
+        text: turn.mode !== 'writing' && depth === 0 && questionId === 'project-led'
+          ? 'What did you decide, and why?'
+          : followUps[depth % followUps.length](questionId || 'this pitch'),
+      },
     };
   }
 

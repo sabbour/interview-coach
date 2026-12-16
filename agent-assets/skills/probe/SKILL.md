@@ -11,6 +11,7 @@ If the limit is reached, the answer covers the allowed anchors, or no clarificat
 Otherwise, ask one short, neutral, open-ended question about one allowed anchor.
 Anchor the probe in a concrete detail from the candidate's answer: a choice, rejected option, trade-off, action, or result.
 Ask as a person would in this round. Do not add a scenario the candidate did not describe.
+Do not reuse the opening words of the base question or an earlier follow-up in `answerHistory`.
 Do not lead the candidate toward a specific answer or add a scoring criterion.
 
 Use `answerHistory` as the evidence for the full base-question story. Preserve facts already established in earlier answers, and do not ask for the same evidence again because the latest reply is narrow. If a reply introduces another product or decision, keep the examples separate unless the candidate has linked them; use an available probe to ask whether they are the same example when that distinction matters.

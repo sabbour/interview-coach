@@ -35,6 +35,14 @@ Preparation uses the relevant evaluation signals to define complete and partial
 rubric evidence. The ordered anchors freeze one contract for the Answer guide,
 Coach observations, feedback, and scorecard. The spoken and visible question
 stays the concise model prompt without the anchor labels.
+Preparation plans new questions together with `previousQuestions`. The role's
+domain can shape context but cannot be the only topic. A diversity check that
+uses only the question text and role title compares each new question with the
+complete prior history. It rejects a reused opening or a repeated scenario, or
+one opener that leads most recent questions. Shared role-domain terms only guide
+the repair. The core asks the model to regenerate once with the issue, then
+returns `invalid_output`. Follow-up probes also must not reuse the opening of
+their base question or earlier probes.
 Interview remains one question at a time. Case uses two prepared turns and no
 extra probes. Writing / Pitch uses one substantial draft followed by skeptical
 VP questions. It keeps candidate choices and results out of the question and

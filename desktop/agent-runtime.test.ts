@@ -3,7 +3,13 @@ import { performance } from 'node:perf_hooks';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { AgentAdapterError, type PracticeQuestion, type ResponsesAdapter, type ResponsesRequest, type SubmittedTurn } from '@agent-core';
+import {
+  AgentAdapterError,
+  type PracticeQuestion,
+  type ResponsesAdapter,
+  type ResponsesRequest,
+  type SubmittedTurn,
+} from '@agent-core';
 import { AgentAssetStore, OPERATION_DEADLINES } from './agent-assets';
 import { AgentRuntime } from './agent-runtime';
 import { createFixtureAgentAdapters, createFixtureResponsesAdapter, FIXTURE_REWRITE_FRAME } from './fixture-responses';
@@ -1538,10 +1544,18 @@ describe('agent runtime acceptance', () => {
 
   it('refills through the fixed fixture questions and generates unique questions beyond them', async () => {
     const fixture = createFixtureResponsesAdapter();
+    const previousSent: string[][] = [];
     const responses: ResponsesAdapter = {
-      create: async (input) => input.operation === 'proposeProbe'
-        ? { outputText: JSON.stringify({ followUp: null }), providerVersion: 'fixture-v1' }
-        : fixture.create(input),
+      create: async (input) => {
+        if (input.operation === 'proposeProbe') {
+          return { outputText: JSON.stringify({ followUp: null }), providerVersion: 'fixture-v1' };
+        }
+        if (input.operation === 'prepare') {
+          const { previousQuestions = [] } = JSON.parse(input.input) as { previousQuestions?: { text: string }[] };
+          previousSent.push(previousQuestions.map(({ text }) => text));
+        }
+        return fixture.create(input);
+      },
     };
     const { root, runtime } = await setupRuntime({ responses });
     try {
@@ -1566,6 +1580,9 @@ describe('agent runtime acceptance', () => {
       expect(new Set(generated.map(({ text }) => text.trim().toLowerCase())).size).toBe(5);
       expect(generated[3].id).toBe('extended-question-1');
       expect(generated[4].id).toBe('extended-question-2');
+      // Each prefetch sends every earlier question, and no draft needed a correction.
+      expect(previousSent).toHaveLength(5);
+      expect(previousSent.at(-1)).toEqual(generated.slice(0, -1).map(({ text }) => text));
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -1573,15 +1590,14 @@ describe('agent runtime acceptance', () => {
 
   it('does not append duplicate generated IDs or text and permits a clean retry', async () => {
     const fixture = createFixtureResponsesAdapter();
-    let duplicates = true;
     let prepareCalls = 0;
     const responses: ResponsesAdapter = {
       create: async (input) => {
         const reply = await fixture.create(input);
         if (input.operation !== 'prepare') return reply;
         prepareCalls += 1;
-        if (prepareCalls > 1 && duplicates) {
-          duplicates = false;
+        // The duplicate survives the in-call correction, so the whole prefetch fails.
+        if (prepareCalls === 2 || prepareCalls === 3) {
           const output = JSON.parse(reply.outputText) as { questions: { id: string; text: string }[] };
           output.questions[0].id = 'project-led';
           output.questions[0].text = 'Tell me about a project you led from start to finish?';
@@ -1596,6 +1612,7 @@ describe('agent runtime acceptance', () => {
       const failed = await runtime.prefetch(prefetchRequest(prepared, prepared.questions[0].id, 1));
       expect(failed.status).toBe('failed');
       expect(failed.question).toBeNull();
+      expect(prepareCalls).toBe(3);
       const retry = await runtime.prefetch(prefetchRequest(prepared, prepared.questions[0].id, 2));
       expect(retry.status).toBe('completed');
       expect(retry.question?.id).toBe('trade-off');

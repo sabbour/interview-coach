@@ -71,6 +71,7 @@
     "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
     "happy-dom": "^21.0.4",
+    "resedit": "1.7.2",
     "tar": "^7.5.23",
     "typescript": "~5.9.3",
     "vite": "^7.1.7",
@@ -107,7 +108,7 @@
     ],
     "win": {
       "icon": "assets/app.ico",
-      "signAndEditExecutable": false,
+      "signExecutable": false,
       "target": [
         "appx"
       ]

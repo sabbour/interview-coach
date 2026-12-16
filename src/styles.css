@@ -2682,6 +2682,13 @@ button:disabled {
   width: 100%;
 }
 
+.settings-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 14px;
+}
+
 .settings-heading h1 {
   margin: 0;
   font-size: clamp(2.25rem, 5vw, 3rem);
@@ -2689,10 +2696,20 @@ button:disabled {
   letter-spacing: -0.025em;
 }
 
+.settings-version {
+  color: var(--muted);
+  font-weight: 600;
+  letter-spacing: 0.025em;
+}
+
 .settings-heading p,
 .settings-section-heading p {
   margin: 12px 0 0;
   color: var(--muted);
+}
+
+.settings-heading p {
+  flex-basis: 100%;
 }
 
 .settings-section {

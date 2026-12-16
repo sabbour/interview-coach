@@ -22,6 +22,7 @@ import {
   MAX_EXCERPT_CHARACTERS,
   MAX_TOTAL_CHARACTERS,
   PACKET_FIELDS,
+  questionDiversityIssue,
   recoverCanonicalQuote,
   spokenOutputIssue,
   validateJsonValue,
@@ -2398,7 +2399,8 @@ function validateOperationSubmission(
 
   const supplied = operation === 'prepare' && isRecord(parsedInput?.brief)
     && Array.isArray(parsedInput.brief.suppliedClaims) ? parsedInput.brief.suppliedClaims : undefined;
-  const spokenIssue = spokenOutputIssue(operation, candidate, schemaVersion, supplied);
+  const spokenIssue = spokenOutputIssue(operation, candidate, schemaVersion, supplied)
+    ?? (operation === 'prepare' ? questionDiversityIssue(operation, candidate, parsedInput) : null);
   if (spokenIssue) return { ok: false, message: spokenIssue, styleIssue: true };
   return { ok: true, canonicalJson: JSON.stringify(candidate) };
 }

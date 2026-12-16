@@ -24,6 +24,7 @@ import type {
   SpeechStatusReply,
 } from '../desktop/contracts';
 import { MAX_FOLLOW_UPS_PER_QUESTION } from './agent/types';
+import packageJson from '../package.json';
 
 type SettingsPanelProps = {
   closeRef: RefObject<HTMLButtonElement | null>;
@@ -376,6 +377,7 @@ export function SettingsPanel({
       <div className="settings-content">
         <div className="settings-heading">
           <h1 id="settings-title">Settings</h1>
+          <span className="settings-version">Version {packageJson.version}</span>
           <p>Set up your next interview and manage the ones you save.</p>
         </div>
 

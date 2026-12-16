@@ -57,7 +57,7 @@ export const QUESTIONS: Question[] = [
   },
   {
     id: 'trade-off',
-    text: 'Tell me about a difficult trade-off?',
+    text: 'Walk me through a difficult trade-off you made.',
     points: [
       {
         id: 'constraint',
@@ -79,7 +79,6 @@ export const QUESTIONS: Question[] = [
       },
     ],
     feedback: 'Name the rejected option before the final decision. That contrast makes your judgment clear.',
-    audio: '/audio/question-tradeoff.wav',
     feedbackAudio: '/audio/feedback-choice.wav',
   },
   {

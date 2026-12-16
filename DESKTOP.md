@@ -27,6 +27,7 @@ pwsh -NoProfile -File .\scripts\Build-WindowsInstallers.ps1 -Architecture all
 ```
 
 Each installer contains the app icon, agent assets, Windows credential-store helper, and the matching Copilot and Foundry local native runtimes. Files for the other architecture are removed before the package is created.
+Package validation also compares the executable's primary embedded icon resources byte-for-byte with `assets\app.ico`.
 
 The Windows packaging scripts download Copilot CLI `v1.0.125-5` from GitHub Releases. They verify the archive against the published SHA-256 checksum.
 
@@ -66,6 +67,7 @@ The Windows Packages GitHub Actions workflow builds and validates unsigned ARM64
 ## Signing and publishing
 
 Signing is a separate, manual step after reviewing the unsigned packages. It uses the Azure CLI session for the operator's current identity and does not accept credentials in source or command-line arguments.
+Electron Builder edits Windows executable resources during the build, including the branded icon, but executable signing remains disabled. The AppX package is still signed only by the separate step below.
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Sign-WindowsInstallers.ps1 `
@@ -87,7 +89,7 @@ Signing uses the x64 `SignTool.exe` and `Azure.CodeSigning.Dlib.dll`. On ARM64, 
 
 Before signing, the script validates every selected unsigned package for identity `InterviewCoach.App`, the exact publisher, version `0.2.1.0`, the requested architecture, required package contents, and absence of a signature. It then copies each package to `release\signed` and signs only that copy. The signed copies retain the stable filenames `Interview-Coach-0.2.1-arm64.appx` and `Interview-Coach-0.2.1-x64.appx`; the unsigned originals remain unchanged.
 
-To upload signed packages after signing to an existing release, confirm the same manual signing step and add `-Upload`. The script verifies that `v0.2.1` exists in `sabbour/interview-coach` and does not create a release:
+To upload signed packages after signing to an existing release, confirm the same manual signing step and add `-Upload`. The script requires an existing `v0.2.1` release in `sabbour/interview-coach`:
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Sign-WindowsInstallers.ps1 `
@@ -108,7 +110,7 @@ The installer reads signed packages from `release\signed`. It checks the package
 
 The installer selects the native SignTool first. The fallback on Windows 11 ARM64 is x64, then x86. On Windows 10 ARM64 and on x64 Windows, the fallback is x86.
 
-If the matching Microsoft Visual C++ desktop framework is not installed, supply its AppX with `-DependencyPath`. Use the Microsoft download for [ARM64](https://aka.ms/Microsoft.VCLibs.arm64.14.00.Desktop.appx) or [x64](https://aka.ms/Microsoft.VCLibs.x64.14.00.Desktop.appx). The install script checks the framework name, publisher, architecture, and minimum version. Windows installs the framework with the app.
+To install the matching Microsoft Visual C++ desktop framework from a local AppX, pass it with `-DependencyPath`. Use the Microsoft download for [ARM64](https://aka.ms/Microsoft.VCLibs.arm64.14.00.Desktop.appx) or [x64](https://aka.ms/Microsoft.VCLibs.x64.14.00.Desktop.appx). The install script checks the framework name, publisher, architecture, and minimum version. Windows installs the framework with the app.
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Install-SignedWindowsInstaller.ps1 `

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { AgentAdapterError, createAgent, loadAgentBundle } from "../index.ts";
+import { AgentAdapterError, createAgent, loadAgentBundle, questionSetIssue, roleFocusPhrase } from "../index.ts";
 import type {
   AgentAdapters,
   AgentBundle,
@@ -235,6 +235,88 @@ test("regenerates invalid spoken questions once", async () => {
   });
   assert.equal(prepared.ok, true);
   assert.equal(calls, 2);
+});
+
+test("prepare regenerates a question that repeats an earlier opening once, then rejects it", async () => {
+  const bundle = await loadAgentBundle(assets);
+  const repeat = "Tell me about an AI product you scaled to new customers?";
+  for (const [replies, ok] of [
+    [[repeat, "How do you decide what to stop doing when priorities collide?"], true],
+    [[repeat, repeat], false],
+  ] as const) {
+    const requests: ResponsesRequest[] = [];
+    const agent = createAgent({
+      responses: {
+        async create(request) {
+          requests.push(request);
+          const output = structuredClone(planOutput);
+          output.questions[0]!.text = replies[requests.length - 1]!;
+          return { outputText: JSON.stringify(output), providerVersion: "fixture-responses-v1" };
+        },
+      },
+    }, bundle);
+    const prepared = await agent.interviewer.prepare({
+      interviewId: "interview-diversity",
+      requestId: "prefetch-diversity",
+      evidenceRevision: "sha256:evidence",
+      role: "Agentic AI Product Manager",
+      interviewType: "Product leadership",
+      level: null,
+      questionCount: 1,
+      brief: researchOutput,
+      previousQuestions: [{ id: "question-ai", text: "Tell me about an AI product you shipped?" }],
+    });
+    assert.equal(requests.length, 2);
+    assert.doesNotMatch(requests[0]!.instructions, /Correct this issue/);
+    assert.match(requests[1]!.instructions, /reuses the opening "tell me about ai" from question "question-ai"/);
+    assert.equal(prepared.ok, ok);
+    if (!prepared.ok) assert.equal(prepared.error.code, "invalid_output");
+  }
+});
+
+test("question set checks treat the role's domain as shared context and compare the full history", () => {
+  const role = "Data Engineer";
+  assert.equal(roleFocusPhrase(role), "Data");
+  const shared = [
+    "How did you choose the data model for your last warehouse?",
+    "Walk me through a data quality incident you owned.",
+    "What would you tell a new hire about data contracts?",
+    "Describe a time you pushed back on a data request from leadership.",
+  ].map((text, index) => ({ id: `q${index + 1}`, text }));
+  assert.equal(questionSetIssue(shared, { role }), null);
+  assert.equal(questionSetIssue(
+    [{ id: "testing", text: "How do you test data pipelines?" }],
+    { role, previousQuestions: [{ id: "pipelines", text: "Describe your data pipelines." }] },
+  ), null);
+  assert.match(
+    questionSetIssue([{ id: "again", text: "Walk me through a data migration you planned." }], { role, previousQuestions: shared }) ?? "",
+    /reuses the opening "walk me through data" from question "q2"/,
+  );
+  const history = [
+    { id: "billing", text: "How did you migrate the billing warehouse to streaming ingestion?" },
+    ...Array.from({ length: 15 }, (_, index) => ({ id: `filler-${index}`, text: `Which number comes after ${index}?` })),
+  ];
+  assert.match(
+    questionSetIssue(
+      [{ id: "repeat", text: "Tell me about migrating the billing warehouse to streaming ingestion." }],
+      { role, previousQuestions: history },
+    ) ?? "",
+    /Question "repeat" repeats the scenario of question "billing"/,
+  );
+});
+
+test("probe drops a follow-up that still reuses the question's opening after one correction", async () => {
+  const fixture = await harness({
+    replies: {
+      proposeProbe: { followUp: { anchorId: "anchor-1", text: "How would you design an event-driven service for retries?" } },
+    },
+  });
+  const result = await fixture.agent.interviewer.proposeProbe(submittedTurn(fixture.bundle.revision), ["anchor-1"]);
+  assert.equal(result.ok, true);
+  if (result.ok) assert.equal(result.value.followUp, null);
+  const probes = fixture.requests.filter(({ operation }) => operation === "proposeProbe");
+  assert.equal(probes.length, 2);
+  assert.match(probes[1]!.instructions, /reuses the opening "how would you design"/);
 });
 
 test("research and preparation use editable interviewer role and skill instructions", async () => {

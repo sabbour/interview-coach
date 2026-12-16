@@ -35,3 +35,18 @@ export declare function spokenOutputIssue(
   schemaVersion?: string,
   suppliedClaims?: readonly import('../src/agent/types.ts').SourcedClaim[],
 ): string | null;
+export declare function questionDiversityIssue(
+  operation: import('../src/agent/types.ts').AgentOperation,
+  output: unknown,
+  input: unknown,
+): string | null;
+export declare function questionSetIssue(
+  questions: readonly { id?: unknown; text?: unknown }[],
+  context?: {
+    role?: string | null;
+    level?: string | null;
+    mode?: string | null;
+    previousQuestions?: readonly { id?: unknown; text?: unknown }[];
+  },
+): string | null;
+export declare function roleFocusPhrase(role: string | null | undefined, level?: string | null): string;

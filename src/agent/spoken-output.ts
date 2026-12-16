@@ -2,7 +2,7 @@ import type { AgentOperation, SourcedClaim } from "./types.ts";
 
 export const INTERVIEWER_VOICE = [
   "Sound like an interviewer in this round. Ask about real work when the round calls for it.",
-  "Use natural openings such as 'Tell me about', 'Walk me through', or 'Describe'. Contractions and spoken modals are welcome.",
+  "Use natural, varied openings. Contractions and spoken modals are welcome.",
   "Write one spoken prompt ending with a period or question mark. Use up to two question marks for closely related asks.",
   "Keep unrelated asks for later turns. Do not turn a real candidate project into an invented puzzle.",
   "In a base question or answer guide, do not give away a candidate's problem framing, solution, technology choice, trade-off, root cause, or metrics. Ask what the candidate personally did.",

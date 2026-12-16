@@ -2470,7 +2470,7 @@ async function runSmoke(window: BrowserWindow) {
     const firstSendStartedAt = performance.now();
     const firstQuestion = document.querySelector('#question-title')?.textContent?.trim();
     const expectedFirstAdvance = slowProbeMode
-      ? 'Tell me about a difficult trade-off.'
+      ? 'Walk me through a difficult trade-off you made.'
       : 'What did you decide, and why?';
     let activeCaptureSubmitted = false;
     if (slowProbeMode) {
@@ -2530,7 +2530,7 @@ async function runSmoke(window: BrowserWindow) {
         answerSaved,
         playButtonText,
         firstQuestion,
-        secondBaseQuestion: 'Tell me about a difficult trade-off.',
+        secondBaseQuestion: 'Walk me through a difficult trade-off you made.',
         firstSendElapsedMs,
         secondSendElapsedMs,
         activeCaptureSubmitted,
@@ -2586,7 +2586,7 @@ async function runSmoke(window: BrowserWindow) {
   assert.ok(smokeSpeechRequests.some(({ voice, interviewId }) =>
     voice === 'en-US-Harper:MAI-Voice-2.1' && interviewId));
   assert.equal(smokeSpeechRequests.filter(({ text, interviewId }) =>
-    text === 'Tell me about a project you led.' && interviewId).length, 1);
+    text === 'Tell me about a project you led?' && interviewId).length, 1);
   if (!slowProbeSmokeMode) {
     assert.ok(smokeSpeechRequests.some(({ voice, interviewId }) =>
       voice === 'en-US-Sage:MAI-Voice-2.1' && interviewId));
@@ -2594,8 +2594,8 @@ async function runSmoke(window: BrowserWindow) {
       text === 'What did you decide, and why?' && interviewId).length, 2);
   }
   if (slowProbeSmokeMode) {
-    assert.equal(rendererFlow.firstQuestion, 'Tell me about a project you led.');
-    assert.equal(rendererFlow.secondBaseQuestion, 'Tell me about a difficult trade-off.');
+    assert.equal(rendererFlow.firstQuestion, 'Tell me about a project you led?');
+    assert.equal(rendererFlow.secondBaseQuestion, 'Walk me through a difficult trade-off you made.');
     assert.equal(rendererFlow.question, 'How did you handle conflicting feedback?');
     assert.ok(rendererFlow.firstSendElapsedMs < 3000);
     assert.ok(rendererFlow.secondSendElapsedMs < 3000);

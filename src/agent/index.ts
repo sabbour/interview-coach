@@ -14,6 +14,11 @@ export {
   spokenCorrectionIssue,
   spokenOutputIssue,
 } from "./spoken-output.ts";
+export {
+  questionDiversityIssue,
+  questionSetIssue,
+  roleFocusPhrase,
+} from "./question-diversity.ts";
 export type {
   AgentAdapters,
   AgentBundle,

@@ -44,6 +44,7 @@ import {
   spokenCorrectionIssue,
   spokenOutputIssue,
 } from "./spoken-output.ts";
+import { questionDiversityIssue } from "./question-diversity.ts";
 
 const MAX_LINKS = 10;
 export const MAX_TOTAL_CHARACTERS = 24_000;
@@ -965,14 +966,18 @@ export function createAgent(
         const outputIssue = validateJsonValue(value, outputSchema);
         if (outputIssue) return failure("invalid_output", outputIssue);
         const brief = operation === "prepare" ? asRecord(asRecord(input)?.brief) : null;
-        const styleIssue = spokenOutputIssue(operation, value, schemaVersion,
+        const spokenIssue = spokenOutputIssue(operation, value, schemaVersion,
           brief?.suppliedClaims as RoleBrief["suppliedClaims"] | undefined);
+        const diversityIssue = spokenIssue ? null : questionDiversityIssue(operation, value, inputSnapshot);
+        const styleIssue = spokenIssue ?? diversityIssue;
         if (styleIssue && attempt === 0 && !outputCorrection?.styleUsed && !outputCorrection?.qualityInstructions) {
           if (outputCorrection) outputCorrection.styleUsed = true;
           styleCorrection = spokenCorrectionIssue(operation, styleIssue);
           continue;
         }
-        if (styleIssue) return failure("invalid_output", styleIssue);
+        // A follow-up that still reuses an opening is dropped, like any repeated probe.
+        if (diversityIssue && operation === "proposeProbe") value = { ...asRecord(value), followUp: null };
+        else if (styleIssue) return failure("invalid_output", styleIssue);
         return success(
           {
             value,
