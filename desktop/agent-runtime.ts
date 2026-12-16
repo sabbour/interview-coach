@@ -33,7 +33,7 @@ import {
 import { AgentAssetStore, OPERATION_DEADLINES, type AgentProfileStatus } from './agent-assets';
 import type { ActivityName, ActivityRecorder, ActivityRunOptions, ActivityStep } from './activity';
 import { checkDecisionQuality, type DecisionQualityInput } from './decision-coverage';
-import { extractSetupUrls } from './setup-chat';
+import { extractSetupUrls, sanitizeSetupUrlDisplay } from './setup-chat';
 import {
   COACH_APPROACH_MESSAGE,
   type CoachAskReply,
@@ -75,6 +75,7 @@ export type PrepareRequest = {
     answeredTurns: readonly SubmittedTurn[];
     nextQuestionIndex: number;
     roleBrief: RoleBrief;
+    sourceLabels?: Record<string, string>;
     sourceCount: number;
     sourceStatus: ResearchResult['sourceStatus'];
     sources?: readonly SourceExcerpt[];
@@ -98,6 +99,7 @@ export type PrepareReply = {
   warnings: readonly AgentIssue[];
   backend: 'fixture' | 'foundry';
   roleBrief: RoleBrief;
+  sourceLabels?: Record<string, string>;
   activities?: readonly ActivityStep[];
 };
 
@@ -199,6 +201,7 @@ type ActiveInterview = {
   sourceCount: number;
   sourceStatus: ResearchResult['sourceStatus'];
   sources: readonly SourceExcerpt[];
+  sourceLabels: Readonly<Record<string, string>>;
   warnings: AgentIssue[];
   nextQuestionIndex: number;
   followUpsByQuestion: Map<string, number>;
@@ -817,6 +820,7 @@ export class AgentRuntime {
       sourceCount: research.evidence.sources.length,
       sourceStatus: research.sourceStatus,
       sources: research.evidence.sources,
+      sourceLabels: claimSourceLabels(research.brief, research.evidence.sources, request.privateExcerpts),
       warnings,
       nextQuestionIndex: 0,
       followUpsByQuestion: new Map(),
@@ -852,6 +856,7 @@ export class AgentRuntime {
       warnings,
       backend: resolved.backend,
       roleBrief: research.brief,
+      ...(Object.keys(session.sourceLabels).length ? { sourceLabels: session.sourceLabels } : {}),
       ...(activities ? { activities: activities.snapshot() } : {}),
     };
   }
@@ -990,6 +995,12 @@ export class AgentRuntime {
       sourceCount: restore.sourceCount,
       sourceStatus: restore.sourceStatus,
       sources: restore.sources ?? [],
+      sourceLabels: claimSourceLabels(
+        restore.roleBrief,
+        restore.sources ?? [],
+        request.privateExcerpts,
+        restore.sourceLabels,
+      ),
       warnings: [...restore.warnings],
       nextQuestionIndex: restore.nextQuestionIndex,
       followUpsByQuestion,
@@ -1038,6 +1049,7 @@ export class AgentRuntime {
       warnings: [...restore.warnings],
       backend: resolved.backend,
       roleBrief: restore.roleBrief,
+      ...(Object.keys(session.sourceLabels).length ? { sourceLabels: session.sourceLabels } : {}),
       ...(activities ? { activities: activities.snapshot() } : {}),
     };
   }
@@ -1520,7 +1532,7 @@ export class AgentRuntime {
     if (!session || !accepted || JSON.stringify(accepted) !== JSON.stringify(input)) {
       return Promise.resolve(null);
     }
-    const pending = session.pendingCoach.get(input.turnId);
+    const pending = this.awaitCoach(session, input.turnId);
     return (async () => {
       if (pending) await pending;
       const observations = session.observations.get(input.turnId);
@@ -1541,10 +1553,10 @@ export class AgentRuntime {
       || input.rubricVersion !== session.rubricVersion) {
       return Promise.reject(new Error('Coach feedback request is stale or does not match a committed turn.'));
     }
-    const pending = session.pendingCoach.get(input.turnId);
+    const pending = this.awaitCoach(session, input.turnId);
     return (async () => {
       if (pending) await pending;
-      const feedback = coachFeedbackText(session.coachFeedback.get(input.turnId));
+      const feedback = coachFeedbackText(session.coachFeedback.get(input.turnId), session);
       return {
         key: {
           interviewId: input.interviewId,
@@ -1827,6 +1839,14 @@ export class AgentRuntime {
     }
   }
 
+  // A turn the candidate is waiting on runs next instead of behind restored backlog.
+  private awaitCoach(session: ActiveInterview, turnId: string) {
+    const index = this.coachQueue.findIndex((task) =>
+      task.session === session && task.turn.turnId === turnId);
+    if (index > 0) this.coachQueue.unshift(...this.coachQueue.splice(index, 1));
+    return session.pendingCoach.get(turnId);
+  }
+
   private enqueueCoach(
     session: ActiveInterview,
     turn: SubmittedTurn,
@@ -1879,6 +1899,7 @@ export class AgentRuntime {
               feedback.strength,
               feedback.improvement,
               ...(feedback.missedOpportunities ?? []).map(({ text }) => text),
+              ...(feedback.answerStructure ?? []).map(({ text }) => text),
             ].filter(Boolean).join('\n');
             return coachText && !task.session.closed ? { ...context, question: task.turn.question.text, coachText } : null;
           }));
@@ -1928,17 +1949,70 @@ function turnKeyRevision(turn: SubmittedTurn) {
   return turn.bundleRevision;
 }
 
-function coachFeedbackText(feedback: ObserveResult['feedback'] | undefined) {
+function coachFeedbackText(
+  feedback: ObserveResult['feedback'] | undefined,
+  session: ActiveInterview,
+): CoachFeedbackText | null {
   const strength = feedback?.strength?.trim().slice(0, 1000) || null;
   const improvement = feedback?.improvement?.trim().slice(0, 1000) || null;
   const missedOpportunities = (feedback?.missedOpportunities ?? [])
-    .map(({ anchorId, text, claimId }) => ({
-      anchorId,
-      text: text.trim().slice(0, 1000),
-      ...(claimId ? { claimId } : {}),
-    }))
+    .map(({ anchorId, text, claimId, ...rest }) => {
+      const saved = (rest as { source?: unknown }).source;
+      const source = claimId ? claimSourceLabel(session, claimId)
+        ?? (typeof saved === 'string' ? saved.trim().slice(0, 120) || undefined : undefined) : undefined;
+      return {
+        anchorId,
+        text: text.trim().slice(0, 1000),
+        ...(claimId ? { claimId } : {}),
+        ...(source ? { source } : {}),
+      };
+    })
     .filter(({ text }) => Boolean(text));
-  return strength || improvement || missedOpportunities.length
-    ? { strength, improvement, missedOpportunities }
+  const answerStructure = (feedback?.answerStructure ?? [])
+    .map(({ anchorId, text }) => ({ anchorId, text: text.trim().slice(0, 600) }))
+    .filter(({ text }) => Boolean(text));
+  const rewrite = feedback?.rewrite?.text.trim() && feedback.rewrite.evidenceSpans.length
+    ? {
+        text: feedback.rewrite.text.trim().slice(0, 1500),
+        evidenceSpans: feedback.rewrite.evidenceSpans,
+      }
     : null;
+  return strength || improvement || missedOpportunities.length || answerStructure.length || rewrite
+    ? { strength, improvement, missedOpportunities, answerStructure, rewrite }
+    : null;
+}
+
+function roleBriefClaims(roleBrief: RoleBrief) {
+  return [...roleBrief.employerClaims, ...(roleBrief.frameworkClaims ?? []), ...roleBrief.suppliedClaims];
+}
+
+// Missed opportunities name where the advice came from with a short label only,
+// never the excerpt. The labels are saved with the interview so a restore,
+// which has no source excerpts, can still name them.
+function claimSourceLabels(
+  roleBrief: RoleBrief,
+  sources: readonly SourceExcerpt[],
+  privateExcerpts: PrepareRequest['privateExcerpts'],
+  saved: Readonly<Record<string, string>> = {},
+): Record<string, string> {
+  const labels: Record<string, string> = {};
+  for (const { sourceId } of roleBriefClaims(roleBrief)) {
+    if (Object.hasOwn(labels, sourceId)) continue;
+    const source = sources.find(({ id }) => id === sourceId);
+    const label = source?.url
+      ? sanitizeSetupUrlDisplay(source.url)
+      : (source?.title
+        ?? privateExcerpts.find(({ id }) => id === sourceId)?.label
+        ?? (Object.hasOwn(saved, sourceId) ? saved[sourceId] : undefined));
+    const short = label?.replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (short) labels[sourceId] = short;
+  }
+  return labels;
+}
+
+function claimSourceLabel(session: ActiveInterview, claimId: string) {
+  const claim = roleBriefClaims(session.roleBrief).find(({ id }) => id === claimId);
+  return claim && Object.hasOwn(session.sourceLabels, claim.sourceId)
+    ? session.sourceLabels[claim.sourceId]
+    : undefined;
 }

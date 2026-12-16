@@ -35,9 +35,36 @@
             "additionalProperties": false
           },
           "maxItems": 10
+        },
+        "answerStructure": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "anchorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "text": { "type": "string", "minLength": 1, "maxLength": 600 }
+            },
+            "required": ["anchorId", "text"],
+            "additionalProperties": false
+          },
+          "maxItems": 10
+        },
+        "rewrite": {
+          "type": ["object", "null"],
+          "properties": {
+            "text": { "type": "string", "minLength": 1, "maxLength": 1500 },
+            "evidenceQuotes": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1, "maxLength": 1000 },
+              "minItems": 1,
+              "maxItems": 10
+            }
+          },
+          "required": ["text", "evidenceQuotes"],
+          "additionalProperties": false
         }
       },
-      "required": ["strength", "improvement", "missedOpportunities"],
+      "required": ["strength", "improvement", "missedOpportunities", "answerStructure", "rewrite"],
       "additionalProperties": false
     }
   },

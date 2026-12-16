@@ -451,7 +451,23 @@ export interface ObserveResult {
       text: string;
       claimId?: string;
     }[];
+    answerStructure?: readonly AnswerStructureStep[];
+    rewrite?: AnswerRewrite | null;
   };
+}
+
+export interface AnswerStructureStep {
+  anchorId: string;
+  text: string;
+}
+
+export interface AnswerRewrite {
+  text: string;
+  evidenceSpans: readonly {
+    start: number;
+    end: number;
+    quote: string;
+  }[];
 }
 
 export interface ReviewPoint {

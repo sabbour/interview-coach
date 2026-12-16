@@ -245,6 +245,34 @@ describe('desktop IPC contracts', () => {
     expect(() => assertPrepareReply({ ...prepared, questions: [] }, request)).toThrow();
   });
 
+  it('accepts short source labels only for sources the role brief cites', () => {
+    const roleBrief = {
+      ...prepared.roleBrief,
+      employerClaims: [{ id: 'signal', sourceId: 'guide', text: 'Show options.', quote: 'Show options.' }],
+    };
+    const cited = { ...prepared, roleBrief };
+    const restore = {
+      bundleRevision: prepared.bundleRevision,
+      evidenceRevision: prepared.evidenceRevision,
+      rubricVersion: prepared.rubricVersion,
+      questions: prepared.questions,
+      answeredTurns: [],
+      nextQuestionIndex: 0,
+      roleBrief,
+      sourceCount: 1,
+      sourceStatus: 'grounded',
+      warnings: [],
+    } as const;
+    expect(() => assertPrepareReply({ ...cited, sourceLabels: { guide: 'example.com/guide' } }, request))
+      .not.toThrow();
+    expect(() => assertPrepareRequest({ ...request, restore: { ...restore, sourceLabels: { guide: 'Guide' } } }))
+      .not.toThrow();
+    for (const sourceLabels of [{ other: 'Guide' }, { guide: '' }, { guide: 'x'.repeat(121) }, { guide: 1 }]) {
+      expect(() => assertPrepareReply({ ...cited, sourceLabels }, request)).toThrow();
+      expect(() => assertPrepareRequest({ ...request, restore: { ...restore, sourceLabels } })).toThrow();
+    }
+  });
+
   it('binds prefetch and cancellation responses to interview revision and sequence', () => {
     const identity = {
       interviewId: request.interviewId,
@@ -445,6 +473,30 @@ describe('desktop IPC contracts', () => {
       feedback: { strength: '   ', improvement: 'Add a number.', missedOpportunities: [] },
     }, turn)).toThrow();
     expect(() => assertCoachFeedbackReply({ ...feedback, status: 'unavailable' }, turn)).toThrow();
+    const grounded = {
+      ...feedback,
+      feedback: {
+        ...feedback.feedback,
+        missedOpportunities: [{ anchorId: anchor.id, text: 'Name the metric.', claimId: 'c1', source: 'example.com/guide' }],
+        answerStructure: [{ anchorId: anchor.id, text: 'Lead with the result.' }],
+        rewrite: {
+          text: 'The result was measurable: [add the metric].',
+          evidenceSpans: [{ start: 0, end: 14, quote: 'The result was' }],
+        },
+      },
+    };
+    expect(() => assertCoachFeedbackReply(grounded, turn)).not.toThrow();
+    expect(() => assertCoachFeedbackReply({
+      ...grounded,
+      feedback: {
+        ...grounded.feedback,
+        rewrite: { ...grounded.feedback.rewrite, evidenceSpans: [{ start: 0, end: 14, quote: 'The outcome was' }] },
+      },
+    }, turn)).toThrow();
+    expect(() => assertCoachFeedbackReply({
+      ...grounded,
+      feedback: { ...grounded.feedback, answerStructure: [{ anchorId: 'other', text: 'Lead with the result.' }] },
+    }, turn)).toThrow();
   });
 
   it('validates speech configuration and bounded synthesis payloads', () => {

@@ -1,5 +1,5 @@
-import { QUESTIONS, type Question } from './data';
-import type { PrepareReply, ProviderSettings } from '../desktop/contracts';
+import { QUESTIONS, type DrillOrigin, type Question } from './data';
+import type { CoachFeedbackText, PrepareReply, ProviderSettings } from '../desktop/contracts';
 import {
   DEFAULT_MAX_FOLLOW_UPS_PER_QUESTION,
   MAX_FOLLOW_UPS_PER_QUESTION,
@@ -26,15 +26,7 @@ export type AnswerAttempt = {
   coverageStatus?: 'pending' | 'decision' | 'coach' | 'unavailable';
   coachFeedbackStatus?: 'pending' | 'ready' | 'unavailable';
   observations?: readonly Observation[];
-  coachFeedback?: {
-    strength: string | null;
-    improvement: string | null;
-    missedOpportunities?: readonly {
-      anchorId: string;
-      text: string;
-      claimId?: string;
-    }[];
-  };
+  coachFeedback?: CoachFeedbackText;
   replacementOf?: {
     turnId: string;
     answerVersion: string;
@@ -84,10 +76,12 @@ export type InterviewSession = {
   providerSettings?: ProviderSettings;
   dynamicQuestions?: boolean;
   roleBrief?: PrepareReply['roleBrief'];
+  sourceLabels?: PrepareReply['sourceLabels'];
   sourceCount?: number;
   sourceStatus?: PrepareReply['sourceStatus'];
   agentWarnings?: PrepareReply['warnings'];
   sampleMode?: boolean;
+  drillOf?: DrillOrigin;
 };
 
 export type SavedAttempt = InterviewSession & {

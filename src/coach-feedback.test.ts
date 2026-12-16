@@ -39,6 +39,8 @@ describe('Coach feedback view', () => {
         { label: 'Next step', text: 'Add the result.' },
       ],
       missedOpportunities: [{ anchorId: 'result', text: 'Name the measurable result.' }],
+      answerStructure: [],
+      rewrite: null,
       speech: 'You named a clear risk. Add the result. Name the measurable result.',
     });
     expect(coachFeedbackView({ ...answer, coachFeedbackStatus: 'pending' })).toEqual({ status: 'pending' });
@@ -79,6 +81,32 @@ describe('Coach feedback view', () => {
     });
   });
 
+  it('shows answer structure and a grounded rewrite without speaking the rewrite', () => {
+    const rewrite = {
+      text: 'I named the risk. [add the result you measured]',
+      evidenceSpans: [{ start: 0, end: 17, quote: 'I named the risk.' }],
+    };
+    const view = coachFeedbackView({
+      ...answer,
+      coachFeedbackStatus: 'ready',
+      coachFeedback: {
+        strength: null,
+        improvement: null,
+        missedOpportunities: [],
+        answerStructure: [{ anchorId: 'result', text: 'Open with the risk, then give the result.' }],
+        rewrite,
+      },
+    });
+    expect(view).toEqual({
+      status: 'ready',
+      lines: [],
+      missedOpportunities: [],
+      answerStructure: [{ anchorId: 'result', text: 'Open with the risk, then give the result.' }],
+      rewrite,
+      speech: '',
+    });
+  });
+
   it('rebuilds saved feedback identity and rejects a late response from another session', () => {
     const readyAnswer = {
       ...answer,
@@ -106,6 +134,8 @@ describe('Coach feedback view', () => {
       status: 'ready',
       lines: [],
       missedOpportunities: [],
+      answerStructure: [],
+      rewrite: null,
       speech: '',
     };
     expect(coachEvaluationMessage('unavailable', ready)).toBe('Coach evaluated your last answer.');
@@ -132,6 +162,8 @@ describe('Coach feedback view', () => {
       status: 'ready',
       lines: [],
       missedOpportunities: [],
+      answerStructure: [],
+      rewrite: null,
       speech: '',
     })).toBe('Ready');
   });

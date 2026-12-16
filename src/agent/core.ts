@@ -655,12 +655,16 @@ export function createAgent(
         ...(opportunity.claimId ? { claimId: opportunity.claimId } : {}),
       });
     }
+    const answerStructure = normalizeAnswerStructure(feedbackValue.answerStructure, expected);
+    const rewrite = groundedAnswerRewrite(feedbackValue.rewrite, turn.committedAnswer.text, observations);
     const result = {
       observations,
       feedback: {
         strength: feedbackValue.strength as string | null,
         improvement: feedbackValue.improvement as string | null,
         missedOpportunities,
+        answerStructure,
+        rewrite,
       },
     };
     return success(result, model.value.metadata, model.value.warnings);
@@ -1589,6 +1593,104 @@ function observationProvenance(
     promptVersion: metadata.promptVersion,
     schemaVersion: metadata.schemaVersion,
   };
+}
+
+const HIRING_JUDGMENT = /\b(?:hire|hiring|reject(?:ed)? this candidate|recommend(?:ation)? to hire)\b/i;
+const REWRITE_PLACEHOLDER = /\[add\b[^[\]]*\]/gi;
+// 30–60 seconds of speech.
+const MIN_REWRITE_WORDS = 80;
+const MAX_REWRITE_WORDS = 160;
+// The only words a rewrite adds around the candidate's own words. Negations
+// and intensifiers are left out because they change what the answer claims.
+const REWRITE_FRAMING_WORDS = new Set((
+  "a an the and or but so because then next first second third finally also as at by for from in "
+  + "into of on to with about after before during when while which who that this these those it its "
+  + "i i'm i've i'd me my we our us you your they them their he she his her was were is are am be been "
+  + "being have has had do did does will would could should can if than there here what how why one each "
+  + "both situation context task goal action step result outcome impact reason tradeoff lesson example "
+  + "problem challenge constraint approach role time"
+).split(" "));
+const REWRITE_CLAUSE_BREAK = /[.!?;:,()"“”—–]|\s-\s|\b(?:and|but|so|because|which|then|while|when|after|before)\b/i;
+
+function normalizeAnswerStructure(
+  value: unknown,
+  anchorIds: ReadonlySet<string>,
+): NonNullable<ObserveResult["feedback"]["answerStructure"]> {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const steps: { anchorId: string; text: string }[] = [];
+  for (const item of value) {
+    const step = asRecord(item);
+    const text = boundedText(step?.text, 600);
+    if (!step || typeof step.anchorId !== "string" || !anchorIds.has(step.anchorId)
+      || seen.has(step.anchorId) || !text) continue;
+    seen.add(step.anchorId);
+    steps.push({ anchorId: step.anchorId, text });
+  }
+  return steps.slice(0, 10);
+}
+
+function numericTokens(text: string): string[] {
+  return (text.match(/\d+(?:[.,]\d+)*/g) ?? []).map((token) => token.replace(/,/g, ""));
+}
+
+function rewriteWords(text: string): string[] {
+  return (text.toLowerCase().replace(/’/g, "'").match(/[\p{L}\p{N}]+(?:'[\p{L}]+)*/gu) ?? []);
+}
+
+function groundingWord(word: string): string {
+  const base = word.replace(/'s$/, "");
+  return base.length > 3 && base.endsWith("s") && !base.endsWith("ss") ? base.slice(0, -1) : base;
+}
+
+// Each clause outside an `[add …]` blank must restate one cited excerpt: every
+// word that is not plain framing has to come from that excerpt. New names,
+// numbers, outcomes, and negations therefore fail. Blanks must not carry names
+// or numbers the answer lacks.
+function isGroundedRewrite(text: string, answer: string, quotes: readonly string[]): boolean {
+  const words = text.split(/\s+/).filter(Boolean).length;
+  if (words < MIN_REWRITE_WORDS || words > MAX_REWRITE_WORDS) return false;
+  if (HIRING_JUDGMENT.test(text) && !HIRING_JUDGMENT.test(answer)) return false;
+  const citedNumbers = new Set(quotes.flatMap(numericTokens));
+  if (numericTokens(text).some((token) => !citedNumbers.has(token))) return false;
+  const blanks = text.match(REWRITE_PLACEHOLDER) ?? [];
+  if (blanks.some((blank) => (blank.replace(/^\[add\b/i, "").match(/\b[A-Z][\p{L}'’-]*/gu) ?? [])
+    .some((name) => !/^I(?:['’]\p{L}+)?$/u.test(name) && !answer.includes(name)))) return false;
+  const outsideBlanks = text.replace(REWRITE_PLACEHOLDER, " | ");
+  if (/[[\]]/.test(outsideBlanks)) return false;
+  const citedWords = quotes.map((quote) => new Set(rewriteWords(quote).map(groundingWord)));
+  let factualClauses = 0;
+  for (const clause of outsideBlanks.split("|").flatMap((part) => part.split(REWRITE_CLAUSE_BREAK))) {
+    const claims = rewriteWords(clause).filter((word) => !REWRITE_FRAMING_WORDS.has(word)).map(groundingWord);
+    if (!claims.length) continue;
+    if (!citedWords.some((cited) => claims.every((word) => cited.has(word)))) return false;
+    factualClauses += 1;
+  }
+  return factualClauses > 0;
+}
+
+// Drops, rather than rejects, a rewrite that does not use facts from this answer so
+// the rest of the feedback still reaches the candidate.
+function groundedAnswerRewrite(
+  value: unknown,
+  answer: string,
+  observations: readonly Observation[],
+): ObserveResult["feedback"]["rewrite"] {
+  const rewrite = asRecord(value);
+  const text = boundedText(rewrite?.text, 1500);
+  if (!rewrite || !text || !Array.isArray(rewrite.evidenceQuotes)
+    || !observations.some(({ rating }) => rating === "covered" || rating === "partial")) return null;
+  const evidenceSpans: { start: number; end: number; quote: string }[] = [];
+  for (const quote of rewrite.evidenceQuotes) {
+    if (typeof quote !== "string" || !quote.trim()) return null;
+    const start = answer.indexOf(quote);
+    if (start < 0) return null;
+    if (evidenceSpans.some((span) => span.start === start && span.quote === quote)) continue;
+    evidenceSpans.push({ start, end: start + quote.length, quote });
+  }
+  return evidenceSpans.length && isGroundedRewrite(text, answer, evidenceSpans.map(({ quote }) => quote))
+    ? { text, evidenceSpans }
+    : null;
 }
 
 function httpsUrl(value: unknown): string | undefined {

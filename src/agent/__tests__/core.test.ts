@@ -91,6 +91,8 @@ const observeOutput: ObserveResult = {
     strength: "The example names a clear action.",
     improvement: "Explain the reliability trade-off.",
     missedOpportunities: [],
+    answerStructure: [],
+    rewrite: null,
   },
 };
 
@@ -388,7 +390,7 @@ test("preparation accepts a question based on a public framework, separate from 
       research: { ...researchOutput, competencies: [], suppliedClaims: [], employerClaims: [], frameworkClaims: [claim] },
       prepare: { questions: [question] },
       observe: { observations: [{ anchorId: anchor.id, rating: "partial", quote: "I added a cache.", reason: "Action is clear. Result is missing." }],
-        feedback: { strength: "You named your change.", improvement: "Describe the effect of the cache.", missedOpportunities: [] } },
+        feedback: { strength: "You named your change.", improvement: "Describe the effect of the cache.", missedOpportunities: [], answerStructure: [], rewrite: null } },
       review: { keep: [], change: [], exercise: [{ observationIds: ["turn-1:action-result"], text: "Practice explaining the effect of the cache." }] },
     },
   });
@@ -550,6 +552,8 @@ test("Coach validates missed opportunity grounding", async () => {
             text: "Name the reliability result expected for this round.",
             claimId: "stage-reliability",
           }],
+          answerStructure: [],
+          rewrite: null,
         },
       },
     },
@@ -589,6 +593,8 @@ test("Coach validates missed opportunity grounding", async () => {
             text: "Use the source packet signal.",
             claimId: "not-supplied",
           }],
+          answerStructure: [],
+          rewrite: null,
         },
       },
     },
@@ -618,6 +624,8 @@ test("Coach validates missed opportunity grounding", async () => {
             text: "Add more detail even though the anchor is covered.",
             claimId: "stage-reliability",
           }],
+          answerStructure: [],
+          rewrite: null,
         },
       },
     },
@@ -631,6 +639,85 @@ test("Coach validates missed opportunity grounding", async () => {
   assert.equal(rejectedAnchor.error.code, "invalid_output");
 });
 
+test("Coach keeps grounded answer structure and per-question rewrites", async () => {
+  const anchor = planOutput.questions[0].anchors[0];
+  const observation = {
+    anchorId: anchor.id,
+    rating: "partial",
+    quote: "I built a cache.",
+    reason: "The action is clear, but the outcome is absent.",
+  };
+  const observeWith = async (feedback: Record<string, unknown>, answer?: string) => {
+    const fixture = await harness({
+      replies: {
+        observe: {
+          observations: [observation],
+          feedback: { strength: null, improvement: "Explain the outcome.", missedOpportunities: [], ...feedback },
+        },
+      },
+    });
+    const result = await fixture.agent.coach.observe(submittedTurn(fixture.bundle.revision, answer
+      ? { committedAnswer: { version: "answer-v1", text: answer } }
+      : {}));
+    assert.ok(result.ok);
+    return result.value.feedback;
+  };
+  const groundedText = [
+    "I built a cache because [add the problem you saw and who it affected].",
+    "The situation was [add the context and why it mattered to the team].",
+    "My task was [add the goal you owned and the constraint you faced].",
+    "First, I [add the first action you took and why you chose it].",
+    "It reduced repeated work by [add the measured change and how you checked it].",
+    "The result was [add the outcome you saw].",
+    "Next time I would [add what you would change and why].",
+  ].join(" ");
+  const evidenceQuotes = ["I built a cache.", "It reduced repeated work."];
+
+  const grounded = await observeWith({
+    answerStructure: [
+      { anchorId: anchor.id, text: "Open with the cache you built, then say what it changed." },
+      { anchorId: "not-in-rubric", text: "Talk about something else." },
+    ],
+    rewrite: { text: groundedText, evidenceQuotes },
+  });
+  assert.deepEqual(grounded.answerStructure, [
+    { anchorId: anchor.id, text: "Open with the cache you built, then say what it changed." },
+  ]);
+  assert.deepEqual(grounded.rewrite, {
+    text: groundedText,
+    evidenceSpans: [
+      { start: 0, end: 16, quote: "I built a cache." },
+      { start: 17, end: 42, quote: "It reduced repeated work." },
+    ],
+  });
+
+  const framingOnly = groundedText.split(/(?<=\.) /).filter((_, index) => index !== 0 && index !== 4);
+  const adversarial: [string, { text: string; evidenceQuotes: string[] }, string?][] = [
+    ["new name", { text: groundedText.replace("I built a cache", "I built a cache for Contoso"), evidenceQuotes }],
+    ["new number", { text: groundedText.replace("repeated work by", "repeated work by 40%"), evidenceQuotes }],
+    ["new outcome", { text: groundedText.replace("repeated work by", "repeated work and cut latency by"), evidenceQuotes }],
+    ["negation", { text: groundedText.replace("It reduced", "It never reduced"), evidenceQuotes }],
+    ["uncited answer fact", {
+      text: groundedText.replace("The result was", "Dana led the launch. The result was"), evidenceQuotes,
+    }, "I built a cache. It reduced repeated work. Dana led the launch."],
+    ["name in a blank", { text: groundedText.replace("[add the outcome you saw]", "[add how Contoso used it]"), evidenceQuotes }],
+    ["number in a blank", { text: groundedText.replace("[add the outcome you saw]", "[add the 3 outcomes you saw]"), evidenceQuotes }],
+    ["other bracket", { text: groundedText.replace("[add the outcome you saw]", "[with the team]"), evidenceQuotes }],
+    ["invented quote", { text: groundedText, evidenceQuotes: ["I built a distributed cache."] }],
+    ["hiring verdict", { text: groundedText.replace("Next time", "You should hire me. Next time"), evidenceQuotes }],
+    ["blanks only", { text: [...framingOnly, ...framingOnly].join(" "), evidenceQuotes }],
+    ["under 30 seconds", {
+      text: "I built a cache because [add the problem you saw]. It reduced repeated work by [add the measured change].",
+      evidenceQuotes,
+    }],
+    ["over 60 seconds", { text: `${groundedText} ${groundedText}`, evidenceQuotes }],
+  ];
+  for (const [label, rewrite, answer] of adversarial) {
+    const dropped = await observeWith({ answerStructure: [], rewrite }, answer);
+    assert.equal(dropped.rewrite, null, label);
+    assert.equal(dropped.improvement, "Explain the outcome.");
+  }
+});
 test("Interviewer probe and Coach observation accept the same independent submitted turn", async () => {
   const fixture = await harness();
   const turn = submittedTurn(fixture.bundle.revision);
@@ -660,7 +747,7 @@ test("rejects invented quotes, missing anchors, and malformed model output", asy
         observations: [
           { anchorId: "anchor-1", rating: "covered", quote: "I launched a spacecraft.", reason: "Evidence." },
         ],
-        feedback: { strength: null, improvement: null, missedOpportunities: [] },
+        feedback: { strength: null, improvement: null, missedOpportunities: [], answerStructure: [], rewrite: null },
       },
     },
   });
@@ -672,7 +759,7 @@ test("rejects invented quotes, missing anchors, and malformed model output", asy
     replies: {
       observe: {
         observations: [],
-        feedback: { strength: null, improvement: null, missedOpportunities: [] },
+        feedback: { strength: null, improvement: null, missedOpportunities: [], answerStructure: [], rewrite: null },
       },
     },
   });
@@ -829,6 +916,8 @@ test("adapts probe and observe inputs to legacy pinned schemas", async () => {
   const feedbackSchema = ((observeSchema.properties as Record<string, any>).feedback
     .properties) as Record<string, unknown>;
   delete feedbackSchema.missedOpportunities;
+  delete feedbackSchema.answerStructure;
+  delete feedbackSchema.rewrite;
   (observeSchema.properties as Record<string, any>).feedback.required = ["strength", "improvement"];
   const legacyAgent = createAgent(fixture.adapters, legacyBundle);
   const turn = { ...submittedTurn(legacyBundle.revision), mode: "writing" as const };
@@ -841,7 +930,11 @@ test("adapts probe and observe inputs to legacy pinned schemas", async () => {
 
   assert.equal(probe.ok, true);
   assert.equal(observed.ok, true);
-  if (observed.ok) assert.deepEqual(observed.value.feedback.missedOpportunities, []);
+  if (observed.ok) {
+    assert.deepEqual(observed.value.feedback.missedOpportunities, []);
+    assert.deepEqual(observed.value.feedback.answerStructure, []);
+    assert.equal(observed.value.feedback.rewrite, null);
+  }
   const requestInputs = fixture.requests
     .filter(({ operation }) => operation === "proposeProbe" || operation === "observe")
     .map(({ input }) => JSON.parse(input) as Record<string, unknown>);

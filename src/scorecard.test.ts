@@ -99,4 +99,26 @@ describe('Hiring Committee Scorecard', () => {
       points: [{ id: 'tradeoff' }],
     });
   });
+
+  it('gives a repeated drill a fresh fixed-length ID and keeps its parent separately', () => {
+    const session = createSession('Brief', 'Role', 'Interview', [], DEFAULT_SETTINGS, [question]);
+    session.id = 'i'.repeat(100);
+    const target = buildHiringCommitteeScorecard(session).find(({ anchorId }) => anchorId === 'tradeoff')!;
+    const first = createDrillQuestion(session, target)!;
+    let parent = first;
+    let drill = first;
+    for (let round = 0; round < 3; round += 1) {
+      const drillSession = createSession('Brief', 'Role', 'Interview', [], DEFAULT_SETTINGS, [parent]);
+      drillSession.id = `drill-session-${round}`;
+      drill = createDrillQuestion(drillSession, { ...target, questionId: parent.id })!;
+      expect(drill.id).toMatch(/^drill-[0-9a-f-]{36}$/);
+      expect(drill.id).not.toBe(parent.id);
+      expect(drill.drillOf).toEqual({
+        interviewId: drillSession.id, questionId: parent.id, anchorId: 'tradeoff',
+      });
+      parent = drill;
+    }
+    expect(first.drillOf).toEqual({ interviewId: session.id, questionId: question.id, anchorId: 'tradeoff' });
+    expect(drill.text).toBe(first.text);
+  });
 });

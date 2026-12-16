@@ -21,7 +21,11 @@ export type Question = {
     partialWhen: string;
   }[];
   agentQuestion?: PracticeQuestion;
+  drillOf?: DrillOrigin;
 };
+
+/** The question and anchor a drill practices, kept apart from the drill's own fixed-length ID. */
+export type DrillOrigin = { interviewId: string; questionId: string; anchorId: string };
 
 export const QUESTIONS: Question[] = [
   {

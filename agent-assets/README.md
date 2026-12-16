@@ -37,8 +37,12 @@ visible question, Answer guide, Coach observations, feedback, and scorecard.
 Interview remains one question at a time. Case uses two prepared turns and no
 extra probes. Writing / Pitch uses one substantial draft followed by skeptical
 VP questions. It keeps candidate choices and results out of the question and
-guide. The Coach rates submitted answers against the saved rubric and writes
-an evidence-backed model rewrite only in final review. Frameworks guide
+guide. The Coach rates submitted answers against the saved rubric. After each
+answer it orders the anchors into an answer structure and writes a 30–60-second
+model rewrite built only from that answer, with `[add …]` blanks for unsupported
+details. A rewrite outside 80–160 words, or with a clause that does not restate
+a cited excerpt, is withheld. Final review adds evidence-backed rewrites across answers. Missed
+opportunities name their source by a short label. Frameworks guide
 practice; they do not earn points.
 
 ## Finishing skills

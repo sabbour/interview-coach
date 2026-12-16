@@ -8,6 +8,17 @@ import type {
 
 type JsonRecord = Record<string, unknown>;
 
+// Framing and blanks that bring the fixture rewrite to 30–60 seconds without new facts.
+export const FIXTURE_REWRITE_FRAME = [
+  'The situation was [add the situation and why it mattered].',
+  'My task was [add the goal you owned and the constraint you faced].',
+  'First, I [add the first action you took and why you chose it].',
+  'Then I [add the next action and the tradeoff you weighed].',
+  'The result was [add the result you saw, with a measure if you have one].',
+  'Next time I would [add what you would change and why].',
+  'The lesson for this role is [add the skill this example proves].',
+].join(' ');
+
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -160,6 +171,8 @@ function fixtureOutput(
       }];
     });
     const hasCoverage = observations.some((item) => item.rating === 'covered');
+    const openingSentence = answer.trim().split(/(?<=[.!?])\s+/)[0] ?? '';
+    const rewriteText = `${/[.!?]$/.test(openingSentence) ? openingSentence : `${openingSentence}.`} ${FIXTURE_REWRITE_FRAME}`;
     return {
       observations,
       feedback: {
@@ -171,6 +184,18 @@ function fixtureOutput(
             anchorId: item.anchorId,
             text: 'Add one concrete detail that shows this part of your answer.',
           })),
+        answerStructure: observations.map((item, index) => ({
+          anchorId: item.anchorId,
+          text: item.rating === 'covered'
+            ? `${index === 0 ? 'Open with' : 'Then keep'} the detail you already gave for this part.`
+            : `${index === 0 ? 'Open with' : 'Then add'} one concrete detail for this part.`,
+        })),
+        rewrite: hasCoverage && openingSentence && openingSentence.length <= 1000
+          ? {
+              text: rewriteText,
+              evidenceQuotes: [openingSentence],
+            }
+          : null,
       },
     };
   }

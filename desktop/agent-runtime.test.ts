@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AgentAdapterError, type PracticeQuestion, type ResponsesAdapter, type ResponsesRequest, type SubmittedTurn } from '@agent-core';
 import { AgentAssetStore, OPERATION_DEADLINES } from './agent-assets';
 import { AgentRuntime } from './agent-runtime';
-import { createFixtureAgentAdapters, createFixtureResponsesAdapter } from './fixture-responses';
+import { createFixtureAgentAdapters, createFixtureResponsesAdapter, FIXTURE_REWRITE_FRAME } from './fixture-responses';
 import { createActivityRecorder } from './activity';
 import { assertSubmitTurnReply, COACH_APPROACH_MESSAGE } from './contracts';
 import { velocityClaims, velocityExcerpts, velocityQuestion, velocityRole, velocitySpoiler, velocityStage } from './velocity-packet-fixture';
@@ -1726,6 +1726,46 @@ describe('agent runtime acceptance', () => {
     }
   });
 
+  it('runs the Coach turn the candidate is waiting on before restored backlog', async () => {
+    const fixture = createFixtureResponsesAdapter();
+    const observed: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const responses: ResponsesAdapter = {
+      create: async (input) => {
+        if (input.operation === 'observe') {
+          observed.push(input.correlation.requestId.split(':')[1]);
+          if (observed.length === 1) await firstGate;
+        }
+        return fixture.create(input);
+      },
+    };
+    const { root, runtime } = await setupRuntime({ responses });
+    try {
+      const prepared = await runtime.prepare({ ...request('restore-priority', 1), maxFollowUpsPerQuestion: 3 });
+      const base = prepared.questions[0];
+      const first = submittedTurn(prepared, 0, 'priority-turn-0', 'priority-answer-0');
+      const firstFollowUp = savedFollowUp(base, first, PROBE_TEXTS[0]);
+      const second = followUpTurnFor(prepared, firstFollowUp, 'priority-turn-1', 'priority-answer-1');
+      const secondFollowUp = savedFollowUp(base, second, PROBE_TEXTS[1], 1);
+      const third = followUpTurnFor(prepared, secondFollowUp, 'priority-turn-2', 'priority-answer-2');
+      const turns = [first, second, third];
+      runtime.closeInterview(prepared.interviewId);
+      await runtime.prepare(savedAttemptRestore(prepared, [base, firstFollowUp, secondFollowUp], turns));
+      await vi.waitFor(() => expect(observed).toHaveLength(1));
+
+      const latest = runtime.coachFeedback(turns[2]);
+      releaseFirst();
+      await expect(latest).resolves.toMatchObject({ status: 'ready' });
+      expect(observed.slice(0, 2)).toEqual(['priority-turn-0', 'priority-turn-2']);
+      await expect(runtime.coachFeedback(turns[1])).resolves.toMatchObject({ status: 'ready' });
+      expect(observed).toEqual(['priority-turn-0', 'priority-turn-2', 'priority-turn-1']);
+    } finally {
+      releaseFirst();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('retries the interviewer for a restored base answer without a second turn or Coach run', async () => {
     const { responses, probes, observes } = scriptedProbes((call) => (call === 4 ? 1 : 0));
     const { root, runtime } = await setupRuntime({ responses });
@@ -2041,7 +2081,23 @@ describe('agent runtime acceptance', () => {
         evidenceRevision: prepared.evidenceRevision,
         rubricVersion: prepared.rubricVersion,
         status: 'ready',
-        feedback: { strength: 'The answer includes a specific detail.', improvement: null, missedOpportunities: [] },
+        feedback: {
+          strength: 'The answer includes a specific detail.',
+          improvement: null,
+          missedOpportunities: [],
+          answerStructure: turn.rubric.map(({ id }, index) => ({
+            anchorId: id,
+            text: `${index === 0 ? 'Open with' : 'Then keep'} the detail you already gave for this part.`,
+          })),
+          rewrite: {
+            text: `${turn.committedAnswer.text} ${FIXTURE_REWRITE_FRAME}`,
+            evidenceSpans: [{
+              start: 0,
+              end: turn.committedAnswer.text.length,
+              quote: turn.committedAnswer.text,
+            }],
+          },
+        },
         observations: expect.any(Array),
       });
       await expect(runtime.coachFeedback({
@@ -2202,6 +2258,16 @@ describe('agent runtime acceptance', () => {
             return { providerVersion: 'fixture', outputText: JSON.stringify({ text: suggested }) };
           }
           const reply = await fixture.create(input);
+          if (input.operation === 'observe') {
+            const output = JSON.parse(reply.outputText);
+            output.observations[0] = { ...output.observations[0], rating: 'missing', quote: null };
+            output.feedback.missedOpportunities = [{
+              anchorId: output.observations[0].anchorId,
+              text: 'Name the options you weighed with your partners.',
+              claimId: 'signal',
+            }];
+            return { ...reply, outputText: JSON.stringify(output) };
+          }
           if (input.operation !== 'prepare' || JSON.parse(input.input).previousQuestions?.length) return reply;
           firstQuestionAttempts += 1;
           const output = JSON.parse(reply.outputText);
@@ -2236,7 +2302,16 @@ describe('agent runtime acceptance', () => {
         evidenceRevision: turn.evidenceRevision, rubricVersion: turn.rubricVersion,
       };
       await runtime.submitTurn(turn);
-      await expect(runtime.coachFeedback(turn)).resolves.toMatchObject({ status: 'ready' });
+      await expect(runtime.coachFeedback(turn)).resolves.toMatchObject({
+        status: 'ready',
+        feedback: {
+          missedOpportunities: [{
+            text: 'Name the options you weighed with your partners.',
+            claimId: 'signal',
+            source: 'velocity.example/manager-round',
+          }],
+        },
+      });
       expect(await runtime.review(ids)).not.toBeNull();
       await expect(runtime.askCoach({
         ...ids, requestId: 'velocity-aside', question: turn.question, rubric: turn.rubric,
@@ -2257,6 +2332,37 @@ describe('agent runtime acceptance', () => {
           generalSuggestions: [],
         });
       }
+
+      expect(prepared.sourceLabels).toMatchObject({ guide: 'velocity.example/manager-round' });
+      runtime.closeInterview('velocity');
+      const restored = await runtime.prepare(structuredClone({
+        ...request('velocity', 2),
+        publicContext: { company: 'Velocity Labs', role: velocityRole },
+        interviewType: '',
+        privateExcerpts: velocityExcerpts,
+        restore: {
+          bundleRevision: prepared.bundleRevision,
+          evidenceRevision: prepared.evidenceRevision,
+          rubricVersion: prepared.rubricVersion,
+          questions: [question],
+          answeredTurns: [],
+          nextQuestionIndex: 0,
+          roleBrief: prepared.roleBrief,
+          sourceLabels: prepared.sourceLabels,
+          sourceCount: prepared.sourceCount,
+          sourceStatus: prepared.sourceStatus,
+          warnings: prepared.warnings,
+        },
+      }));
+      expect(restored.sourceLabels).toEqual(prepared.sourceLabels);
+      const restoredTurn = submittedTurn(restored, 0, 'velocity-restored-turn', 'velocity-restored-answer');
+      await runtime.submitTurn(restoredTurn);
+      await expect(runtime.coachFeedback(restoredTurn)).resolves.toMatchObject({
+        status: 'ready',
+        feedback: {
+          missedOpportunities: [{ claimId: 'signal', source: 'velocity.example/manager-round' }],
+        },
+      });
     } finally {
       runtime.closeInterview('velocity');
       await rm(root, { recursive: true, force: true });

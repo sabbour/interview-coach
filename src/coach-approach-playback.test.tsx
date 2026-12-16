@@ -21,6 +21,7 @@ import type {
 } from '../desktop/contracts';
 import { SUBMIT_TURN_REJECTED_MESSAGE } from '../desktop/contracts';
 import * as attempts from './attempts';
+import { COACH_FEEDBACK_WAIT_MS } from './coach-feedback';
 import { practiceQuestionToApp } from './interview-agent';
 
 const QUESTION = 'Tell me about a rule you changed for residents.';
@@ -178,8 +179,10 @@ async function startCall({
   feedback = null as string | null, holdTurn = false, rejectTurns = 0, failFirstProbe = false,
   feedbackOnce = false, noFollowUp = false, singleFollowUp = false, rejectReplacement = false,
   missedOpportunities = [] as { anchorId: string; text: string; claimId?: string }[],
+  coachFeedbackReply = undefined as
+    ((turn: SubmittedTurn, reply: CoachFeedbackReply) => Promise<CoachFeedbackReply>) | undefined,
   savedAttempt = null as attempts.SavedAttempt | null,
-  savedLaunch = 'resume' as 'resume' | 'fresh',
+  savedLaunch = 'resume' as 'resume' | 'fresh' | (string & {}),
   beforeSavedLaunch = undefined as ((container: Element) => Promise<void>) | undefined,
   prefetch = undefined as InterviewCoachAPI['interview']['prefetch'] | undefined,
   openCapture = undefined as InterviewCoachAPI['speech']['openCapture'] | undefined,
@@ -207,7 +210,7 @@ async function startCall({
   const cancelPrefetch = vi.fn<InterviewCoachAPI['interview']['cancelPrefetch']>(
     async ({ interviewId, sequence }) => ({ interviewId, sequence, cancelled: true }),
   );
-  const coachFeedback = vi.fn(async (turn: SubmittedTurn): Promise<CoachFeedbackReply> => ({
+  const defaultCoachFeedback = (turn: SubmittedTurn): CoachFeedbackReply => ({
     key: {
       interviewId: turn.interviewId,
       turnId: turn.turnId,
@@ -247,7 +250,9 @@ async function startCall({
           })),
         }
       : { status: 'unavailable' as const, feedback: null }),
-  }));
+  });
+  const coachFeedback = vi.fn(async (turn: SubmittedTurn): Promise<CoachFeedbackReply> =>
+    coachFeedbackReply ? coachFeedbackReply(turn, defaultCoachFeedback(turn)) : defaultCoachFeedback(turn));
   let activityListener: ((step: ActivityStep) => void) | null = null;
   FakeAudio.textForSize = (size) => synthesized[size - 1] ?? '';
   const prepare = vi.fn(async (request: PrepareRequest): Promise<PrepareReply> => {
@@ -338,8 +343,9 @@ async function startCall({
   await act(async () => root!.render(createElement(App)));
   if (savedAttempt) {
     await act(async () => container.querySelector<HTMLButtonElement>('.setup-settings-button')!.click());
-    const launch = () => [...container.querySelectorAll<HTMLButtonElement>('.saved-attempt-actions button')]
-      .find((button) => button.textContent?.trim() === (savedLaunch === 'fresh' ? 'Start fresh' : 'Resume'));
+    const launchLabel = savedLaunch === 'fresh' ? 'Start fresh' : savedLaunch === 'resume' ? 'Resume' : savedLaunch;
+    const launch = () => [...container.querySelectorAll<HTMLButtonElement>('.saved-attempt button')]
+      .find((button) => button.textContent?.trim() === launchLabel);
     await waitFor(() => Boolean(launch()), `${savedLaunch} saved interview`);
     await beforeSavedLaunch?.(container);
     await act(async () => launch()!.click());
@@ -568,6 +574,186 @@ it('keeps the prior answer and feedback when a replacement is rejected', async (
   expect(call.container.querySelector<HTMLTextAreaElement>('#answer-draft')!.value)
     .toBe('My refined draft.');
   expect(call.container.textContent).toContain('Your previous answer is unchanged');
+});
+
+it('grades a submitted answer, then retries it with the prior attempt and feedback kept', async () => {
+  const save = vi.spyOn(attempts, 'saveAttempt').mockResolvedValue();
+  const refinedFeedback = 'Now name the result residents saw.';
+  const rewriteText = 'I changed the rule because [add the problem residents had]. Residents now [add what they see].';
+  const call = await startCall({
+    feedback: FEEDBACK,
+    noFollowUp: true,
+    missedOpportunities: [{ anchorId: 'unanswered', text: 'Say what residents see.', claimId: 'packet-1' }],
+    coachFeedbackReply: async (turn, reply) => reply.status !== 'ready'
+      ? reply
+      : turn.replacesTurn
+        ? { ...reply, feedback: { ...reply.feedback, improvement: refinedFeedback } }
+        : {
+            ...reply,
+            feedback: {
+              ...reply.feedback,
+              missedOpportunities: [{
+                anchorId: 'unanswered',
+                text: 'Say what residents see.',
+                claimId: 'packet-1',
+                source: 'Stage prep packet',
+              }],
+              answerStructure: [
+                { anchorId: 'decision', text: 'Open with the rule you changed.' },
+                { anchorId: 'unanswered', text: 'Then say what residents see.' },
+              ],
+              rewrite: {
+                text: rewriteText,
+                evidenceSpans: [{ start: 0, end: 18, quote: 'I changed the rule' }],
+              },
+            },
+          },
+  });
+  const evaluation = () => call.container.querySelector('.coach-evaluation')?.textContent ?? '';
+  const original = 'I changed the rule for residents.';
+  await call.submitAnswer(original);
+  await waitFor(() => Boolean(buttonNamed(call.container, 'Try again')), 'Try again');
+
+  expect(call.container.querySelector('.coach-evaluation-heading [role="status"]')?.textContent).toBe('Ready');
+  expect([...call.container.querySelectorAll('.coach-rubric-grades li')].map(({ textContent }) => textContent))
+    .toEqual([
+      'DecisionMissing · 0/2Add this evidence.',
+      'Unanswered rulesCovered · 2/2Specific evidence.',
+    ]);
+  expect([...call.container.querySelectorAll('.coach-answer-structure li')].map(({ textContent }) => textContent))
+    .toEqual([
+      'DecisionOpen with the rule you changed.',
+      'Unanswered rulesThen say what residents see.',
+    ]);
+  expect(evaluation()).toContain(FEEDBACK);
+  expect(call.container.querySelector('.coach-missed-opportunities li')?.textContent)
+    .toBe('Say what residents see.Source: Stage prep packet');
+  const rewrite = call.container.querySelector('.coach-answer-rewrite')!;
+  expect(rewrite.querySelector('h4')?.textContent).toBe('30–60-second model rewrite');
+  expect(rewrite.textContent).toContain(rewriteText);
+  expect(rewrite.querySelector('blockquote')?.textContent).toBe('I changed the rule');
+
+  await act(async () => buttonNamed(call.container, 'Try again').click());
+  expect(call.container.querySelector<HTMLTextAreaElement>('#answer-draft')!.value).toBe(original);
+  const refined = 'I changed the rule and added a fallback for unanswered questions.';
+  await call.submitAnswer(refined);
+  await waitFor(() => evaluation().includes(refinedFeedback), 'replacement feedback');
+  expect(call.container.querySelector('.coach-answer-rewrite')).toBeNull();
+  expect(call.submittedTurns[1].replacesTurn).toEqual({
+    turnId: call.submittedTurns[0].turnId,
+    answerVersion: call.submittedTurns[0].committedAnswer.version,
+  });
+  expect(buttonNamed(call.container, 'Try again')).toBeTruthy();
+
+  await act(async () => buttonNamed(call.container, 'End practice').click());
+  await waitFor(() => save.mock.calls.length > 0, 'completed review save');
+  expect(save.mock.calls.at(-1)![0].answers[PRACTICE_QUESTION.id]).toMatchObject({
+    answer: refined,
+    coachFeedbackStatus: 'ready',
+    coachFeedback: { improvement: refinedFeedback },
+    previousAttempts: [{
+      answer: original,
+      coachFeedbackStatus: 'ready',
+      coachFeedback: {
+        improvement: FEEDBACK,
+        answerStructure: [
+          { anchorId: 'decision', text: 'Open with the rule you changed.' },
+          { anchorId: 'unanswered', text: 'Then say what residents see.' },
+        ],
+        rewrite: { text: rewriteText },
+      },
+    }],
+  });
+});
+
+it('settles a Coach check that never replies so Try again appears, then accepts a late reply', async () => {
+  const deadlines: (() => void)[] = [];
+  const originalSetTimeout = window.setTimeout;
+  vi.spyOn(window, 'setTimeout').mockImplementation(((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+    if (timeout === COACH_FEEDBACK_WAIT_MS && typeof handler === 'function') {
+      deadlines.push(handler as () => void);
+      return 0;
+    }
+    return originalSetTimeout.call(window, handler as () => void, timeout, ...args);
+  }) as typeof window.setTimeout);
+  const late = deferred<void>();
+  const call = await startCall({
+    feedback: FEEDBACK,
+    noFollowUp: true,
+    coachFeedbackReply: async (_turn, reply) => {
+      await late.promise;
+      return reply;
+    },
+  });
+  const badge = () => call.container.querySelector('.coach-evaluation-heading [role="status"]')?.textContent;
+  await call.submitAnswer('I changed the rule for residents.');
+  await waitFor(() => deadlines.length === 1, 'Coach feedback deadline');
+  expect(badge()).toBe('Checking');
+  expect(buttonNamed(call.container, 'Try again')).toBeUndefined();
+
+  await act(async () => deadlines[0]());
+  expect(badge()).toBe('Unavailable');
+  expect(call.container.querySelector('.coach-evaluation-status')?.textContent)
+    .toBe('Coach could not evaluate your last answer.');
+  expect(buttonNamed(call.container, 'Try again')).toBeTruthy();
+
+  await act(async () => late.resolve());
+  await waitFor(() => badge() === 'Ready', 'late Coach feedback');
+  expect(call.container.querySelector('.coach-evaluation')?.textContent).toContain(FEEDBACK);
+  expect(buttonNamed(call.container, 'Try again')).toBeTruthy();
+});
+
+it.each(['late reply', 'deadline'])('settles a paused interview from a Coach %s', async (event) => {
+  const deadlines: (() => void)[] = [];
+  const originalSetTimeout = window.setTimeout;
+  vi.spyOn(window, 'setTimeout').mockImplementation(((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+    if (timeout === COACH_FEEDBACK_WAIT_MS && typeof handler === 'function') {
+      deadlines.push(handler as () => void);
+      return 0;
+    }
+    return originalSetTimeout.call(window, handler as () => void, timeout, ...args);
+  }) as typeof window.setTimeout);
+  const replies = [deferred<void>(), deferred<void>()];
+  let requests = 0;
+  const call = await startCall({
+    feedback: FEEDBACK,
+    noFollowUp: true,
+    coachFeedbackReply: async (_turn, reply) => {
+      await replies[requests++].promise;
+      return reply;
+    },
+  });
+  const badge = () => call.container.querySelector('.coach-evaluation-heading [role="status"]')?.textContent;
+  await call.submitAnswer('I changed the rule for residents.');
+  await waitFor(() => deadlines.length === 1, 'Coach feedback deadline');
+  await act(async () => buttonNamed(call.container, 'Pause').click());
+  await waitFor(() => Boolean(call.container.querySelector('.app--setup')), 'paused interview');
+
+  if (event === 'late reply') await act(async () => replies[0].resolve());
+  else await act(async () => deadlines[0]());
+  await resumePausedLoop(call.container);
+  await waitFor(() => call.coachFeedback.mock.calls.length === (event === 'late reply' ? 1 : 2),
+    'Coach feedback requests after resume');
+  if (event === 'deadline') {
+    expect(badge()).toBe('Unavailable');
+    await act(async () => replies[1].resolve());
+  }
+  await waitFor(() => badge() === 'Ready', 'Coach feedback after resume');
+  expect(call.container.querySelector('.coach-evaluation')?.textContent).toContain(FEEDBACK);
+  expect(call.coachFeedback).toHaveBeenCalledTimes(event === 'late reply' ? 1 : 2);
+});
+
+it('settles Coach feedback that cannot be applied to the saved answer', async () => {
+  const call = await startCall({
+    feedback: FEEDBACK,
+    noFollowUp: true,
+    coachFeedbackReply: async (_turn, reply) => ({ ...reply, evidenceRevision: 'f'.repeat(64) }),
+  });
+  await call.submitAnswer('I changed the rule for residents.');
+  await waitFor(() => Boolean(buttonNamed(call.container, 'Try again')), 'Try again');
+  expect(call.container.querySelector('.coach-evaluation-heading [role="status"]')?.textContent)
+    .toBe('Unavailable');
+  expect(call.container.textContent).not.toContain('Coach is checking your last answer');
 });
 
 it('restores replacement metadata for Retry interviewer and coverage requests', async () => {
@@ -852,6 +1038,52 @@ it('blocks Skip and Submit while Pause waits to save a dictated draft', async ()
   await resumePausedLoop(call.container);
   expect(call.questionTitle()).toBe(ALIGNED_QUESTION);
   expect(draft().value).toBe('I changed the rule. Residents saved time.');
+});
+
+it('keeps dictated words when Practice Case pauses an active capture', async () => {
+  const session = attempts.createSession('', 'Product manager', 'Behavioral', [],
+    attempts.DEFAULT_SETTINGS, [practiceQuestionToApp(PRACTICE_QUESTION, 0)]);
+  const savedAttempt = attempts.toSavedAttempt({
+    ...session, ...REVISIONS, roleBrief: ROLE_BRIEF, sourceCount: 0,
+    sourceStatus: 'general_only', agentWarnings: [], dynamicQuestions: true,
+  }, '');
+  const finished = deferred<SpeechCaptureFinished>();
+  const finish = vi.fn(() => finished.promise);
+  const input = { frames: 1, bytes: 640, nonSilentFrames: 1 };
+  const cancel = vi.fn(async (): Promise<SpeechCaptureFinished> => ({
+    status: 'cancelled', text: '', segments: [], input,
+  }));
+  const openCapture: InterviewCoachAPI['speech']['openCapture'] = async () => ({
+    onEvent: () => () => {},
+    pushFrame: () => {},
+    finish,
+    cancel,
+  });
+  vi.stubGlobal('__interviewCoachAudioCaptureFixture', async () => async () => {});
+  const call = await startCall({
+    savedAttempt, openCapture, prefetch: async (request) => ({ ...request, status: 'stale', question: null }),
+  });
+  await typeDraft(call.container, 'I changed the rule.');
+  await act(async () => buttonNamed(call.container, 'Use microphone').click());
+  await waitFor(() => Boolean(buttonNamed(call.container, 'Stop microphone')), 'active mic');
+
+  await act(async () => buttonNamed(call.container, 'Practice Case').click());
+  expect(finish).toHaveBeenCalledTimes(1);
+  expect(call.prepare).toHaveBeenCalledTimes(1);
+  await act(async () => finished.resolve({
+    status: 'completed', text: 'Residents saved time.', segments: [], input,
+  }));
+  await waitFor(() => call.prepare.mock.calls.length === 2, 'Case prepare');
+  expect(cancel).not.toHaveBeenCalled();
+  expect(call.prepare.mock.calls[1][0].mode).toBe('case');
+
+  await waitFor(() => call.questionTitle() === QUESTION, 'the Case question');
+  await act(async () => buttonNamed(call.container, 'Pause').click());
+  const loops = call.container.querySelector<HTMLButtonElement>('.loops-toggle')!;
+  if (loops.getAttribute('aria-expanded') === 'false') await act(async () => loops.click());
+  await resumePausedLoop(call.container, 1);
+  expect(call.container.querySelector<HTMLTextAreaElement>('#answer-draft')!.value)
+    .toBe('I changed the rule. Residents saved time.');
 });
 
 it.each([['Pause', 'setup'], ['End practice', 'review']])(
@@ -1353,6 +1585,111 @@ it('offers Resume and Start fresh, and starts fresh with isolated progress and a
   expect(request.restore).toBeUndefined();
   expect(request.mode).toBe('interview');
   expect(request.publicContext.company).toBe('Saved Company');
+});
+
+const launchButtons = (group: Element) => [...group.querySelectorAll('button')]
+  .map(({ textContent, disabled }) => [textContent, disabled]);
+
+it('launches Case and a Drill from the active call while keeping the paused interview, draft, and scores', async () => {
+  const call = await startCall({ feedback: FEEDBACK });
+  const modes = call.container.querySelector('.guide-pane [role="group"]')!;
+  expect(modes.getAttribute('aria-label')).toBe('Practice another mode');
+  expect(launchButtons(modes)).toEqual([['Practice Case', false], ['Practice Writing / Pitch', false], ['Drill', true]]);
+  expect(call.container.querySelector('.practice-launch-hint')?.textContent)
+    .toBe('Drill unlocks after Coach scores an anchor 0/2 or 1/2.');
+
+  await call.submitAnswer('I changed the decision rule for residents.');
+  await waitFor(() => call.questionTitle() === FOLLOW_UP, 'the follow-up');
+  await waitFor(() => Boolean(buttonNamed(call.container, 'Drill Decision')), 'Drill Decision');
+  const draft = 'Residents get a clear next step.';
+  await typeDraft(call.container, draft);
+  const first = call.prepare.mock.calls[0][0];
+
+  await act(async () => buttonNamed(call.container, 'Practice Case').click());
+  await waitFor(() => call.prepare.mock.calls.length === 2, 'Case prepare');
+  const caseRequest = call.prepare.mock.calls[1][0];
+  expect(caseRequest).toMatchObject({ mode: 'case', brief: first.brief, sample: true });
+  expect(caseRequest.interviewId).not.toBe(first.interviewId);
+  expect(caseRequest.restore).toBeUndefined();
+  await waitFor(() => call.questionTitle() === QUESTION, 'the Case question');
+  expect(call.container.querySelector('.stage-context')?.textContent).toContain('Case');
+
+  await act(async () => buttonNamed(call.container, 'Pause').click());
+  const loops = call.container.querySelector<HTMLButtonElement>('.loops-toggle')!;
+  if (loops.getAttribute('aria-expanded') === 'false') await act(async () => loops.click());
+  expect(call.container.querySelectorAll('.loop-row')).toHaveLength(2);
+  await resumePausedLoop(call.container, 1);
+  expect(call.questionTitle()).toBe(FOLLOW_UP);
+  expect(call.container.querySelector<HTMLTextAreaElement>('#answer-draft')?.value).toBe(draft);
+
+  await act(async () => buttonNamed(call.container, 'Drill Decision').click());
+  await waitFor(() => call.prepare.mock.calls.length === 3, 'Drill prepare');
+  const drillRequest = call.prepare.mock.calls[2][0];
+  expect(drillRequest).toMatchObject({ mode: 'interview', brief: first.brief, sample: true });
+  expect(drillRequest.drill?.question.text).toContain('focus specifically on Decision');
+});
+
+it.each([
+  ['Practice Case', 'case'],
+  ['Practice Writing / Pitch', 'writing'],
+  ['Drill Decision', 'interview'],
+] as const)('launches %s from a saved interview without changing it', async (label, mode) => {
+  const question = practiceQuestionToApp(PRACTICE_QUESTION, 0);
+  const session = {
+    ...attempts.createSession('Same context', 'Product manager', 'Behavioral', [], attempts.DEFAULT_SETTINGS),
+    questions: [question],
+    sampleMode: true,
+    mode: 'interview' as const,
+    company: 'Saved Company',
+  };
+  const saved = attempts.toSavedAttempt({
+    ...session,
+    answers: {
+      [question.id]: {
+        answer: 'I changed the rule.',
+        covered: [],
+        turnId: 'turn-1',
+        answerRevision: 'answer-1',
+        coachFeedbackStatus: 'ready',
+        observations: [{
+          id: 'observation-1',
+          answerId: 'turn-1',
+          questionId: question.id,
+          anchorId: 'decision',
+          rating: 'partial',
+          quote: null,
+          quoteRange: null,
+          reason: 'Name the decision.',
+          provenance: { answerVersion: 'answer-1' },
+        }] as unknown as attempts.AnswerResult['observations'],
+      },
+    },
+  }, 'Saved draft');
+  const save = vi.spyOn(attempts, 'saveAttempt').mockResolvedValue();
+  const call = await startCall({
+    savedAttempt: saved,
+    savedLaunch: label,
+    beforeSavedLaunch: async (container) => {
+      const group = container.querySelector('.saved-attempt [role="group"]')!;
+      expect(group.getAttribute('aria-label')).toBe('Practice another mode');
+      expect(launchButtons(group)).toEqual([
+        ['Practice Case', false], ['Practice Writing / Pitch', false], ['Drill Decision', false],
+      ]);
+    },
+  });
+  expect(call.prepare).toHaveBeenCalledTimes(1);
+  const request = call.prepare.mock.calls[0][0];
+  expect(request).toMatchObject({
+    mode, brief: 'Same context', sample: true, publicContext: { company: 'Saved Company' },
+  });
+  expect(request.interviewId).not.toBe(saved.id);
+  expect(request.restore).toBeUndefined();
+  if (label.startsWith('Drill')) {
+    expect(request.drill?.question.text).toContain('focus specifically on Decision');
+  } else {
+    expect(request.drill).toBeUndefined();
+  }
+  expect(save.mock.calls.some(([attempt]) => attempt.id === saved.id)).toBe(false);
 });
 
 it('auto-saves a completed review even without a manual Save', async () => {

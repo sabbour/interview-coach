@@ -1706,22 +1706,88 @@ button:disabled {
   margin-top: 12px;
 }
 
-.coach-missed-opportunities {
+.coach-missed-opportunities,
+.coach-answer-structure,
+.coach-answer-rewrite,
+.coach-rubric-grades {
   margin-top: 12px;
   padding-top: 10px;
   border-top: 1px solid var(--divider);
 }
 
-.coach-missed-opportunities h4 {
+.coach-missed-opportunities h4,
+.coach-answer-structure h4,
+.coach-answer-rewrite h4,
+.coach-rubric-grades h4 {
   margin: 0;
   color: var(--accent);
   font-size: 14px;
 }
 
-.coach-missed-opportunities ul {
+.coach-missed-opportunities ul,
+.coach-answer-structure ol {
   margin: 6px 0 0;
   padding-left: 18px;
   line-height: 1.5;
+}
+
+.coach-missed-opportunities cite,
+.coach-answer-rewrite .coach-answer-rewrite-note {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.coach-missed-opportunities cite {
+  display: block;
+  font-style: normal;
+}
+
+.coach-answer-structure li span {
+  font-weight: 600;
+}
+
+.coach-answer-structure p {
+  margin: 0;
+}
+
+.coach-answer-rewrite > p {
+  margin: 6px 0 0;
+  line-height: 1.5;
+}
+
+.coach-answer-rewrite details {
+  margin-top: 6px;
+  font-size: 14px;
+}
+
+.coach-answer-rewrite blockquote {
+  margin: 6px 0 0;
+  padding-left: 10px;
+  border-left: 2px solid var(--divider);
+  color: var(--muted);
+}
+
+.coach-rubric-grades ul {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.coach-rubric-grades li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 12px;
+  line-height: 1.4;
+}
+
+.coach-rubric-grades p {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
 }
 
 .coach-feedback-actions {
@@ -3061,6 +3127,48 @@ button:disabled {
 
 .saved-attempt-actions .secondary-button {
   min-height: 42px;
+}
+
+.saved-attempt-modes,
+.call-practice-launch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.saved-attempt-modes .secondary-button,
+.call-practice-launch-actions .secondary-button {
+  min-height: 38px;
+  padding: 8px 12px;
+}
+
+.call-practice-launch {
+  margin-top: 22px;
+  padding-top: 20px;
+  border-top: 1px solid var(--divider);
+}
+
+.call-practice-launch h3 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.call-practice-launch p,
+.practice-launch-hint {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.call-practice-launch-actions {
+  margin-top: 12px;
+}
+
+.practice-launch-hint {
+  flex-basis: 100%;
+  margin: 0;
 }
 
 .delete-attempt {

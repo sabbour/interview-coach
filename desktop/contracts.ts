@@ -12,6 +12,8 @@ import {
   isActivityFailureReason,
   MAX_FOLLOW_UPS_PER_QUESTION,
   packetFieldMatches,
+  type AnswerRewrite,
+  type AnswerStructureStep,
   type SourcedClaim,
 } from '../src/agent/types';
 
@@ -153,6 +155,7 @@ export type PrepareRequest = {
     answeredTurns: readonly SubmittedTurn[];
     nextQuestionIndex: number;
     roleBrief: RoleBrief;
+    sourceLabels?: Record<string, string>;
     sourceCount: number;
     sourceStatus: SourceStatus;
     warnings: readonly AgentIssue[];
@@ -174,6 +177,8 @@ export type PrepareReply = {
   warnings: readonly AgentIssue[];
   backend: 'fixture' | 'foundry';
   roleBrief: RoleBrief;
+  // Short labels for claim sources (a page address or title), never excerpts.
+  sourceLabels?: Record<string, string>;
   activities?: readonly ActivityStep[];
 };
 export type ProbeReply = {
@@ -204,7 +209,10 @@ export type CoachFeedbackText = {
     anchorId: string;
     text: string;
     claimId?: string;
+    source?: string;
   }[];
+  answerStructure?: readonly AnswerStructureStep[];
+  rewrite?: AnswerRewrite | null;
 };
 export type CoachFeedbackReply = {
   key: {
@@ -1092,6 +1100,17 @@ function isRoleBrief(value: unknown): value is RoleBrief {
     && Object.hasOwn(value, 'sourceStatus');
 }
 
+// One short label per source the role brief cites; nothing else crosses with it.
+function isSourceLabels(value: unknown, roleBrief: RoleBrief): value is Record<string, string> {
+  if (!isRecord(value)) return false;
+  const sourceIds = new Set([
+    ...roleBrief.employerClaims,
+    ...(roleBrief.frameworkClaims ?? []),
+    ...roleBrief.suppliedClaims,
+  ].map(({ sourceId }) => sourceId));
+  return Object.entries(value).every(([sourceId, label]) => sourceIds.has(sourceId) && string(label, 1, 120));
+}
+
 function isPracticeQuestion(value: unknown): value is PracticeQuestion {
   if (!isRecord(value)
     || !exact(value, ['id', 'text', 'competency', 'difficulty', 'claimIds', 'generic', 'followUpIntent', 'anchors'])
@@ -1125,6 +1144,7 @@ function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['re
       'bundleRevision', 'evidenceRevision', 'rubricVersion', 'questions', 'answeredTurns',
       'nextQuestionIndex', 'roleBrief', 'sourceCount', 'sourceStatus', 'warnings',
       ...(value.evaluationObservationsByTurnId === undefined ? [] : ['evaluationObservationsByTurnId']),
+      ...(value.sourceLabels === undefined ? [] : ['sourceLabels']),
     ])
     || typeof value.bundleRevision !== 'string'
     || !/^[a-f0-9]{64}$/.test(value.bundleRevision)
@@ -1141,6 +1161,7 @@ function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['re
     || Number(value.nextQuestionIndex) < value.answeredTurns.length
     || Number(value.nextQuestionIndex) > Number(value.questions.length)
     || !isRoleBrief(value.roleBrief)
+    || (value.sourceLabels !== undefined && !isSourceLabels(value.sourceLabels, value.roleBrief))
     || !Number.isInteger(value.sourceCount)
     || Number(value.sourceCount) < 0
     || Number(value.sourceCount) > 30
@@ -1160,11 +1181,9 @@ function isRestoreState(value: unknown): value is NonNullable<PrepareRequest['re
       || !Array.isArray(saved.observations)
       || saved.observations.length > 200
       || !(saved.feedback === null
-        || (isRecord(saved.feedback)
-          && exact(saved.feedback, ['strength', 'improvement', 'missedOpportunities'])
+        || (isCoachFeedbackShape(saved.feedback, turns.get(turnId)!)
           && (saved.feedback.strength === null || string(saved.feedback.strength, 0, 1000))
-          && (saved.feedback.improvement === null || string(saved.feedback.improvement, 0, 1000))
-          && isMissedOpportunities(saved.feedback.missedOpportunities)))
+          && (saved.feedback.improvement === null || string(saved.feedback.improvement, 0, 1000))))
       || (saved.status === 'completed' && saved.feedback === null)
       || !saved.observations.every((observation: unknown) =>
         isObservation(observation)
@@ -1192,7 +1211,7 @@ function isPrepareReply(value: unknown, request: PrepareRequest): value is Prepa
     || !exactOptional(value, [
       'interviewId', 'bundleRevision', 'evidenceRevision', 'rubricVersion',
       'questions', 'sourceCount', 'sourceStatus', 'warnings', 'backend', 'roleBrief',
-    ], ['activities'])
+    ], ['activities', 'sourceLabels'])
     || !hasActivities(value)
     || value.interviewId !== request.interviewId
     || typeof value.bundleRevision !== 'string'
@@ -1209,7 +1228,8 @@ function isPrepareReply(value: unknown, request: PrepareRequest): value is Prepa
     || value.warnings.length > 20
     || !value.warnings.every(isAgentIssue)
     || (value.backend !== 'fixture' && value.backend !== 'foundry')
-    || !isRoleBrief(value.roleBrief)) return false;
+    || !isRoleBrief(value.roleBrief)
+    || (value.sourceLabels !== undefined && !isSourceLabels(value.sourceLabels, value.roleBrief))) return false;
   const ids = new Set<string>();
   const text = new Set<string>();
   return value.questions.every((question: unknown) => {
@@ -1439,11 +1459,62 @@ function isMissedOpportunities(
 ): value is NonNullable<CoachFeedbackText['missedOpportunities']> {
   return Array.isArray(value) && value.length <= 10 && value.every((item: unknown) =>
     isRecord(item)
-    && exactOptional(item, ['anchorId', 'text'], ['claimId'])
+    && exactOptional(item, ['anchorId', 'text'], ['claimId', 'source'])
     && string(item.anchorId, 1, 128)
     && string(item.text, 1, 1_000)
     && item.text.trim().length > 0
-    && (item.claimId === undefined || string(item.claimId, 1, 128)));
+    && (item.claimId === undefined || string(item.claimId, 1, 128))
+    && (item.source === undefined || (string(item.source, 1, 120) && item.source.trim().length > 0)));
+}
+
+function isAnswerStructure(
+  value: unknown,
+  rubric: readonly { id: string }[],
+): value is NonNullable<CoachFeedbackText['answerStructure']> | undefined {
+  if (value === undefined) return true;
+  return Array.isArray(value) && value.length <= 10
+    && new Set(value.map((item) => isRecord(item) ? item.anchorId : item)).size === value.length
+    && value.every((item: unknown) =>
+      isRecord(item)
+      && exact(item, ['anchorId', 'text'])
+      && rubric.some(({ id }) => id === item.anchorId)
+      && string(item.text, 1, 600)
+      && item.text.trim().length > 0);
+}
+
+function isAnswerRewrite(
+  value: unknown,
+  answer: string,
+): value is CoachFeedbackText['rewrite'] {
+  if (value === undefined || value === null) return true;
+  return isRecord(value)
+    && exact(value, ['text', 'evidenceSpans'])
+    && string(value.text, 1, 1_500)
+    && value.text.trim().length > 0
+    && Array.isArray(value.evidenceSpans)
+    && value.evidenceSpans.length > 0
+    && value.evidenceSpans.length <= 10
+    && value.evidenceSpans.every((span: unknown) =>
+      isRecord(span)
+      && exact(span, ['start', 'end', 'quote'])
+      && Number.isInteger(span.start)
+      && Number.isInteger(span.end)
+      && Number(span.start) >= 0
+      && Number(span.end) > Number(span.start)
+      && typeof span.quote === 'string'
+      && answer.slice(Number(span.start), Number(span.end)) === span.quote);
+}
+
+// Field shape shared by live Coach replies and the feedback saved for a restore.
+function isCoachFeedbackShape(
+  value: unknown,
+  turn: Pick<SubmittedTurn, 'rubric' | 'committedAnswer'>,
+): value is CoachFeedbackText {
+  return isRecord(value)
+    && exactOptional(value, ['strength', 'improvement', 'missedOpportunities'], ['answerStructure', 'rewrite'])
+    && isMissedOpportunities(value.missedOpportunities)
+    && isAnswerStructure(value.answerStructure, turn.rubric)
+    && isAnswerRewrite(value.rewrite, turn.committedAnswer.text);
 }
 
 function isCoachFeedbackReply(value: unknown, request: SubmittedTurn): value is CoachFeedbackReply {
@@ -1470,22 +1541,20 @@ function isCoachFeedbackReply(value: unknown, request: SubmittedTurn): value is 
   if (!observationsValid) return false;
   if (value.status === 'unavailable') return value.feedback === null;
   const feedback = value.feedback;
-  const missedOpportunities = isRecord(feedback)
-    ? feedback.missedOpportunities
-    : undefined;
   if (value.status !== 'ready'
-    || !isRecord(feedback)
-    || !exact(feedback, ['strength', 'improvement', 'missedOpportunities'])
+    || !isCoachFeedbackShape(feedback, request)
     || !isFeedbackLine(feedback.strength)
-    || !isFeedbackLine(feedback.improvement)
-    || !isMissedOpportunities(missedOpportunities)) return false;
+    || !isFeedbackLine(feedback.improvement)) return false;
+  const missedOpportunities = feedback.missedOpportunities ?? [];
   return new Set(missedOpportunities.map(({ anchorId }) => anchorId)).size
       === missedOpportunities.length
     && missedOpportunities.every(({ anchorId }) =>
       request.rubric.some((anchor) => anchor.id === anchorId))
     && (feedback.strength !== null
       || feedback.improvement !== null
-      || missedOpportunities.length > 0);
+      || missedOpportunities.length > 0
+      || Boolean(feedback.answerStructure?.length)
+      || Boolean(feedback.rewrite));
 }
 
 function isReviewRequest(value: unknown): value is ReviewRequest {

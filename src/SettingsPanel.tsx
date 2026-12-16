@@ -2,6 +2,7 @@ import { useId, useState, type ReactNode, type RefObject } from 'react';
 import type { Character, InterviewSettings, SavedAttempt } from './attempts';
 import { answeredCount } from './attempts';
 import { BrandMark, Icon } from './ui';
+import { PracticeModeLaunch, type PracticeLaunch } from './PracticeModeLaunch';
 import { WindowControls } from './WindowControls';
 import { keyFieldPresentation } from './connection-key-ui';
 import type { MicrophoneChoice } from './microphones';
@@ -66,6 +67,7 @@ type SettingsPanelProps = {
   onRefresh: () => void;
   onResume: (attempt: SavedAttempt) => void;
   onStartFresh: (attempt: SavedAttempt) => void;
+  onPracticeMode: (attempt: SavedAttempt, launch: PracticeLaunch) => void;
   onDelete: (attempt: SavedAttempt) => void;
 };
 
@@ -341,6 +343,7 @@ export function SettingsPanel({
   onRefresh,
   onResume,
   onStartFresh,
+  onPracticeMode,
   onDelete,
 }: SettingsPanelProps) {
   const speechReady = Boolean(desktopApp && speechStatus?.ready);
@@ -725,6 +728,12 @@ export function SettingsPanel({
                       <span aria-hidden="true"> · </span>
                       {attempt.packet.map(({ name }) => name).join(', ') || 'No interview packet'}
                     </span>
+                    <PracticeModeLaunch
+                      session={attempt}
+                      className="saved-attempt-modes"
+                      buttonClassName="secondary-button"
+                      onLaunch={(launch) => onPracticeMode(attempt, launch)}
+                    />
                   </div>
                   <div className="saved-attempt-actions">
                     {!attempt.completed && (

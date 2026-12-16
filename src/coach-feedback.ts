@@ -1,5 +1,7 @@
+import type { CoachFeedbackText } from '../desktop/contracts';
 import type { AnswerResult, InterviewSession } from './attempts';
 import type { Question } from './data';
+import type { ScorecardEntry } from './scorecard';
 
 export type CoachFeedbackLine = { label: 'Strength' | 'Next step'; text: string };
 
@@ -7,15 +9,32 @@ export type CoachFeedbackView =
   | {
       status: 'ready';
       lines: CoachFeedbackLine[];
-      missedOpportunities: NonNullable<
-        NonNullable<AnswerResult['coachFeedback']>['missedOpportunities']
-      >;
+      missedOpportunities: NonNullable<CoachFeedbackText['missedOpportunities']>;
+      answerStructure: NonNullable<CoachFeedbackText['answerStructure']>;
+      rewrite: NonNullable<CoachFeedbackText['rewrite']> | null;
       speech: string;
     }
   | { status: 'pending' }
   | { status: 'unavailable' };
 
 export type CoachEvaluationStatus = 'pending' | 'completed' | 'unavailable';
+
+// The runtime observe deadline is 30 seconds, and at most one other Coach turn runs ahead of an awaited one.
+export const COACH_FEEDBACK_WAIT_MS = 75_000;
+
+const RUBRIC_RATING_LABELS: Record<ScorecardEntry['rating'], string> = {
+  covered: 'Covered',
+  partial: 'Partial',
+  missing: 'Missing',
+  not_assessed: 'Not assessed',
+  pending: 'Checking',
+  unavailable: 'Unavailable',
+};
+
+export function rubricGradeLabel(entry: Pick<ScorecardEntry, 'rating' | 'score'>) {
+  const label = RUBRIC_RATING_LABELS[entry.rating];
+  return entry.score === null ? label : `${label} · ${entry.score}/2`;
+}
 
 export type CoachEvaluationView = {
   interviewId: string;
@@ -92,13 +111,18 @@ export function coachFeedbackView(answer: AnswerResult | undefined): CoachFeedba
   if (answer.coachFeedbackStatus === 'pending') return { status: 'pending' };
   const lines = coachFeedbackLines(answer.coachFeedback);
   const missedOpportunities = answer.coachFeedback?.missedOpportunities ?? [];
-  if (answer.coachFeedbackStatus !== 'ready' || (lines.length === 0 && missedOpportunities.length === 0)) {
+  const answerStructure = answer.coachFeedback?.answerStructure ?? [];
+  const rewrite = answer.coachFeedback?.rewrite ?? null;
+  if (answer.coachFeedbackStatus !== 'ready'
+    || (lines.length === 0 && missedOpportunities.length === 0 && answerStructure.length === 0 && !rewrite)) {
     return { status: 'unavailable' };
   }
   return {
     status: 'ready',
     lines,
     missedOpportunities,
+    answerStructure,
+    rewrite,
     speech: coachFeedbackSpeech(lines, missedOpportunities),
   };
 }
