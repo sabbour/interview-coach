@@ -3787,7 +3787,23 @@ export class CopilotSdkRuntime {
     }
 
     const operationDeadlineAt = Date.now() + deadlineMs;
-    const client = await this.ensureClient();
+    const sessionCtx: SessionTransportContext = {
+      operation: 'research',
+      endpoint: options.endpoint,
+      deployment: options.deployment,
+      apiKey: options.apiKey,
+      minOutputTokens: OPERATION_MIN_TOKENS.research,
+      deadlineMs,
+      deadlineAt: operationDeadlineAt,
+      fetch: options.fetch,
+    };
+    let client: CopilotClient;
+    try {
+      client = await this.ensureClient();
+    } catch (error) {
+      this.logFailure('research', 'request', 'request_failed', error, sessionCtx, []);
+      throw error;
+    }
     const sessionId = `research-${randomUUID()}`;
     const packets = uniquePacketNames(groupSetupExcerpts(request.privateExcerpts.map((excerpt) => ({
       id: excerpt.id,
@@ -3854,16 +3870,7 @@ export class CopilotSdkRuntime {
       }
     }
 
-    const sessionCtx: SessionTransportContext = {
-      operation: 'research',
-      endpoint: options.endpoint,
-      deployment: options.deployment,
-      apiKey: options.apiKey,
-      minOutputTokens: OPERATION_MIN_TOKENS.research,
-      deadlineMs: remainingOperationMs(),
-      deadlineAt: operationDeadlineAt,
-      fetch: options.fetch,
-    };
+    sessionCtx.deadlineMs = remainingOperationMs();
     this.requestHandler.registerSession(sessionId, sessionCtx);
 
     let submittedJson: string | undefined;
