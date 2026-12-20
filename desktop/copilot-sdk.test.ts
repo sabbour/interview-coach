@@ -186,6 +186,46 @@ describe('Copilot SDK helpers and transport invariants', () => {
     }
   });
 
+  it('records research runtime startup failures without secret data', async () => {
+    const entries: unknown[] = [];
+    const runtime = new CopilotSdkRuntime({
+      userDataPath: path.resolve('desktop', `.test-research-startup-${randomUUID()}`),
+      setupFailureLog: (entry) => entries.push(entry),
+    });
+    const internals = runtime as unknown as {
+      ensureClient: () => Promise<unknown>;
+      runResearchWithTools: (request: never, options: never) => Promise<unknown>;
+    };
+    internals.ensureClient = async () => {
+      throw new AgentAdapterError('provider_unavailable', 'Runtime startup failed.');
+    };
+
+    await expect(internals.runResearchWithTools({
+      instructions: 'Research the supplied role.',
+      publicContext: { company: 'Target Company', role: 'Target Role' },
+      interviewType: 'Interview stage',
+      privateExcerpts: [],
+      publicLinks: [],
+      evidenceRevision: 'evidence-1',
+      bundleRevision: 'a'.repeat(64),
+      outputSchema: { type: 'object', properties: {} },
+    } as never, {
+      endpoint: 'https://resource.services.ai.azure.com/openai/v1',
+      deployment: 'model',
+      apiKey: 'private-test-key',
+    } as never)).rejects.toThrow('Runtime startup failed.');
+
+    expect(entries).toEqual([
+      expect.objectContaining({
+        operation: 'research',
+        stage: 'request',
+        reason: 'provider_unavailable',
+        http: expect.objectContaining({ status: null }),
+      }),
+    ]);
+    expect(JSON.stringify(entries)).not.toContain('private-test-key');
+  });
+
   it('gives Interviewer research five bounded, reformulable searches with the requested stage', async () => {
     const userDataPath = path.resolve('desktop', `.test-research-search-${randomUUID()}`);
     const runtime = new CopilotSdkRuntime({ userDataPath });
