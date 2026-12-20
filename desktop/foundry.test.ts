@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ResponsesRequest } from '@agent-core';
@@ -338,12 +338,14 @@ describe('Foundry Responses adapter', () => {
   });
 
   it('writes bounded local records, rotates before the cap, and preserves errors if logging fails', async () => {
-    const directory = mkdtempSync(path.join(os.tmpdir(), 'interview-coach-setup-log-'));
+    const root = mkdtempSync(path.join(os.tmpdir(), 'interview-coach-setup-log-'));
+    const directory = path.join(root, 'logs');
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       const filename = path.join(directory, 'foundry-setup-errors.jsonl');
       const previous = path.join(directory, 'foundry-setup-errors.previous.jsonl');
       const log = createSetupFailureLog(directory);
+      expect(existsSync(directory)).toBe(true);
       const entry: FoundrySetupFailure = {
         timestamp: '2026-11-22T08:00:00.000Z', stage: 'output', reason: 'response_status_missing',
         http: setupHttpSummary(200), response: setupResponseSummary({ output_text: 'private-reply' }),
@@ -374,7 +376,7 @@ describe('Foundry Responses adapter', () => {
       });
     } finally {
       consoleError.mockRestore();
-      rmSync(directory, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
