@@ -153,6 +153,17 @@ export function createSetupFailureLog(logsDirectory: string) {
   const filename = path.join(logsDirectory, 'foundry-setup-errors.jsonl');
   const previous = path.join(logsDirectory, 'foundry-setup-errors.previous.jsonl');
   let warned = false;
+  const warn = () => {
+    if (!warned) {
+      warned = true;
+      console.error('Foundry setup failure log could not be written.');
+    }
+  };
+  try {
+    mkdirSync(logsDirectory, { recursive: true });
+  } catch {
+    warn();
+  }
   return (entry: FoundrySetupFailure) => {
     try {
       const line = `${JSON.stringify(entry)}\n`;
@@ -165,10 +176,7 @@ export function createSetupFailureLog(logsDirectory: string) {
       }
       appendFileSync(filename, line, 'utf8');
     } catch {
-      if (!warned) {
-        warned = true;
-        console.error('Foundry setup failure log could not be written.');
-      }
+      warn();
     }
   };
 }
