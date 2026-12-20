@@ -1,5 +1,11 @@
 # interview-coach-local-prototype
 
+## 0.2.9
+
+### Patch Changes
+
+- Add packaged diagnostic logs for research runtime startup failures and create the desktop logs directory during app initialization.
+
 ## 0.2.1 (2026-11-25)
 
 ### Fixed
