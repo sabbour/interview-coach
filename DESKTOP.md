@@ -150,7 +150,19 @@ The Foundry connection test sends one synthetic request with a 1,024-token respo
 
 Setup input messages include `type: "message"`, as required by the [Foundry Responses REST reference](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/responses#openaieasyinputmessage).
 
-Setup failures write one local record to `%APPDATA%\Interview Coach\logs\foundry-setup-errors.jsonl`. Each record gives the HTTP status, safe request ID, parser stage, rejection reason, and response structure. Provider details use fixed categories and known error fields. Response text, request text, keys, and endpoint URLs stay out of the log. The app keeps up to 256 KiB in this file and one previous file, `foundry-setup-errors.previous.jsonl`.
+In a packaged full-trust AppX, the app keeps its Electron profile in the normal
+`%APPDATA%\Interview Coach` directory, not under
+`%LOCALAPPDATA%\Packages\InterviewCoach.App_z0tvgrqshtgey`. Package installation
+files stay under `C:\Program Files\WindowsApps`; package data must not be read or
+changed there. Setup failures write one local record to
+`%APPDATA%\Interview Coach\logs\foundry-setup-errors.jsonl`. Version 0.2.8 creates
+the `logs` directory only when it writes the first failure record, so a successful
+or not-yet-logged run can have no `logs` directory. Current builds create it when
+the app initializes. Each record gives the HTTP status, safe request ID, parser
+stage, rejection reason, and response structure. Provider details use fixed
+categories and known error fields. Response text, request text, keys, and endpoint
+URLs stay out of the log. The app keeps up to 256 KiB in this file and one
+previous file, `foundry-setup-errors.previous.jsonl`.
 
 The opt-in Foundry diagnostic compares raw response metadata with the SDK result from one HTTP request. It runs as a separate headless Electron entry. It uses a temporary profile and leaves the running app and its profile unchanged. The helper reads the saved key through the app's Windows Credential Manager path. The key stays inside the helper.
 
