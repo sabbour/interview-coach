@@ -1,5 +1,12 @@
 # interview-coach-local-prototype
 
+## 0.2.10
+
+### Patch Changes
+
+- Add persistent desktop diagnostics for startup, setup, research, provider initialization, interview preparation, turn processing, and Coach feedback.
+- Add the log location and an **Open logs folder** action in Settings. Logs stay bounded and omit credentials, provider content, packets, prompts, and answers.
+
 ## 0.2.9
 
 ### Patch Changes
