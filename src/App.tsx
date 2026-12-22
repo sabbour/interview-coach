@@ -81,6 +81,7 @@ import {
 import { SetupSourceSummaryRows, finalizePacketSources, type PacketSourceStatus } from './setup-source-summary';
 import { WindowControls } from './WindowControls';
 import { ResearchBrowserPanel } from './research-browser';
+import { InterviewExportActions } from './InterviewExportActions';
 import type { ResearchBrowserStatus } from '../desktop/browser-page-reader';
 import { isFoundryReady } from './provider-readiness';
 import { composerEnterAction, insertComposerNewline } from './composer-keyboard';
@@ -5338,6 +5339,7 @@ function App() {
                 onLaunch={(launch) => void startPracticeCopy(session, launch)}
               />
             </section>
+            <InterviewExportActions session={session} />
           </section>
 
           <aside className="answer-pane" aria-label="Your response and Coach">
@@ -5757,6 +5759,7 @@ function App() {
           <section className="review-header">
             <h1>Interview review</h1>
             <p>Local sample session · {session.role} · {session.interviewType}</p>
+            <InterviewExportActions session={session} className="review-export" />
           </section>
           <ActivityTrace label="Review activity" steps={reviewActivitySteps} />
 
