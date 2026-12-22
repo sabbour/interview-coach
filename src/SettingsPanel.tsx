@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode, type RefObject } from 'react';
+import { useEffect, useId, useState, type ReactNode, type RefObject } from 'react';
 import type { Character, InterviewSettings, SavedAttempt } from './attempts';
 import { answeredCount } from './attempts';
 import { BrandMark, Icon } from './ui';
@@ -19,6 +19,7 @@ import type {
   ConnectionKeyResult,
   ConnectionKeyStatusReply,
   ConnectionService,
+  DiagnosticLogStatusReply,
   ProviderSettings,
   SpeechCaptureStatusReply,
   SpeechStatusReply,
@@ -347,6 +348,30 @@ export function SettingsPanel({
   onPracticeMode,
   onDelete,
 }: SettingsPanelProps) {
+  const [diagnosticStatus, setDiagnosticStatus] = useState<DiagnosticLogStatusReply | null>(null);
+  const [diagnosticMessage, setDiagnosticMessage] = useState('');
+  useEffect(() => {
+    const diagnostics = window.interviewCoach?.diagnostics;
+    if (!desktopApp || !diagnostics) return;
+    void diagnostics.status().then(setDiagnosticStatus, () => {
+      setDiagnosticMessage('Log status could not be read.');
+    });
+  }, [desktopApp]);
+  const openLogsFolder = async () => {
+    const diagnostics = window.interviewCoach?.diagnostics;
+    if (!diagnostics) return;
+    setDiagnosticMessage('');
+    try {
+      const [status, result] = await Promise.all([
+        diagnostics.status(),
+        diagnostics.openLogsFolder(),
+      ]);
+      setDiagnosticStatus(status);
+      setDiagnosticMessage(result.message);
+    } catch {
+      setDiagnosticMessage('The logs folder could not be opened. Open the location shown below.');
+    }
+  };
   const speechReady = Boolean(desktopApp && speechStatus?.ready);
   const captureStatusText = speechCaptureStatus?.backend === 'foundry-local'
     ? 'Foundry Local is ready'
@@ -675,6 +700,37 @@ export function SettingsPanel({
                   </p>
                 </ConnectionKeyControls>
                 {statusTest('speech')}
+              </div>
+            </section>
+
+            <section className="settings-section" aria-labelledby="debug-logs-title">
+              <div className="settings-section-heading">
+                <h2 id="debug-logs-title">Debug logs</h2>
+                <span>Stored on this PC</span>
+              </div>
+              <div className="settings-row settings-row--diagnostics">
+                <div>
+                  <h3>Application diagnostics</h3>
+                  <p>Logs record timestamps, stages, and safe error details. They exclude keys, provider data, interview packets, and answers.</p>
+                  <p className="diagnostic-log-path">
+                    {diagnosticStatus?.directory ?? '%APPDATA%\\Interview Coach\\logs'}
+                    <br />
+                    <code>{diagnosticStatus
+                      ? diagnosticStatus.filename.split(/[\\/]/).pop()
+                      : 'foundry-setup-errors.jsonl'}</code>
+                  </p>
+                  {diagnosticStatus?.writeError && (
+                    <p className="connection-test is-error" role="alert">
+                      {diagnosticStatus.writeError === 'entry_too_large'
+                        ? 'A log record was too large and was not saved.'
+                        : 'Log files could not be written. Check folder access and free disk space.'}
+                    </p>
+                  )}
+                  {diagnosticMessage && <p className="connection-test" role="status">{diagnosticMessage}</p>}
+                </div>
+                <button className="secondary-button" type="button" onClick={() => void openLogsFolder()}>
+                  Open logs folder
+                </button>
               </div>
             </section>
           </>

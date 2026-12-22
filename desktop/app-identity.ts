@@ -4,6 +4,26 @@ import path from 'node:path';
 
 export const DESKTOP_APP_NAME = 'Interview Coach';
 
+export function resolveDesktopLogsDirectory({
+  platform,
+  packaged,
+  userDataPath,
+  userProfilePath = os.homedir(),
+  smokeRun = false,
+}: {
+  platform: NodeJS.Platform;
+  packaged: boolean;
+  userDataPath: string;
+  userProfilePath?: string;
+  smokeRun?: boolean;
+}) {
+  if (smokeRun || platform !== 'win32' || !packaged) {
+    return path.join(userDataPath, 'logs');
+  }
+  const profileRoot = userProfilePath?.trim() || os.homedir();
+  return path.join(profileRoot, 'AppData', 'Roaming', DESKTOP_APP_NAME, 'logs');
+}
+
 const smokeFlags = new Set([
   '--smoke',
   '--foundry-smoke',

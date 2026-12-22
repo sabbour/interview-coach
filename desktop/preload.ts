@@ -20,6 +20,8 @@ import {
   assertCoachFeedbackReply,
   assertCoachAskReply,
   assertCoachAskRequest,
+  assertDiagnosticLogOpenReply,
+  assertDiagnosticLogStatusReply,
   assertFoundryLocalModelStatusReply,
   assertFoundryLocalTestReply,
   assertPacketExtractReply,
@@ -56,6 +58,20 @@ import {
 } from './contracts';
 
 const api: InterviewCoachAPI = {
+  diagnostics: {
+    status: async () => {
+      assertWindowRequest(undefined);
+      const reply: unknown = await ipcRenderer.invoke('diagnostics.status');
+      assertDiagnosticLogStatusReply(reply);
+      return reply;
+    },
+    openLogsFolder: async () => {
+      assertWindowRequest(undefined);
+      const reply: unknown = await ipcRenderer.invoke('diagnostics.openLogsFolder');
+      assertDiagnosticLogOpenReply(reply);
+      return reply;
+    },
+  },
   ...(process.platform === 'win32' ? {
     desktopWindow: {
       minimize: async () => {
@@ -443,5 +459,14 @@ const api: InterviewCoachAPI = {
     },
   },
 };
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('error', () => {
+    ipcRenderer.send('diagnostics.rendererFailure', { reason: 'window_error' });
+  });
+  window.addEventListener('unhandledrejection', () => {
+    ipcRenderer.send('diagnostics.rendererFailure', { reason: 'unhandled_rejection' });
+  });
+}
 
 contextBridge.exposeInMainWorld('interviewCoach', api);

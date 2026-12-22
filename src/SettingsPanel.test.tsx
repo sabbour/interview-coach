@@ -9,10 +9,8 @@ import { DEFAULT_SETTINGS } from './attempts';
 import { DEFAULT_PROVIDER_SETTINGS } from './preferences';
 
 describe('SettingsPanel', () => {
-  it('shows the package version without desktop IPC', () => {
-    delete window.interviewCoach;
-    const noOp = () => {};
-    const props: ComponentProps<typeof SettingsPanel> = {
+  const noOp = () => {};
+  const props = (): ComponentProps<typeof SettingsPanel> => ({
       closeRef: { current: null },
       onClose: noOp,
       settings: DEFAULT_SETTINGS,
@@ -64,9 +62,21 @@ describe('SettingsPanel', () => {
       onStartFresh: noOp,
       onPracticeMode: noOp,
       onDelete: noOp,
-    };
+  });
 
-    expect(renderToStaticMarkup(<SettingsPanel {...props} />))
+  it('shows the package version without desktop IPC', () => {
+    delete window.interviewCoach;
+
+    expect(renderToStaticMarkup(<SettingsPanel {...props()} />))
       .toContain(`Version ${packageJson.version}`);
+  });
+
+  it('shows a discoverable log location and folder action in the desktop app', () => {
+    const markup = renderToStaticMarkup(<SettingsPanel {...props()} desktopApp />);
+
+    expect(markup).toContain('Debug logs');
+    expect(markup).toContain('Open logs folder');
+    expect(markup).toContain('%APPDATA%\\Interview Coach\\logs');
+    expect(markup).toContain('foundry-setup-errors.jsonl');
   });
 });

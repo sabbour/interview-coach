@@ -414,10 +414,23 @@ export type CloseReply = { closed: true };
 export type ClearSetupRequest = { conversationId: string };
 export type ClearSetupReply = { cleared: true };
 export type WindowStateReply = { maximized: boolean; minimized: boolean };
+export type DiagnosticLogStatusReply = {
+  directory: string;
+  filename: string;
+  writeError: 'directory_unavailable' | 'entry_too_large' | 'rotation_failed' | 'write_failed' | null;
+};
+export type DiagnosticLogOpenReply = {
+  ok: boolean;
+  message: string;
+};
 export type ResearchBrowserBoundsRequest = ResearchBrowserBounds & { readId: string };
 export type ResearchBrowserCloseRequest = { readId: string };
 
 export type InterviewCoachAPI = {
+  diagnostics: {
+    status: () => Promise<DiagnosticLogStatusReply>;
+    openLogsFolder: () => Promise<DiagnosticLogOpenReply>;
+  };
   desktopWindow?: {
     minimize: () => Promise<WindowStateReply>;
     toggleMaximize: () => Promise<WindowStateReply>;
@@ -1727,6 +1740,33 @@ export function assertWindowRequest(value: unknown): asserts value is undefined 
 
 export function assertWindowStateReply(value: unknown): asserts value is WindowStateReply {
   if (!isWindowStateReply(value)) throw new TypeError('Invalid window state response.');
+}
+
+export function assertDiagnosticLogStatusReply(
+  value: unknown,
+): asserts value is DiagnosticLogStatusReply {
+  if (!isRecord(value)
+    || !exact(value, ['directory', 'filename', 'writeError'])
+    || !string(value.directory, 1, 4_096)
+    || !string(value.filename, 1, 4_096)
+    || !(
+      value.writeError === null
+      || ['directory_unavailable', 'entry_too_large', 'rotation_failed', 'write_failed']
+        .includes(String(value.writeError))
+    )) {
+    throw new TypeError('Invalid diagnostic log status.');
+  }
+}
+
+export function assertDiagnosticLogOpenReply(
+  value: unknown,
+): asserts value is DiagnosticLogOpenReply {
+  if (!isRecord(value)
+    || !exact(value, ['ok', 'message'])
+    || typeof value.ok !== 'boolean'
+    || !string(value.message, 1, 200)) {
+    throw new TypeError('Invalid diagnostic log open response.');
+  }
 }
 
 export function assertResearchBrowserBoundsRequest(

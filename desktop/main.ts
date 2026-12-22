@@ -3,7 +3,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DESKTOP_APP_NAME, isDesktopSmokeRun, resolveSmokeUserDataPath } from './app-identity';
+import {
+  DESKTOP_APP_NAME,
+  isDesktopSmokeRun,
+  resolveDesktopLogsDirectory,
+  resolveSmokeUserDataPath,
+} from './app-identity';
 import {
   app,
   BrowserWindow,
@@ -37,6 +42,8 @@ import {
   assertCoachFeedbackReply,
   assertCoachAskReply,
   assertCoachAskRequest,
+  assertDiagnosticLogOpenReply,
+  assertDiagnosticLogStatusReply,
   assertFoundryLocalModelStatusReply,
   assertFoundryLocalTestReply,
   assertPacketExtractReply,
@@ -87,9 +94,12 @@ import { createFixtureAgentAdapters } from './fixture-responses';
 import { CopilotSdkRuntime } from './copilot-sdk';
 import { EmbeddedResearchBrowser } from './browser-page-reader';
 import {
+  createDiagnosticLog,
   createSetupFailureLog,
+  diagnosticErrorSummary,
   setupHttpSummary,
   setupResponseSummary,
+  type AppDiagnosticEntry,
 } from './foundry-setup-log';
 import { extractPacketText } from './packet-extractor';
 import {
@@ -177,6 +187,48 @@ const smokeUserDataPath = verificationScreenshotsMode
   ? path.resolve('release', `verification-user-data-${randomUUID()}`)
   : resolveSmokeUserDataPath(process.argv.slice(1));
 if (smokeUserDataPath) app.setPath('userData', smokeUserDataPath);
+const logsDirectory = resolveDesktopLogsDirectory({
+  platform: process.platform,
+  packaged: app.isPackaged,
+  userDataPath: app.getPath('userData'),
+  userProfilePath: process.env.USERPROFILE,
+  smokeRun: Boolean(smokeUserDataPath),
+});
+app.setAppLogsPath(logsDirectory);
+const diagnosticLog = createDiagnosticLog(logsDirectory);
+setupFailureLog = diagnosticLog.write;
+const recordDiagnostic = (
+  entry: Omit<AppDiagnosticEntry, 'timestamp'>,
+) => diagnosticLog.write({ timestamp: new Date().toISOString(), ...entry });
+recordDiagnostic({
+  component: 'app',
+  stage: 'launch',
+  outcome: 'started',
+  reason: 'process_started',
+  details: {
+    version: app.getVersion(),
+    platform: process.platform,
+    packaged: app.isPackaged,
+  },
+});
+process.on('uncaughtExceptionMonitor', (error) => {
+  recordDiagnostic({
+    component: 'app',
+    stage: 'process',
+    outcome: 'failed',
+    reason: 'uncaught_exception',
+    error: diagnosticErrorSummary(error),
+  });
+});
+process.on('unhandledRejection', (error) => {
+  recordDiagnostic({
+    component: 'app',
+    stage: 'process',
+    outcome: 'failed',
+    reason: 'unhandled_rejection',
+    error: diagnosticErrorSummary(error),
+  });
+});
 const slowProbeSmokeMode = smokeMode && process.argv.includes('--slow-probe');
 const failSmokeMode = smokeMode && process.argv.includes('--smoke-fail');
 const smokeOutputMode = smokeMode || foundrySmokeMode || foundryLocalSmokeMode
@@ -538,6 +590,44 @@ function windowStateReply() {
 }
 
 function registerIpcHandlers() {
+  ipcMain.on('diagnostics.rendererFailure', (event, report: unknown) => {
+    if (!isTrustedFrame(event)
+      || typeof report !== 'object'
+      || report === null
+      || !('reason' in report)
+      || (report.reason !== 'window_error' && report.reason !== 'unhandled_rejection')) return;
+    recordDiagnostic({
+      component: 'renderer',
+      stage: 'uncaught',
+      outcome: 'failed',
+      reason: report.reason,
+    });
+  });
+  ipcMain.handle('diagnostics.status', (event, request: unknown) => {
+    requireTrustedFrame(event);
+    assertWindowRequest(request);
+    const reply = diagnosticLog.status();
+    assertDiagnosticLogStatusReply(reply);
+    return reply;
+  });
+  ipcMain.handle('diagnostics.openLogsFolder', async (event, request: unknown) => {
+    requireTrustedFrame(event);
+    assertWindowRequest(request);
+    const result = await shell.openPath(logsDirectory);
+    const reply = result
+      ? { ok: false, message: 'The logs folder could not be opened. Open the location shown below.' }
+      : { ok: true, message: 'The logs folder is open.' };
+    if (result) {
+      recordDiagnostic({
+        component: 'logs',
+        stage: 'open_folder',
+        outcome: 'failed',
+        reason: 'shell_open_failed',
+      });
+    }
+    assertDiagnosticLogOpenReply(reply);
+    return reply;
+  });
   ipcMain.handle('window.minimize', (event, request: unknown) => {
     requireTrustedFrame(event);
     assertWindowRequest(request);
@@ -659,6 +749,13 @@ function registerIpcHandlers() {
     const setupSignal = researchBrowser?.setupSignal;
     await agentRuntimeReady;
     let activities: ReturnType<typeof createActivityRecorder> | undefined;
+    recordDiagnostic({
+      component: 'setup',
+      stage: 'request',
+      outcome: 'started',
+      reason: 'setup_requested',
+      details: { userTurnCount: request.messages.filter((message) => message.role === 'user').length },
+    });
     try {
       const apiKey = smokeMode ? 'fixture-key'
         : requireConnectionKey(await connectionKeys.resolve('foundry', request.endpoint));
@@ -795,8 +892,31 @@ function registerIpcHandlers() {
         research.run = run;
         research.status = 'running';
         sendSetupResearch(conversationId);
+        recordDiagnostic({
+          component: 'research',
+          stage: 'prewarm',
+          outcome: 'started',
+          reason: 'research_started',
+        });
         void agentRuntime.prewarmSetupResearch(researchRequest, researchAdapters, prefetchActivities, setupSignal)
-          .then(() => settle('completed'), () => settle('failed'));
+          .then(() => {
+            settle('completed');
+            recordDiagnostic({
+              component: 'research',
+              stage: 'prewarm',
+              outcome: 'completed',
+              reason: 'research_completed',
+            });
+          }, (error) => {
+            settle('failed');
+            recordDiagnostic({
+              component: 'research',
+              stage: 'prewarm',
+              outcome: 'failed',
+              reason: 'research_failed',
+              error: diagnosticErrorSummary(error),
+            });
+          });
       }
       const { company: _replyCompany, ...replyFields } = reply;
       const result = {
@@ -806,8 +926,21 @@ function registerIpcHandlers() {
         ...(sources ? { sources } : {}),
       };
       assertSetupResult(result);
+      recordDiagnostic({
+        component: 'setup',
+        stage: 'reply',
+        outcome: 'completed',
+        reason: reply.kind,
+      });
       return result;
     } catch (error) {
+      recordDiagnostic({
+        component: 'setup',
+        stage: 'request',
+        outcome: 'failed',
+        reason: 'setup_failed',
+        error: diagnosticErrorSummary(error),
+      });
       return {
         kind: 'error',
         message: setupFailureMessage(error),
@@ -849,6 +982,13 @@ function registerIpcHandlers() {
       return reply;
     } catch (error) {
       activeConnectionSecrets.delete(request.interviewId);
+      recordDiagnostic({
+        component: 'setup',
+        stage: 'prepare',
+        outcome: 'failed',
+        reason: 'prepare_failed',
+        error: diagnosticErrorSummary(error),
+      });
       if (error instanceof ConnectionKeyError) {
         throw new Error(connectionErrorMessage(error.code));
       }
@@ -1173,6 +1313,12 @@ function registerIpcHandlers() {
   ipcMain.handle('connections.testResponses', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertConnectionTestRequest(request);
+    recordDiagnostic({
+      component: 'provider',
+      stage: 'connection_test',
+      outcome: 'started',
+      reason: 'foundry_test_started',
+    });
     let reply;
     try {
       const connection = await connectionKeys.resolve('foundry', request.endpoint, request.draftKey);
@@ -1182,12 +1328,25 @@ function registerIpcHandlers() {
       reply = connectionFailureReply('foundry', error);
     }
     assertConnectionTestReply(reply);
+    recordDiagnostic({
+      component: 'provider',
+      stage: 'connection_test',
+      outcome: reply.ok ? 'completed' : 'failed',
+      reason: reply.ok ? 'foundry_test_completed' : reply.error ?? 'provider_unavailable',
+      details: { backend: 'foundry' },
+    });
     return reply;
   });
 
   ipcMain.handle('connections.testDecision', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertConnectionTestRequest(request);
+    recordDiagnostic({
+      component: 'provider',
+      stage: 'connection_test',
+      outcome: 'started',
+      reason: 'decision_test_started',
+    });
     let reply;
     try {
       const connection = await connectionKeys.resolve('decision', request.endpoint, request.draftKey);
@@ -1197,12 +1356,25 @@ function registerIpcHandlers() {
       reply = connectionFailureReply('decision', error);
     }
     assertConnectionTestReply(reply);
+    recordDiagnostic({
+      component: 'provider',
+      stage: 'connection_test',
+      outcome: reply.ok ? 'completed' : 'failed',
+      reason: reply.ok ? 'decision_test_completed' : reply.error ?? 'provider_unavailable',
+      details: { backend: 'decision' },
+    });
     return reply;
   });
 
   ipcMain.handle('connections.testSpeech', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertSpeechConnectionTestRequest(request);
+    recordDiagnostic({
+      component: 'provider',
+      stage: 'connection_test',
+      outcome: 'started',
+      reason: 'speech_test_started',
+    });
     let reply;
     try {
       const connection = await connectionKeys.resolve('speech', request.endpoint, request.draftKey);
@@ -1212,6 +1384,13 @@ function registerIpcHandlers() {
       reply = connectionFailureReply('speech', error);
     }
     assertConnectionTestReply(reply);
+    recordDiagnostic({
+      component: 'provider',
+      stage: 'connection_test',
+      outcome: reply.ok ? 'completed' : 'failed',
+      reason: reply.ok ? 'speech_test_completed' : reply.error ?? 'provider_unavailable',
+      details: { backend: 'speech' },
+    });
     return reply;
   });
 }
@@ -2806,8 +2985,12 @@ async function initializeAgentRuntime() {
 }
 
 function initializeLocalServices() {
-  app.setAppLogsPath(path.join(app.getPath('userData'), 'logs'));
-  setupFailureLog = createSetupFailureLog(app.getPath('logs'));
+  recordDiagnostic({
+    component: 'provider',
+    stage: 'initialize',
+    outcome: 'started',
+    reason: 'local_services_started',
+  });
   initializeConnectionKeys();
   defaultProviderSettings = readProviderSettings(process.env);
   if (smokeMode) {
@@ -2834,7 +3017,28 @@ function initializeLocalServices() {
       { serviceName: 'Foundry Local Speech' },
     );
     foundryLocalSpeech = new FoundryLocalSpeechClient(worker as FoundryLocalWorkerProcess);
-    void foundryLocalSpeech.initialize().catch(() => {});
+    recordDiagnostic({
+      component: 'provider',
+      stage: 'initialize',
+      outcome: 'started',
+      reason: 'foundry_local_initialization_started',
+    });
+    void foundryLocalSpeech.initialize().then(() => {
+      recordDiagnostic({
+        component: 'provider',
+        stage: 'initialize',
+        outcome: 'completed',
+        reason: 'foundry_local_initialization_completed',
+      });
+    }, (error) => {
+      recordDiagnostic({
+        component: 'provider',
+        stage: 'initialize',
+        outcome: 'failed',
+        reason: 'foundry_local_initialization_failed',
+        error: diagnosticErrorSummary(error),
+      });
+    });
   }
   speechCaptureManager = new SpeechCaptureManager(() => ({
     backend: smokeMode
@@ -2847,6 +3051,21 @@ function initializeLocalServices() {
     streamFactory: smokeMode
       ? fixtureStreamFactory()
       : foundryLocalStreamFactory(foundryLocalSpeech),
+  });
+  recordDiagnostic({
+    component: 'provider',
+    stage: 'initialize',
+    outcome: 'completed',
+    reason: 'local_services_initialized',
+    details: {
+      foundryConfigured: Boolean(
+        defaultProviderSettings.responsesEndpoint && defaultProviderSettings.responsesDeployment,
+      ),
+      decisionConfigured: Boolean(
+        defaultProviderSettings.decisionEndpoint && defaultProviderSettings.decisionDeployment,
+      ),
+      speechConfigured: Boolean(defaultProviderSettings.speechEndpoint),
+    },
   });
 }
 
@@ -2968,6 +3187,13 @@ async function createWindow() {
   const navigationRecovery = new InitialNavigationRecovery({
     load: () => mainWindow!.loadURL(APP_URL),
     terminalFailure: (failure) => {
+      recordDiagnostic({
+        component: 'window',
+        stage: 'navigation',
+        outcome: 'failed',
+        reason: 'initial_navigation_failed',
+        details: { errorCode: failure.errorCode ?? null },
+      });
       if (smokeMode || foundryCaptureSmokeMode) finishSmoke(new Error(failure.message));
       else void showInitialNavigationFailure(mainWindow!, failure);
     },
@@ -2994,16 +3220,37 @@ async function createWindow() {
   contents.on('did-navigate', () => navigationRecovery.pageCommitted());
   contents.on('did-finish-load', () => navigationRecovery.pageLoaded());
   contents.on('render-process-gone', (_event, details) => {
+    recordDiagnostic({
+      component: 'renderer',
+      stage: 'process',
+      outcome: 'failed',
+      reason: 'renderer_process_gone',
+      details: { exitCode: details.exitCode },
+    });
     navigationRecovery.rendererFailed(details.reason);
   });
   contents.on('did-fail-load', (_event, errorCode, errorDescription, _validatedUrl, isMainFrame) => {
     if (!isMainFrame) return;
+    recordDiagnostic({
+      component: 'window',
+      stage: 'navigation',
+      outcome: 'failed',
+      reason: 'did_fail_load',
+      details: { errorCode },
+    });
     navigationRecovery.loadFailed(errorCode, errorDescription);
   });
   const recoverNetworkService = (
     _event: Electron.Event,
     details: Electron.Details,
   ) => {
+    recordDiagnostic({
+      component: 'window',
+      stage: 'child_process',
+      outcome: 'failed',
+      reason: 'chromium_child_process_gone',
+      details: { exitCode: details.exitCode ?? null },
+    });
     navigationRecovery.networkServiceFailed(details.serviceName);
   };
   app.on('child-process-gone', recoverNetworkService);
@@ -3016,6 +3263,12 @@ async function createWindow() {
     const loaded = await navigationRecovery.start();
     if (!loaded) return;
     await readyToShow;
+    recordDiagnostic({
+      component: 'window',
+      stage: 'load',
+      outcome: 'completed',
+      reason: 'window_ready',
+    });
     if (verificationScreenshotsMode) await runVerificationScreenshots(mainWindow);
     else if (setupChatSmokeMode) await runSetupChatSmoke(mainWindow);
     else if (smokeMode && setupCueScreenshotMode) await runSetupCueScreenshot(mainWindow);
@@ -3024,6 +3277,13 @@ async function createWindow() {
     else if (foundryCaptureSmokeMode) await runFoundryCaptureSmoke(mainWindow);
     finishSmoke();
   } catch (error) {
+    recordDiagnostic({
+      component: 'window',
+      stage: 'load',
+      outcome: 'failed',
+      reason: 'window_load_failed',
+      error: diagnosticErrorSummary(error),
+    });
     if (smokeMode || foundryCaptureSmokeMode) finishSmoke(error);
     else console.error('Could not load Interview Coach:', error);
   }
@@ -3031,6 +3291,12 @@ async function createWindow() {
 
 app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return;
+  recordDiagnostic({
+    component: 'app',
+    stage: 'ready',
+    outcome: 'completed',
+    reason: 'electron_ready',
+  });
   if (secretStoreSmokeMode) {
     try {
       await runSecretStoreSmoke();
@@ -3112,7 +3378,30 @@ app.whenReady().then(async () => {
   });
   initializeLocalServices();
   protocol.handle('app', serveRenderer);
+  recordDiagnostic({
+    component: 'runtime',
+    stage: 'initialize',
+    outcome: 'started',
+    reason: 'agent_runtime_started',
+  });
   agentRuntimeReady = initializeAgentRuntime();
+  void agentRuntimeReady.then(() => {
+    recordDiagnostic({
+      component: 'runtime',
+      stage: 'initialize',
+      outcome: 'completed',
+      reason: 'agent_runtime_ready',
+      details: { backend },
+    });
+  }, (error) => {
+    recordDiagnostic({
+      component: 'runtime',
+      stage: 'initialize',
+      outcome: 'failed',
+      reason: 'agent_runtime_failed',
+      error: diagnosticErrorSummary(error),
+    });
+  });
   registerIpcHandlers();
   if (smokeMode || foundrySmokeMode) await agentRuntimeReady;
   else void agentRuntimeReady.catch((error) => {
@@ -3136,6 +3425,13 @@ app.whenReady().then(async () => {
   if (smokeMode || foundrySmokeMode || foundryLocalSmokeMode || foundryCaptureSmokeMode
     || secretStoreSmokeMode || speechSmokeMode) finishSmoke(error);
   else {
+    recordDiagnostic({
+      component: 'app',
+      stage: 'start',
+      outcome: 'failed',
+      reason: 'app_start_failed',
+      error: diagnosticErrorSummary(error),
+    });
     console.error('Could not start Interview Coach:', error);
     app.quit();
   }

@@ -10,7 +10,8 @@ import {
 } from './foundry';
 import { setupSchema } from './setup-chat';
 import {
-  createSetupFailureLog, SETUP_LOG_MAX_BYTES, setupHttpSummary, setupResponseSummary,
+  createDiagnosticLog, createSetupFailureLog, DIAGNOSTIC_LOG_FILENAME,
+  DIAGNOSTIC_LOG_PREVIOUS_FILENAME, diagnosticErrorSummary, SETUP_LOG_MAX_BYTES, setupHttpSummary, setupResponseSummary,
   type FoundrySetupFailure,
 } from './foundry-setup-log';
 
@@ -337,14 +338,24 @@ describe('Foundry Responses adapter', () => {
     expect(setupHttpSummary(400, 'private-request-id')).toMatchObject({ requestId: null, requestIdPresent: true });
   });
 
+  it('records fixed error categories without raw messages or credentials', () => {
+    const error = new TypeError('private-key timed out at https://private.example/interview-answer');
+    const summary = diagnosticErrorSummary(error);
+
+    expect(summary).toMatchObject({ name: 'TypeError', detailCategories: ['timeout'] });
+    expect(JSON.stringify(summary)).not.toContain('private');
+    expect(JSON.stringify(summary)).not.toContain('https://');
+  });
+
   it('writes bounded local records, rotates before the cap, and preserves errors if logging fails', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'interview-coach-setup-log-'));
     const directory = path.join(root, 'logs');
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      const filename = path.join(directory, 'foundry-setup-errors.jsonl');
-      const previous = path.join(directory, 'foundry-setup-errors.previous.jsonl');
-      const log = createSetupFailureLog(directory);
+      const filename = path.join(directory, DIAGNOSTIC_LOG_FILENAME);
+      const previous = path.join(directory, DIAGNOSTIC_LOG_PREVIOUS_FILENAME);
+      const diagnosticLog = createDiagnosticLog(directory);
+      const log = diagnosticLog.write;
       expect(existsSync(directory)).toBe(true);
       const entry: FoundrySetupFailure = {
         timestamp: '2026-11-22T08:00:00.000Z', stage: 'output', reason: 'response_status_missing',
@@ -360,10 +371,27 @@ describe('Foundry Responses adapter', () => {
       expect(statSync(previous).size).toBe(SETUP_LOG_MAX_BYTES);
       log(entry);
       expect(readFileSync(filename, 'utf8').trim().split('\n')).toHaveLength(2);
-      const blockedLog = createSetupFailureLog(filename);
-      blockedLog(entry);
-      blockedLog(entry);
+      expect(diagnosticLog.status()).toEqual({ directory, filename, writeError: null });
+      log({
+        timestamp: '2026-11-22T08:00:00.000Z',
+        component: 'app',
+        stage: 'process',
+        outcome: 'failed',
+        reason: 'private-answer',
+        details: { platform: 'private-platform' },
+        error: diagnosticErrorSummary(new Error('private-answer')),
+      });
+      const contents = readFileSync(filename, 'utf8');
+      expect(contents).not.toContain('private');
+      expect(contents).not.toContain('private-platform');
+      const blockedLog = createDiagnosticLog(filename);
+      blockedLog.write(entry);
+      blockedLog.write(entry);
+      expect(blockedLog.status().writeError).toBe('directory_unavailable');
       expect(consoleError).toHaveBeenCalledTimes(1);
+      const legacyLog = createSetupFailureLog(directory);
+      legacyLog(entry);
+      expect(JSON.parse(readFileSync(filename, 'utf8').trim().split('\n').at(-1)!)).toEqual(entry);
       const adapters = createFoundryAdapters({
         endpoint: 'https://resource.services.ai.azure.com', deployment: 'test', apiKey: 'unused-key',
         fetch: vi.fn(async () => new Response(JSON.stringify({ status: 'completed', output: [] }), {
