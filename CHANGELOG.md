@@ -1,5 +1,12 @@
 # interview-coach-local-prototype
 
+## 0.2.11
+
+### Patch Changes
+
+- Add Copy Markdown and Save Markdown actions for a standalone interview plan.
+- Export role context, interviewer and Coach instructions, generated questions, and answer criteria. Private packet content and candidate answers stay excluded.
+
 ## 0.2.10
 
 ### Patch Changes
