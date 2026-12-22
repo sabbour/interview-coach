@@ -75,6 +75,7 @@ import {
   type SpeechSettings,
 } from './contracts';
 import { createDecisionCoverageCache } from './decision-coverage';
+import { openDiagnosticLogsFolder } from './diagnostic-folder';
 import {
   captureInterviewSecrets,
   ConnectionKeyError,
@@ -191,7 +192,8 @@ const logsDirectory = resolveDesktopLogsDirectory({
   platform: process.platform,
   packaged: app.isPackaged,
   userDataPath: app.getPath('userData'),
-  userProfilePath: process.env.USERPROFILE,
+  executablePath: process.execPath,
+  localAppDataPath: process.env.LOCALAPPDATA,
   smokeRun: Boolean(smokeUserDataPath),
 });
 app.setAppLogsPath(logsDirectory);
@@ -613,16 +615,16 @@ function registerIpcHandlers() {
   ipcMain.handle('diagnostics.openLogsFolder', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertWindowRequest(request);
-    const result = await shell.openPath(logsDirectory);
-    const reply = result
-      ? { ok: false, message: 'The logs folder could not be opened. Open the location shown below.' }
-      : { ok: true, message: 'The logs folder is open.' };
-    if (result) {
+    const { reply, reason } = await openDiagnosticLogsFolder(
+      logsDirectory,
+      (directory) => shell.openPath(directory),
+    );
+    if (reason) {
       recordDiagnostic({
         component: 'logs',
         stage: 'open_folder',
         outcome: 'failed',
-        reason: 'shell_open_failed',
+        reason,
       });
     }
     assertDiagnosticLogOpenReply(reply);

@@ -153,8 +153,12 @@ Setup input messages include `type: "message"`, as required by the [Foundry Resp
 In a packaged full-trust AppX, debug logs are stored at
 `%APPDATA%\Interview Coach\logs\foundry-setup-errors.jsonl`. The existing file
 name is kept for compatibility, and the file now includes app-wide diagnostics. This path is
-the user's roaming profile. It does not use AppX LocalState redirection or
-`C:\Program Files\WindowsApps`. Open **Settings > Debug logs**, then select
+the package's private per-user AppData path when Windows redirects AppX
+writes. The redirected location is
+`%LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalCache\Roaming\Interview Coach\logs`.
+Settings shows this physical path so Explorer can open it. It does not use
+AppX LocalState or `C:\Program Files\WindowsApps`. Open
+**Settings > Debug logs**, then select
 **Open logs folder**.
 
 The JSONL log covers app startup, the renderer, runtime and provider setup,
