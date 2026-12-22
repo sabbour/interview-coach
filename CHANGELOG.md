@@ -1,5 +1,11 @@
 # interview-coach-local-prototype
 
+## 0.2.12
+
+### Patch Changes
+
+- Fix research prewarm validation for host-verified packet claims and make AppX log folders discoverable and openable.
+
 ## 0.2.11
 
 ### Patch Changes
