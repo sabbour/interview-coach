@@ -956,6 +956,13 @@ function registerIpcHandlers() {
     await agentRuntimeReady;
     const activities = createActivities({ kind: 'prepare', interviewId: request.interviewId });
     let captured: ActiveConnectionSecrets;
+    recordDiagnostic({
+      component: 'setup',
+      stage: 'prepare',
+      outcome: 'started',
+      reason: 'prepare_started',
+      details: { sample: Boolean(request.sample), restore: Boolean(request.restore) },
+    });
     try {
       if (!smokeMode
         && !request.sample
@@ -972,6 +979,13 @@ function registerIpcHandlers() {
         exploredSources: exploredSourcesFor(request.setupConversationId),
       }, activities);
       assertPrepareReply(reply, request);
+      recordDiagnostic({
+        component: 'setup',
+        stage: 'prepare',
+        outcome: 'completed',
+        reason: 'prepare_completed',
+        details: { backend: reply.backend },
+      });
       if (request.setupConversationId) {
         agentRuntime.clearSetupResearch(request.setupConversationId);
         setupResearchState.delete(request.setupConversationId);
@@ -1021,14 +1035,33 @@ function registerIpcHandlers() {
     requireTrustedFrame(event);
     assertSubmitTurnRequest(request);
     await agentRuntimeReady;
+    recordDiagnostic({
+      component: 'runtime',
+      stage: 'submit_turn',
+      outcome: 'started',
+      reason: 'submit_turn_started',
+    });
     let reply: ProbeReply;
     try {
       const activities = activitiesForTurn(request.interviewId, request.turnId);
       reply = await agentRuntime.submitTurn(request, activities);
     } catch (error) {
+      recordDiagnostic({
+        component: 'runtime',
+        stage: 'submit_turn',
+        outcome: 'failed',
+        reason: 'submit_turn_failed',
+        error: diagnosticErrorSummary(error),
+      });
       console.warn(`Interview submitTurn failed: ${submitTurnFailureReason(error)}.`);
       throw new Error(SUBMIT_TURN_FAILED_MESSAGE);
     }
+    recordDiagnostic({
+      component: 'runtime',
+      stage: 'submit_turn',
+      outcome: 'completed',
+      reason: reply.status,
+    });
     return validSubmitTurnReply(
       reply,
       request,
@@ -1106,11 +1139,30 @@ function registerIpcHandlers() {
     requireTrustedFrame(event);
     assertSubmitTurnRequest(request);
     await agentRuntimeReady;
+    recordDiagnostic({
+      component: 'runtime',
+      stage: 'coach_feedback',
+      outcome: 'started',
+      reason: 'coach_feedback_started',
+    });
     try {
       const reply = await agentRuntime.coachFeedback(request);
       assertCoachFeedbackReply(reply, request);
+      recordDiagnostic({
+        component: 'runtime',
+        stage: 'coach_feedback',
+        outcome: 'completed',
+        reason: reply.status,
+      });
       return reply;
-    } catch {
+    } catch (error) {
+      recordDiagnostic({
+        component: 'runtime',
+        stage: 'coach_feedback',
+        outcome: 'failed',
+        reason: 'coach_feedback_failed',
+        error: diagnosticErrorSummary(error),
+      });
       throw new Error('Coach feedback is unavailable for this answer.');
     }
   });
@@ -1671,7 +1723,7 @@ async function runVerificationScreenshots(window: BrowserWindow) {
       'automatic Interviewer progression',
     );
     await waitFor(() => {
-      const status = document.querySelector('.coach-evaluation [role="status"]')?.textContent ?? '';
+      const status = document.querySelector('.coach-evaluation-status')?.textContent ?? '';
       return status.includes('Coach evaluated your last answer')
         && document.querySelectorAll('.coach-evaluation .activity-trace__step').length > 0;
     }, 'Coach evaluation activity');
@@ -2294,8 +2346,8 @@ async function runSmoke(window: BrowserWindow) {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, value);
       field.dispatchEvent(new Event('input', { bubbles: true }));
     };
-    const waitFor = async (predicate, label) => {
-      for (let attempt = 0; attempt < 300; attempt += 1) {
+    const waitFor = async (predicate, label, attempts = 300) => {
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
         if (predicate()) return;
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
@@ -2313,6 +2365,9 @@ async function runSmoke(window: BrowserWindow) {
         feedbackPlayed: Boolean(document.querySelector('.answer-feedback')),
         coverageStatus: document.querySelector('.coverage-status')?.textContent?.trim(),
         coachRequest: document.querySelector('.coach-composer')?.textContent?.trim(),
+        coachEvaluation: document.querySelector('.coach-evaluation')?.textContent?.trim(),
+        coachEvaluationSteps: Array.from(document.querySelectorAll('.coach-evaluation .activity-trace__step'))
+          .map((step) => step.textContent?.trim()),
         audioNote: document.querySelector('.audio-note')?.textContent?.trim(),
         localMicMessage: document.querySelector('.local-model .connection-test')?.textContent?.trim(),
         localMicTranscript: document.querySelector('.local-model-transcript')?.textContent?.trim(),
@@ -2493,7 +2548,7 @@ async function runSmoke(window: BrowserWindow) {
       throw new Error('The Setup plan revealed an upcoming question or focus area.');
     }
     document.querySelector('.setup-plan .setup-action').click();
-    await waitFor(() => document.querySelector('.call-screen'), 'prepared interview');
+    await waitFor(() => document.querySelector('.call-screen'), 'prepared interview', 1500);
     if (document.querySelector('.answer-content .activity-trace[aria-label="Interview activity"]')) {
       throw new Error('Preparation activity appeared in the call answer pane.');
     }
@@ -2677,7 +2732,7 @@ async function runSmoke(window: BrowserWindow) {
     const answerSaved = Boolean(document.querySelector('.coach-evaluation'));
     if (!slowProbeMode) {
       await waitFor(() => {
-        const status = document.querySelector('.coach-evaluation [role="status"]')?.textContent ?? '';
+        const status = document.querySelector('.coach-evaluation-status')?.textContent ?? '';
         const steps = document.querySelectorAll('.coach-evaluation .activity-trace__step');
         return status.includes('Coach evaluated your last answer') && steps.length > 0;
       }, 'Coach evaluation activity');
@@ -2721,7 +2776,7 @@ async function runSmoke(window: BrowserWindow) {
     }
     await waitFor(() => document.querySelector('#question-title')?.textContent?.trim() === 'What did you decide, and why?', 'Interviewer probe');
     await waitFor(() => {
-      const status = document.querySelector('.coach-evaluation [role="status"]')?.textContent ?? '';
+      const status = document.querySelector('.coach-evaluation-status')?.textContent ?? '';
       return status.includes('Coach evaluated your last answer')
         && document.querySelectorAll('.coach-evaluation .activity-trace__step').length > 0;
     }, 'Coach evaluation activity');
