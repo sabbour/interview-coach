@@ -2763,6 +2763,15 @@ button:disabled {
   line-height: 1.45;
 }
 
+.diagnostic-log-path {
+  overflow-wrap: anywhere;
+}
+
+.diagnostic-log-path code {
+  color: var(--text);
+  font-family: inherit;
+}
+
 .settings-control-group {
   display: flex;
   align-items: center;

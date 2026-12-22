@@ -147,36 +147,160 @@ export type FoundrySetupFailure = {
   replyShape?: ReturnType<typeof setupReplyShape>;
 };
 
-export const SETUP_LOG_MAX_BYTES = 256 * 1024;
+export type AppDiagnosticEntry = {
+  timestamp: string;
+  component: 'app' | 'runtime' | 'setup' | 'research' | 'provider' | 'window' | 'renderer' | 'logs';
+  stage: string;
+  outcome: 'started' | 'completed' | 'failed';
+  reason: string;
+  details?: Record<string, string | number | boolean | null>;
+  error?: ReturnType<typeof diagnosticErrorSummary>;
+};
+export type DiagnosticLogEntry = FoundrySetupFailure | AppDiagnosticEntry;
+export type DiagnosticLogWriteError =
+  | 'directory_unavailable'
+  | 'entry_too_large'
+  | 'rotation_failed'
+  | 'write_failed'
+  | null;
 
-export function createSetupFailureLog(logsDirectory: string) {
-  const filename = path.join(logsDirectory, 'foundry-setup-errors.jsonl');
-  const previous = path.join(logsDirectory, 'foundry-setup-errors.previous.jsonl');
+export const SETUP_LOG_MAX_BYTES = 256 * 1024;
+export const DIAGNOSTIC_LOG_FILENAME = 'foundry-setup-errors.jsonl';
+export const DIAGNOSTIC_LOG_PREVIOUS_FILENAME = 'foundry-setup-errors.previous.jsonl';
+
+const safeAppDiagnosticDetails = (details: AppDiagnosticEntry['details']) => {
+  if (!details) return undefined;
+  const allowed: NonNullable<AppDiagnosticEntry['details']> = {};
+  if (typeof details.version === 'string' && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(details.version)) {
+    allowed.version = details.version;
+  }
+  if (typeof details.platform === 'string'
+    && ['win32', 'darwin', 'linux', 'freebsd', 'openbsd', 'sunos', 'aix'].includes(details.platform)) {
+    allowed.platform = details.platform;
+  }
+  if (typeof details.backend === 'string' && ['fixture', 'foundry', 'decision', 'speech'].includes(details.backend)) {
+    allowed.backend = details.backend;
+  }
+  for (const key of ['packaged', 'foundryConfigured', 'decisionConfigured', 'speechConfigured'] as const) {
+    if (typeof details[key] === 'boolean') allowed[key] = details[key];
+  }
+  for (const key of ['userTurnCount', 'errorCode', 'exitCode'] as const) {
+    const value = details[key];
+    if (typeof value === 'number' && Number.isInteger(value) && value >= -100_000 && value <= 100_000) {
+      allowed[key] = value;
+    }
+  }
+  return Object.keys(allowed).length > 0 ? allowed : undefined;
+};
+
+function safeDiagnosticEntry(entry: DiagnosticLogEntry): DiagnosticLogEntry {
+  if (!('component' in entry)) return entry;
+  const details = safeAppDiagnosticDetails(entry.details);
+  const token = (value: string) => /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : 'redacted';
+  return {
+    timestamp: entry.timestamp,
+    component: entry.component,
+    stage: token(entry.stage),
+    outcome: entry.outcome,
+    reason: token(entry.reason),
+    ...(details ? { details } : {}),
+    ...(entry.error ? { error: diagnosticErrorSummary(entry.error) } : {}),
+  };
+}
+
+export function diagnosticErrorSummary(value: unknown) {
+  const error = record(value) ? value : {};
+  const cause = record(error.cause) ? error.cause : {};
+  const allowedNames = ['Error', 'TypeError', 'AbortError', 'TimeoutError', 'AgentAdapterError',
+    'FoundryResponseError', 'ConnectionKeyError', 'SetupContractError'];
+  const allowedCodes = [
+    'EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'EEXIST', 'EMFILE', 'ECONNRESET',
+    'ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'EAI_AGAIN', 'CERT_HAS_EXPIRED',
+    'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'ERR_TLS_CERT_ALTNAME_INVALID',
+    'credential_required', 'rate_limited', 'provider_unavailable', 'deadline',
+    'invalid_input', 'invalid_output', 'invalid_bundle', 'source_unavailable',
+  ];
+  const message = typeof error.message === 'string' ? error.message.toLowerCase() : '';
+  const suppliedCategories = Array.isArray(error.detailCategories)
+    ? error.detailCategories.filter((category): category is string => typeof category === 'string'
+      && ['timeout', 'network', 'permission', 'configuration', 'missing_resource', 'invalid_data', 'process']
+        .includes(category))
+    : [];
+  return {
+    name: state(error.name, allowedNames),
+    code: state(error.code, allowedCodes),
+    causeName: state(cause.name, allowedNames),
+    causeCode: state(cause.code, allowedCodes),
+    detailCategories: [...new Set([...suppliedCategories, ...([
+      ['timeout', /timeout|timed out/],
+      ['network', /network|connect|socket|dns|tls|certificate/],
+      ['permission', /permission|access denied|unauthorized|forbidden/],
+      ['configuration', /endpoint|deployment|configuration|not configured/],
+      ['missing_resource', /not found|missing|does not exist/],
+      ['invalid_data', /invalid|contract|schema|decode|json/],
+      ['process', /process|exit|crash|terminate/],
+    ] as const).filter(([, pattern]) => pattern.test(message)).map(([category]) => category)])],
+  };
+}
+
+export function createDiagnosticLog(logsDirectory: string) {
+  const filename = path.join(logsDirectory, DIAGNOSTIC_LOG_FILENAME);
+  const previous = path.join(logsDirectory, DIAGNOSTIC_LOG_PREVIOUS_FILENAME);
   let warned = false;
+  let writeError: DiagnosticLogWriteError = null;
+  const fail = (error: DiagnosticLogWriteError) => {
+    writeError = error;
+    warn();
+  };
   const warn = () => {
     if (!warned) {
       warned = true;
-      console.error('Foundry setup failure log could not be written.');
+      console.error('Interview Coach debug log could not be written.');
     }
   };
   try {
     mkdirSync(logsDirectory, { recursive: true });
   } catch {
-    warn();
+    fail('directory_unavailable');
   }
-  return (entry: FoundrySetupFailure) => {
+  const write = (entry: DiagnosticLogEntry) => {
     try {
-      const line = `${JSON.stringify(entry)}\n`;
+      const line = `${JSON.stringify(safeDiagnosticEntry(entry))}\n`;
       const bytes = Buffer.byteLength(line);
-      if (bytes > SETUP_LOG_MAX_BYTES) throw new Error('Setup log entry exceeds the size limit.');
+      if (bytes > SETUP_LOG_MAX_BYTES) {
+        fail('entry_too_large');
+        return;
+      }
       mkdirSync(logsDirectory, { recursive: true });
       if (existsSync(filename) && statSync(filename).size + bytes > SETUP_LOG_MAX_BYTES) {
-        rmSync(previous, { force: true });
-        renameSync(filename, previous);
+        try {
+          rmSync(previous, { force: true });
+          renameSync(filename, previous);
+        } catch {
+          fail('rotation_failed');
+          return;
+        }
       }
       appendFileSync(filename, line, 'utf8');
-    } catch {
-      warn();
+      writeError = null;
+    } catch (error) {
+      const code = record(error) && typeof error.code === 'string' ? error.code : '';
+      fail(['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'EEXIST'].includes(code)
+        || writeError === 'directory_unavailable'
+        ? 'directory_unavailable'
+        : 'write_failed');
     }
   };
+  return {
+    write,
+    status: () => ({
+      directory: logsDirectory,
+      filename,
+      writeError,
+    }),
+  };
+}
+
+export function createSetupFailureLog(logsDirectory: string) {
+  return createDiagnosticLog(logsDirectory).write;
 }

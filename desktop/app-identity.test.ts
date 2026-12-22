@@ -2,7 +2,12 @@ import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DESKTOP_APP_NAME, isDesktopSmokeRun, resolveSmokeUserDataPath } from './app-identity';
+import {
+  DESKTOP_APP_NAME,
+  isDesktopSmokeRun,
+  resolveDesktopLogsDirectory,
+  resolveSmokeUserDataPath,
+} from './app-identity';
 
 const profiles: string[] = [];
 
@@ -42,5 +47,36 @@ describe('desktop app identity', () => {
   it('does not create a profile for normal app runs', () => {
     expect(isDesktopSmokeRun([])).toBe(false);
     expect(resolveSmokeUserDataPath([])).toBeNull();
+  });
+
+  it('uses the roaming AppData profile for packaged Windows logs', () => {
+    expect(resolveDesktopLogsDirectory({
+      platform: 'win32',
+      packaged: true,
+      userDataPath: String.raw`C:\Packages\InterviewCoach.App\LocalState`,
+      userProfilePath: String.raw`C:\Users\candidate`,
+    })).toBe(String.raw`C:\Users\candidate\AppData\Roaming\Interview Coach\logs`);
+    expect(resolveDesktopLogsDirectory({
+      platform: 'win32',
+      packaged: true,
+      userDataPath: String.raw`C:\Packages\InterviewCoach.App\LocalState`,
+      userProfilePath: '',
+    })).toBe(path.join(os.homedir(), 'AppData', 'Roaming', DESKTOP_APP_NAME, 'logs'));
+  });
+
+  it('keeps source and smoke logs in the active profile', () => {
+    expect(resolveDesktopLogsDirectory({
+      platform: 'win32',
+      packaged: false,
+      userDataPath: String.raw`C:\profile`,
+      userProfilePath: String.raw`C:\Users\candidate`,
+    })).toBe(String.raw`C:\profile\logs`);
+    expect(resolveDesktopLogsDirectory({
+      platform: 'win32',
+      packaged: true,
+      userDataPath: String.raw`C:\smoke-profile`,
+      userProfilePath: String.raw`C:\Users\candidate`,
+      smokeRun: true,
+    })).toBe(String.raw`C:\smoke-profile\logs`);
   });
 });

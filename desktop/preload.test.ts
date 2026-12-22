@@ -34,6 +34,27 @@ import './preload';
 import { ipcRenderer } from 'electron';
 import { createActivityRecorder } from './activity';
 
+it('forwards validated diagnostic status and folder open replies', async () => {
+  const status = {
+    directory: String.raw`C:\Users\candidate\AppData\Roaming\Interview Coach\logs`,
+    filename: String.raw`C:\Users\candidate\AppData\Roaming\Interview Coach\logs\foundry-setup-errors.jsonl`,
+    writeError: null,
+  };
+  vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce(status);
+  await expect(state.api.diagnostics.status()).resolves.toEqual(status);
+  expect(ipcRenderer.invoke).toHaveBeenLastCalledWith('diagnostics.status');
+
+  vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce({ ok: true, message: 'The logs folder is open.' });
+  await expect(state.api.diagnostics.openLogsFolder()).resolves.toEqual({
+    ok: true,
+    message: 'The logs folder is open.',
+  });
+  expect(ipcRenderer.invoke).toHaveBeenLastCalledWith('diagnostics.openLogsFolder');
+
+  vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce({ ...status, private: 'key' });
+  await expect(state.api.diagnostics.status()).rejects.toThrow('Invalid diagnostic log status.');
+});
+
 it('passes sanitized setup errors through the validated bridge', async () => {
   const request = {
     requestId: 'setup-1',
