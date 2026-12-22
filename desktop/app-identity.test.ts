@@ -6,6 +6,7 @@ import {
   DESKTOP_APP_NAME,
   isDesktopSmokeRun,
   resolveDesktopLogsDirectory,
+  resolveDesktopPackageFamilyName,
   resolveSmokeUserDataPath,
 } from './app-identity';
 
@@ -49,19 +50,30 @@ describe('desktop app identity', () => {
     expect(resolveSmokeUserDataPath([])).toBeNull();
   });
 
-  it('uses the roaming AppData profile for packaged Windows logs', () => {
+  it('reads the package family from the full-trust Windows executable path', () => {
+    expect(resolveDesktopPackageFamilyName(
+      String.raw`C:\Program Files\WindowsApps\InterviewCoach.App_0.2.11.0_x64__z0tvgrqshtgey\app\Interview Coach.exe`,
+    )).toBe('InterviewCoach.App_z0tvgrqshtgey');
+    expect(resolveDesktopPackageFamilyName(String.raw`C:\Source\Interview Coach.exe`)).toBeNull();
+  });
+
+  it('uses the physical redirected AppX path for packaged Windows logs', () => {
     expect(resolveDesktopLogsDirectory({
       platform: 'win32',
       packaged: true,
       userDataPath: String.raw`C:\Packages\InterviewCoach.App\LocalState`,
-      userProfilePath: String.raw`C:\Users\candidate`,
-    })).toBe(String.raw`C:\Users\candidate\AppData\Roaming\Interview Coach\logs`);
+      executablePath: String.raw`C:\Program Files\WindowsApps\InterviewCoach.App_0.2.11.0_x64__abc123\app\Interview Coach.exe`,
+      localAppDataPath: String.raw`C:\Users\candidate\AppData\Local`,
+    })).toBe(
+      String.raw`C:\Users\candidate\AppData\Local\Packages\InterviewCoach.App_abc123\LocalCache\Roaming\Interview Coach\logs`,
+    );
     expect(resolveDesktopLogsDirectory({
       platform: 'win32',
       packaged: true,
       userDataPath: String.raw`C:\Packages\InterviewCoach.App\LocalState`,
-      userProfilePath: '',
-    })).toBe(path.join(os.homedir(), 'AppData', 'Roaming', DESKTOP_APP_NAME, 'logs'));
+      executablePath: String.raw`C:\Source\Interview Coach.exe`,
+      localAppDataPath: '',
+    })).toBe(String.raw`C:\Packages\InterviewCoach.App\LocalState\logs`);
   });
 
   it('keeps source and smoke logs in the active profile', () => {
@@ -69,13 +81,11 @@ describe('desktop app identity', () => {
       platform: 'win32',
       packaged: false,
       userDataPath: String.raw`C:\profile`,
-      userProfilePath: String.raw`C:\Users\candidate`,
     })).toBe(String.raw`C:\profile\logs`);
     expect(resolveDesktopLogsDirectory({
       platform: 'win32',
       packaged: true,
       userDataPath: String.raw`C:\smoke-profile`,
-      userProfilePath: String.raw`C:\Users\candidate`,
       smokeRun: true,
     })).toBe(String.raw`C:\smoke-profile\logs`);
   });

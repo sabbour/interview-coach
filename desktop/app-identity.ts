@@ -4,24 +4,36 @@ import path from 'node:path';
 
 export const DESKTOP_APP_NAME = 'Interview Coach';
 
+export function resolveDesktopPackageFamilyName(executablePath: string) {
+  const packageDirectory = path.win32.basename(path.win32.dirname(path.win32.dirname(executablePath)));
+  const match = packageDirectory.match(/^(.+)_\d+\.\d+\.\d+\.\d+_[^_]+__([A-Za-z0-9]+)$/);
+  return match ? `${match[1]}_${match[2]}` : null;
+}
+
 export function resolveDesktopLogsDirectory({
   platform,
   packaged,
   userDataPath,
-  userProfilePath = os.homedir(),
+  executablePath = '',
+  localAppDataPath = process.env.LOCALAPPDATA,
   smokeRun = false,
 }: {
   platform: NodeJS.Platform;
   packaged: boolean;
   userDataPath: string;
-  userProfilePath?: string;
+  executablePath?: string;
+  localAppDataPath?: string;
   smokeRun?: boolean;
 }) {
   if (smokeRun || platform !== 'win32' || !packaged) {
     return path.join(userDataPath, 'logs');
   }
-  const profileRoot = userProfilePath?.trim() || os.homedir();
-  return path.join(profileRoot, 'AppData', 'Roaming', DESKTOP_APP_NAME, 'logs');
+  const packageFamilyName = resolveDesktopPackageFamilyName(executablePath);
+  const localRoot = localAppDataPath?.trim() || path.join(os.homedir(), 'AppData', 'Local');
+  return packageFamilyName
+    ? path.join(localRoot, 'Packages', packageFamilyName, 'LocalCache', 'Roaming',
+      DESKTOP_APP_NAME, 'logs')
+    : path.join(userDataPath, 'logs');
 }
 
 const smokeFlags = new Set([

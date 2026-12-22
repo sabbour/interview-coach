@@ -2019,7 +2019,7 @@ export function attachActivityBridge(
   };
 }
 
-function validateResearchSubmission(
+export function validateResearchSubmission(
   candidate: unknown,
   outputSchema: JsonSchema,
   publicSources: readonly SourceExcerpt[],
@@ -2180,14 +2180,6 @@ function validateResearchSubmission(
     : generalSuggestions.length > 0
       ? 'general_only'
       : 'missing_sources';
-  const submittedStatus = statusFor(employer.claims.length + (framework.claims?.length ?? 0) + supplied.claims.length);
-  if (candidate.sourceStatus !== submittedStatus) {
-    return {
-      ok: false,
-      message: `sourceStatus is "${String(candidate.sourceStatus)}" but must be "${submittedStatus}" for the submitted claims and suggestions.`,
-    };
-  }
-
   const canonicalObj: JsonRecord = {
     ...candidate,
     ...(stage ? { stage: stage.slice(0, 200) } : {}),

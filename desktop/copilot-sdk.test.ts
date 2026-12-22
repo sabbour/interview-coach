@@ -25,6 +25,7 @@ import {
   resolveCopilotRuntimeCliPath,
   sanitizeUrlForPrompt,
   searchFoundryPublicWeb,
+  validateResearchSubmission,
   uniquePacketNames,
 } from './copilot-sdk';
 import { PublicFetchError } from './web-fetch';
@@ -40,6 +41,57 @@ function toolAllowlist(config: SessionConfig | undefined) {
 }
 
 describe('Copilot SDK helpers and transport invariants', () => {
+  it('accepts host-verified packet claims without requiring model source-status matching', async () => {
+    const schema = JSON.parse(await fs.readFile(
+      path.join('agent-assets', 'schemas', 'research.output.schema.json'), 'utf8',
+    ));
+    const privateExcerpts = [{
+      id: 'candidate',
+      label: 'Candidate material',
+      locator: 'candidate-material.txt',
+      text: 'Led the migration program.',
+    }];
+    const packetAnalyses = [{
+      id: 'candidate',
+      name: 'Candidate material',
+      status: 'analyzed',
+      reason: 'One isolated packet worker analyzed this file.',
+      kind: 'target_role',
+      summary: 'Role evidence',
+      findings: [{
+        id: 'packet-candidate-1',
+        sourceId: 'candidate',
+        text: 'Led the migration program',
+        quote: 'Led the migration program',
+        packetKind: 'target_role',
+        packetField: 'responsibility',
+      }],
+    }] as const;
+    const checked = validateResearchSubmission({
+      roleScope: 'Lead migration work',
+      seniority: 'Senior',
+      competencies: [],
+      employerClaims: [],
+      frameworkClaims: [],
+      suppliedClaims: [],
+      generalSuggestions: [],
+      gaps: [],
+      sourceStatus: 'grounded',
+    }, schema, [], privateExcerpts, packetAnalyses, null);
+
+    expect(checked.ok).toBe(true);
+    if (!checked.ok) return;
+    expect(JSON.parse(checked.canonicalJson)).toMatchObject({
+      sourceStatus: 'grounded',
+      suppliedClaims: [{
+        id: 'packet-candidate-1',
+        sourceId: 'candidate',
+        packetKind: 'target_role',
+        packetField: 'responsibility',
+      }],
+    });
+  });
+
   it('exempts public phrases and blocks eight private words and sensitive identifiers', () => {
     const packetText = [`${amazonCompany}, ${amazonRole}`, privateProse, 'private@example.com +1 (425) 555-0123 ORION_123'];
     const knownPublic = [amazonCompany, amazonRole, 'Hiring manager interview'];
