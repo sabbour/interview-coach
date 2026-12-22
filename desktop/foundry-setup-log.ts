@@ -181,7 +181,7 @@ const safeAppDiagnosticDetails = (details: AppDiagnosticEntry['details']) => {
   if (typeof details.backend === 'string' && ['fixture', 'foundry', 'decision', 'speech'].includes(details.backend)) {
     allowed.backend = details.backend;
   }
-  for (const key of ['packaged', 'foundryConfigured', 'decisionConfigured', 'speechConfigured'] as const) {
+  for (const key of ['packaged', 'foundryConfigured', 'decisionConfigured', 'speechConfigured', 'sample', 'restore'] as const) {
     if (typeof details[key] === 'boolean') allowed[key] = details[key];
   }
   for (const key of ['userTurnCount', 'errorCode', 'exitCode'] as const) {
