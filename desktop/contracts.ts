@@ -400,11 +400,18 @@ export type FoundryLocalChatModel = {
   cached: boolean;
   supportsToolCalling: boolean | null;
 };
+export type FoundryLocalChatDownloadStatus = {
+  modelId: string;
+  state: 'downloading' | 'completed' | 'cancelled' | 'error';
+  progress: number | null;
+  message: string;
+};
 export type FoundryLocalChatStatusReply = {
   endpoint: string;
   models: readonly FoundryLocalChatModel[];
   selectedModel: string | null;
   serviceRunning: boolean;
+  download: FoundryLocalChatDownloadStatus | null;
 };
 export type SpeechCaptureSegment = { sequence: number; text: string };
 export type SpeechCaptureFinished = {
@@ -513,6 +520,9 @@ export type InterviewCoachAPI = {
     testTranscription: () => Promise<FoundryLocalTestReply>;
     chatModels: () => Promise<FoundryLocalChatStatusReply>;
     startChatModel: (modelId: string) => Promise<FoundryLocalChatStatusReply>;
+    downloadChatModel: (modelId: string) => Promise<FoundryLocalChatStatusReply>;
+    cancelChatModelDownload: () => Promise<FoundryLocalChatStatusReply>;
+    retryChatModelDownload: (modelId: string) => Promise<FoundryLocalChatStatusReply>;
   };
   connections: {
     defaults: () => Promise<ProviderSettings>;

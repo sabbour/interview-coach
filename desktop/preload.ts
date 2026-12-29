@@ -430,6 +430,17 @@ const api: InterviewCoachAPI = {
       'foundryLocal.startChatModel',
       modelAlias,
     ) as Promise<import('./contracts').FoundryLocalChatStatusReply>,
+    downloadChatModel: (modelId) => ipcRenderer.invoke(
+      'foundryLocal.downloadChatModel',
+      modelId,
+    ) as Promise<import('./contracts').FoundryLocalChatStatusReply>,
+    cancelChatModelDownload: () => ipcRenderer.invoke(
+      'foundryLocal.cancelChatModelDownload',
+    ) as Promise<import('./contracts').FoundryLocalChatStatusReply>,
+    retryChatModelDownload: (modelId) => ipcRenderer.invoke(
+      'foundryLocal.retryChatModelDownload',
+      modelId,
+    ) as Promise<import('./contracts').FoundryLocalChatStatusReply>,
   },
   connections: {
     defaults: async () => {

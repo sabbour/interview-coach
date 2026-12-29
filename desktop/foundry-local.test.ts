@@ -110,9 +110,104 @@ describe('Foundry Local model lifecycle', () => {
       endpoint: 'http://127.0.0.1:54722/v1',
       selectedModel: 'qwen3-vl-8b-instruct-generic-cpu:2',
       serviceRunning: true,
+      download: null,
     });
     expect(load).toHaveBeenCalledOnce();
     expect(manager.startWebService).toHaveBeenCalledOnce();
+  });
+
+  it('keeps true, false, and missing tool capability metadata distinct', async () => {
+    const variant = (id: string, supportsToolCalling: boolean | null) => ({
+      id,
+      alias: 'catalog-model',
+      info: { alias: 'catalog-model', displayName: id, task: 'chat-completion' },
+      variants: [],
+      isCached: id === 'tool-ready',
+      supportsToolCalling,
+    });
+    const model = variant('catalog-model', null);
+    model.variants = [
+      variant('tool-ready', true),
+      variant('plain-only', false),
+      variant('unknown', null),
+    ] as never;
+    const manager = {
+      catalog: { getModels: vi.fn(async () => [model]) },
+      urls: [],
+      isWebServiceRunning: false,
+    };
+    const provider = new FoundryLocalChatProvider({
+      appDataPath: 'C:\\fixture',
+      packaged: false,
+      resourcesPath: 'C:\\resources',
+      createManager: () => manager as never,
+    });
+
+    const status = await provider.discover();
+    expect(status.models.map(({ supportsToolCalling }) => supportsToolCalling))
+      .toEqual([true, false, null]);
+    expect(provider.toolCallingSupport('tool-ready')).toBe(true);
+    expect(provider.toolCallingSupport('plain-only')).toBe(false);
+    expect(provider.toolCallingSupport('unknown')).toBeNull();
+    provider.markToolCallingUnsupported('tool-ready');
+    expect(provider.toolCallingSupport('tool-ready')).toBe(false);
+  });
+
+  it('downloads a model with progress and cancels through the SDK', async () => {
+    let cached = false;
+    let downloadCount = 0;
+    const model = {
+      id: 'downloadable',
+      alias: 'downloadable',
+      info: { alias: 'downloadable', displayName: 'Downloadable', task: 'chat-completion' },
+      variants: [],
+      get isCached() { return cached; },
+      supportsToolCalling: true,
+      download: vi.fn(async (progress: (value: number) => void, signal: AbortSignal) => {
+        downloadCount += 1;
+        progress(25);
+        await (downloadCount === 1
+          ? Promise.resolve()
+          : new Promise<void>((_resolve, reject) => signal.addEventListener(
+              'abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true },
+            )));
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        cached = true;
+        progress(100);
+      }),
+    };
+    const manager = {
+      catalog: {
+        getModels: vi.fn(async () => [model]),
+        getModelVariant: vi.fn(async () => model),
+      },
+      urls: [],
+      isWebServiceRunning: false,
+    };
+    const provider = new FoundryLocalChatProvider({
+      appDataPath: 'C:\\fixture',
+      packaged: false,
+      resourcesPath: 'C:\\resources',
+      createManager: () => manager as never,
+    });
+
+    const started = await provider.download('downloadable');
+    expect(started.download).toMatchObject({
+      modelId: 'downloadable',
+      state: 'downloading',
+      progress: 100,
+    });
+    await vi.waitFor(() => expect(provider.discover()).resolves.toMatchObject({
+      download: { state: 'completed', progress: 100 },
+    }));
+
+    cached = false;
+    const pendingDownload = await provider.download('downloadable');
+    expect(pendingDownload.models[0].cached).toBe(false);
+    await provider.cancelDownload();
+    await vi.waitFor(() => expect(provider.discover()).resolves.toMatchObject({
+      download: { state: 'cancelled' },
+    }));
   });
 
   it('bundles the spoken test as 16 kHz mono 16-bit PCM', async () => {

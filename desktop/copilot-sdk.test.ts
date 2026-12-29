@@ -23,6 +23,7 @@ import {
   limitResearchSources,
   parseReasoningSummary,
   resolveCopilotRuntimeCliPath,
+  runFoundryLocalToolChat,
   sanitizeUrlForPrompt,
   searchFoundryPublicWeb,
   validateResearchSubmission,
@@ -41,6 +42,292 @@ function toolAllowlist(config: SessionConfig | undefined) {
 }
 
 describe('Copilot SDK helpers and transport invariants', () => {
+  it('sends local Chat Completions tools, executes arguments, and returns matching tool results', async () => {
+    const requests: Record<string, unknown>[] = [];
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      requests.push(body);
+      if (requests.length === 1) {
+        return new Response(JSON.stringify({
+          model: 'local-model',
+          choices: [{
+            finish_reason: 'tool_calls',
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [{
+                id: 'call-submit-1',
+                type: 'function',
+                function: {
+                  name: 'submit_probe',
+                  arguments: JSON.stringify({ anchorId: 'anchor-1', text: 'What was the trade-off?' }),
+                },
+              }],
+            },
+          }],
+        }), { headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        model: 'local-model',
+        choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Done.' } }],
+      }), { headers: { 'content-type': 'application/json' } });
+    });
+    const handler = vi.fn(() => '{"ok":true}');
+
+    await expect(runFoundryLocalToolChat({
+      endpoint: 'http://127.0.0.1:54321/v1',
+      deployment: 'local-model',
+      apiKey: '',
+      fetch,
+      messages: [
+        { role: 'system', content: 'Use the submit tool.' },
+        { role: 'user', content: 'Probe this answer.' },
+      ],
+      tools: [{
+        name: 'submit_probe',
+        description: 'Submit one probe.',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { anchorId: { type: 'string' }, text: { type: 'string' } },
+          required: ['anchorId', 'text'],
+        },
+        handler,
+      }],
+      deadlineMs: 5_000,
+      maxTokens: 1_024,
+    })).resolves.toEqual({ content: 'Done.', providerVersion: 'local-model' });
+
+    expect(requests[0]).toMatchObject({
+      model: 'local-model',
+      tool_choice: 'auto',
+      tools: [{ type: 'function', function: { name: 'submit_probe' } }],
+    });
+    expect(handler).toHaveBeenCalledWith({
+      anchorId: 'anchor-1',
+      text: 'What was the trade-off?',
+    });
+    expect(requests[1]).toMatchObject({
+      messages: expect.arrayContaining([
+        expect.objectContaining({
+          role: 'tool',
+          tool_call_id: 'call-submit-1',
+          content: '{"ok":true}',
+        }),
+      ]),
+    });
+  });
+
+  it('reports tool rejection and falls back to local plain chat', async () => {
+    let toolAttempt = false;
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      if (Array.isArray(body.tools)) {
+        toolAttempt = true;
+        return new Response(JSON.stringify({
+          error: { code: 'unsupported_parameter', param: 'tools' },
+        }), { status: 400, headers: { 'content-type': 'application/json' } });
+      }
+      expect(toolAttempt).toBe(true);
+      return new Response(JSON.stringify({
+        model: 'plain-model',
+        choices: [{
+          finish_reason: 'stop',
+          message: { role: 'assistant', content: '{"questions":[]}' },
+        }],
+      }), { headers: { 'content-type': 'application/json' } });
+    });
+    const unavailable = vi.fn();
+    const runtime = new CopilotSdkRuntime({ userDataPath: path.resolve('desktop', 'test-local-tools') });
+    const adapters = runtime.createLocalFoundryAdapters({
+      endpoint: 'http://127.0.0.1:54321/v1',
+      deployment: 'plain-model',
+      apiKey: '',
+      fetch,
+      onToolCallingUnavailable: unavailable,
+    });
+
+    await expect(adapters.responses.create({
+      operation: 'prepare',
+      roleId: 'interviewer',
+      roleVersion: 'role-v1',
+      skillId: 'prepare',
+      skillVersion: 'skill-v1',
+      promptVersion: 'prompt-v1',
+      schemaVersion: 'schema-v1',
+      bundleVersion: 'bundle-v1',
+      bundleRevision: 'a'.repeat(64),
+      correlation: {
+        operation: 'prepare',
+        interviewId: 'interview-1',
+        requestId: 'request-1',
+        bundleRevision: 'a'.repeat(64),
+        evidenceRevision: `sha256:${'b'.repeat(64)}`,
+      },
+      instructions: 'Prepare questions.',
+      input: '{"questionCount":0,"brief":{"competencies":[],"employerClaims":[],"frameworkClaims":[],"suppliedClaims":[]}}',
+      text: {
+        format: {
+          type: 'json_schema',
+          name: 'prepare',
+          strict: true,
+          schema: { type: 'object', properties: { questions: { type: 'array' } }, required: ['questions'] },
+        },
+      },
+      maxOutputTokens: 1_024,
+      store: false,
+    })).resolves.toMatchObject({
+      outputText: '{"questions":[]}',
+      providerVersion: 'plain-model',
+    });
+    expect(unavailable).toHaveBeenCalledOnce();
+  });
+
+  it('bounds local Chat Completions tool rounds', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(JSON.stringify({
+      choices: [{
+        message: {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{
+            id: randomUUID(),
+            type: 'function',
+            function: { name: 'repeat', arguments: '{}' },
+          }],
+        },
+        finish_reason: 'tool_calls',
+      }],
+    }), { headers: { 'content-type': 'application/json' } }));
+
+    await expect(runFoundryLocalToolChat({
+      endpoint: 'http://127.0.0.1:54321/v1',
+      deployment: 'local-model',
+      apiKey: '',
+      fetch,
+      messages: [{ role: 'user', content: 'Keep going.' }],
+      tools: [{
+        name: 'repeat',
+        description: 'Repeat once.',
+        parameters: { type: 'object', additionalProperties: false },
+        handler: () => '{"ok":true}',
+      }],
+      deadlineMs: 5_000,
+      maxTokens: 1_024,
+    })).rejects.toMatchObject({ code: 'invalid_output' });
+    expect(fetch).toHaveBeenCalledTimes(6);
+  });
+
+  it('exposes only allowlisted public URLs to the local research web tool', async () => {
+    const publicUrl = 'https://company.example/careers';
+    let call = 0;
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      call += 1;
+      const body = JSON.parse(String(init?.body)) as { tools?: { function: { name: string } }[] };
+      expect(body.tools?.map(({ function: tool }) => tool.name)).toEqual([
+        'web_fetch',
+        'submit_role_brief',
+      ]);
+      const roleBrief = {
+        roleScope: 'Product manager',
+        seniority: 'Senior',
+        competencies: [],
+        employerClaims: [{
+          id: 'claim-1',
+          text: 'The company expects clear decisions.',
+          sourceId: 'link-1',
+          quote: 'The company expects clear decisions.',
+        }],
+        frameworkClaims: [],
+        suppliedClaims: [],
+        generalSuggestions: [],
+        gaps: [],
+        sourceStatus: 'grounded',
+      };
+      const message = call === 1
+        ? {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{
+              id: 'fetch-1',
+              type: 'function',
+              function: { name: 'web_fetch', arguments: JSON.stringify({ url: publicUrl }) },
+            }],
+          }
+        : call === 2
+          ? {
+              role: 'assistant',
+              content: null,
+              tool_calls: [{
+                id: 'submit-1',
+                type: 'function',
+                function: { name: 'submit_role_brief', arguments: JSON.stringify(roleBrief) },
+              }],
+            }
+          : { role: 'assistant', content: 'Research complete.' };
+      return new Response(JSON.stringify({
+        model: 'local-model',
+        choices: [{ finish_reason: call < 3 ? 'tool_calls' : 'stop', message }],
+      }), { headers: { 'content-type': 'application/json' } });
+    });
+    const readBrowserPage = vi.fn(async (_url: URL, _options: unknown) => ({
+      kind: 'page' as const,
+      url: publicUrl,
+      contentType: 'text/html',
+      redirects: 0,
+      title: 'Careers',
+      text: 'The company expects clear decisions.',
+      truncated: false,
+    }));
+    const userDataPath = path.resolve('desktop', `.test-local-research-${randomUUID()}`);
+    const runtime = new CopilotSdkRuntime({ userDataPath, readBrowserPage });
+    const adapters = runtime.createLocalFoundryAdapters({
+      endpoint: 'http://127.0.0.1:54321/v1',
+      deployment: 'local-model',
+      apiKey: '',
+      fetch,
+    });
+
+    const reply = await adapters.researchWithTools!.research({
+      operation: 'research',
+      roleId: 'interviewer',
+      roleVersion: 'role-v1',
+      skillId: 'research',
+      skillVersion: 'skill-v1',
+      promptVersion: 'prompt-v1',
+      schemaVersion: 'schema-v1',
+      bundleVersion: 'bundle-v1',
+      bundleRevision: 'a'.repeat(64),
+      correlation: {
+        operation: 'research',
+        interviewId: 'interview-1',
+        requestId: 'request-1',
+        bundleRevision: 'a'.repeat(64),
+        evidenceRevision: 'evidence-1',
+      },
+      instructions: 'Research the role.',
+      publicContext: { company: 'Company', role: 'Product manager' },
+      interviewType: 'Behavioral interview',
+      publicLinks: [publicUrl],
+      privateExcerpts: [{
+        id: 'private-1',
+        label: 'Private packet',
+        locator: 'packet.txt',
+        text: 'PRIVATE: do not send to the web.',
+      }],
+      evidenceRevision: 'evidence-1',
+      outputSchema: {
+        type: 'object',
+        additionalProperties: true,
+      },
+    });
+
+    expect(readBrowserPage).toHaveBeenCalledOnce();
+    expect(reply.sources).toEqual([
+      expect.objectContaining({ id: 'link-1', url: publicUrl }),
+    ]);
+    expect(readBrowserPage.mock.calls[0]![0].href).toBe(publicUrl);
+  });
+
   it('accepts host-verified packet claims without requiring model source-status matching', async () => {
     const schema = JSON.parse(await fs.readFile(
       path.join('agent-assets', 'schemas', 'research.output.schema.json'), 'utf8',

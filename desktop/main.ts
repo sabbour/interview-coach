@@ -96,7 +96,7 @@ import {
 import { createFixtureAgentAdapters } from './fixture-responses';
 import { createFoundryAdapters } from './foundry';
 import { isLoopbackFoundryEndpoint } from './contracts';
-import { CopilotSdkRuntime } from './copilot-sdk';
+import { CopilotSdkRuntime, type LocalFoundryAdapterOptions } from './copilot-sdk';
 import { EmbeddedResearchBrowser } from './browser-page-reader';
 import {
   createDiagnosticLog,
@@ -287,6 +287,20 @@ let copilotQuitDone = false;
 let speechCaptureManager: SpeechCaptureManager;
 let foundryLocalSpeech: FoundryLocalSpeech | FoundryLocalSpeechClient;
 let foundryLocalChat: FoundryLocalChatProvider;
+
+function localFoundryAdapters(
+  options: LocalFoundryAdapterOptions & Parameters<typeof createFoundryAdapters>[0],
+) {
+  if (copilotSdkRuntime && foundryLocalChat.toolCallingSupport(options.deployment) === true) {
+    return copilotSdkRuntime.createLocalFoundryAdapters({
+      ...options,
+      onToolCallingUnavailable: () => {
+        foundryLocalChat.markToolCallingUnsupported(options.deployment);
+      },
+    });
+  }
+  return createFoundryAdapters(options);
+}
 let agentRuntimeReady: Promise<void> = Promise.resolve();
 let secretStore: SecretStore;
 let connectionKeys: ConnectionKeyManager;
@@ -831,7 +845,7 @@ function registerIpcHandlers() {
       const localFoundry = !smokeMode && isLoopbackFoundryEndpoint(request.endpoint);
       const setupResult = localFoundry
         ? {
-            reply: await createFoundryAdapters({
+            reply: await localFoundryAdapters({
               endpoint: request.endpoint,
               deployment: request.deployment,
               apiKey,
@@ -899,11 +913,30 @@ function registerIpcHandlers() {
         const research = setupResearchFor(conversationId);
         const run = Symbol();
         const researchAdapters: AgentAdapters = localFoundry
-          ? createFoundryAdapters({
+          ? localFoundryAdapters({
               endpoint: request.endpoint,
               deployment: request.deployment,
               apiKey,
               setupFailureLog,
+              activities: prefetchActivities,
+              privateExcerpts,
+              conversationId,
+              exploredSources: researchRequest.exploredSources,
+              onSource: (url, read) => {
+                if (research.status !== 'running') return;
+                if (read) {
+                  research.read.add(url);
+                  research.unreadable.delete(url);
+                } else if (!research.read.has(url)) {
+                  research.unreadable.add(url);
+                }
+                sendSetupResearch(conversationId);
+              },
+              searchContext: {
+                company: researchRequest.publicContext.company,
+                role: researchRequest.publicContext.role,
+                interviewType: researchRequest.interviewType,
+              },
             })
           : copilotSdkRuntime!.createAgentAdapters({
               endpoint: request.endpoint,
@@ -1380,6 +1413,27 @@ function registerIpcHandlers() {
       throw new TypeError('Invalid Foundry Local model.');
     }
     return foundryLocalChat.start(modelAlias);
+  });
+
+  ipcMain.handle('foundryLocal.downloadChatModel', async (event, modelId: unknown) => {
+    requireTrustedFrame(event);
+    if (typeof modelId !== 'string' || modelId.length === 0 || modelId.length > 128) {
+      throw new TypeError('Invalid Foundry Local model.');
+    }
+    return foundryLocalChat.download(modelId);
+  });
+
+  ipcMain.handle('foundryLocal.cancelChatModelDownload', async (event) => {
+    requireTrustedFrame(event);
+    return foundryLocalChat.cancelDownload();
+  });
+
+  ipcMain.handle('foundryLocal.retryChatModelDownload', async (event, modelId: unknown) => {
+    requireTrustedFrame(event);
+    if (typeof modelId !== 'string' || modelId.length === 0 || modelId.length > 128) {
+      throw new TypeError('Invalid Foundry Local model.');
+    }
+    return foundryLocalChat.retryDownload(modelId);
   });
 
   ipcMain.handle('foundryLocal.testTranscription', async (event, request: unknown) => {
@@ -3058,11 +3112,31 @@ async function initializeAgentRuntime() {
       const decision = activeConnectionSecrets.get(request.interviewId)?.decision;
       return {
         adapters: isLoopbackFoundryEndpoint(settings.responsesEndpoint)
-          ? createFoundryAdapters({
+          ? localFoundryAdapters({
               endpoint: captured?.endpoint ?? settings.responsesEndpoint,
               deployment: captured?.deployment ?? settings.responsesDeployment,
               apiKey: captured?.key ?? '',
               setupFailureLog,
+              activities,
+              privateExcerpts: request.privateExcerpts,
+              conversationId: request.setupConversationId,
+              exploredSources: request.exploredSources,
+              searchContext: {
+                company: request.publicContext.company,
+                role: request.publicContext.role,
+                interviewType: request.interviewType,
+              },
+              ...(decision?.coverageEnabled && decision.key && decision.endpoint && decision.deployment
+                ? {
+                    decider: {
+                      scopeId: request.interviewId,
+                      endpoint: decision.endpoint,
+                      model: decision.deployment,
+                      apiKey: decision.key,
+                      cache: decisionCoverageCache,
+                    },
+                  }
+                : {}),
             })
           : copilotSdkRuntime.createAgentAdapters({
               endpoint: captured?.endpoint ?? settings.responsesEndpoint,

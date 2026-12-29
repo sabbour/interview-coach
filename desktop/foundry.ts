@@ -283,7 +283,7 @@ export function unwrapJsonCodeFence(text: string) {
   return value;
 }
 
-type FoundryOptions = {
+export type FoundryOptions = {
   endpoint: string;
   deployment: string;
   apiKey: string;
@@ -292,6 +292,33 @@ type FoundryOptions = {
 };
 
 type RequestDiagnostic = { status?: number; requestId?: string | null; providerError?: unknown; transportError?: unknown };
+
+export type FoundryChatToolCall = {
+  id: string;
+  type: 'function';
+  function: { name: string; arguments: string };
+};
+export type FoundryChatMessage = {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | null;
+  tool_call_id?: string;
+  tool_calls?: FoundryChatToolCall[];
+};
+export type FoundryChatTool = {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: JsonRecord;
+  };
+};
+export type FoundryChatCompletion = {
+  choices?: {
+    message?: FoundryChatMessage;
+    finish_reason?: string | null;
+  }[];
+  model?: string;
+};
 
 function createFoundryRequest(options: FoundryOptions) {
   const url = normalizeFoundryEndpoint(options.endpoint);
@@ -388,50 +415,22 @@ function createFoundryChatCompletionsRequest(
     const maxTokens = typeof body.max_output_tokens === 'number'
       ? body.max_output_tokens
       : undefined;
-    const headers = new Headers({ 'content-type': 'application/json' });
-    if (options.apiKey) headers.set('authorization', `Bearer ${options.apiKey}`);
     try {
-      const response = await fetcher(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model: options.deployment,
-          messages: [
-            { role: 'system', content: instructions },
-            { role: 'user', content: input },
-          ],
-          ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
-          stream: false,
-        }),
-        redirect: 'error',
-        signal: AbortSignal.timeout(deadlineMs),
-      });
+      const parsed = await requestFoundryLocalChatCompletion(options, {
+        messages: [
+          { role: 'system', content: instructions },
+          { role: 'user', content: input },
+        ],
+        ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+      }, deadlineMs, diagnostic, url, fetcher);
       if (diagnostic) {
-        diagnostic.status = response.status;
-        diagnostic.requestId = response.headers.get('x-request-id')
-          ?? response.headers.get('apim-request-id')
-          ?? response.headers.get('x-ms-request-id');
+        diagnostic.status = diagnostic.status ?? 200;
       }
-      if (!response.ok) {
-        const parsed: unknown = await response.json().catch(() => null);
-        const error = isRecord(parsed) && isRecord(parsed.error) ? parsed.error : {};
-        if (diagnostic) diagnostic.providerError = error;
-        throw adapterError(
-          response.status,
-          diagnostic?.requestId,
-          typeof error.code === 'string' ? error.code : undefined,
-          typeof error.param === 'string' ? error.param : undefined,
-          response.headers.get('retry-after'),
-        );
-      }
-      const parsed: unknown = await response.json();
-      if (diagnostic) diagnostic.status = response.status;
-      if (!isRecord(parsed) || !Array.isArray(parsed.choices) || !isRecord(parsed.choices[0])) {
+      if (!Array.isArray(parsed.choices) || !parsed.choices[0]) {
         return { status: 'completed', output_text: '' } as T;
       }
       const choice = parsed.choices[0];
-      const message = isRecord(choice.message) ? choice.message : {};
-      const content = chatContent(message.content);
+      const content = isRecord(choice.message) ? chatContent(choice.message.content) : '';
       if (choice.finish_reason === 'length') {
         return {
           status: 'incomplete',
@@ -462,6 +461,79 @@ function createFoundryChatCompletionsRequest(
       throw new AgentAdapterError('provider_unavailable', 'Foundry is unavailable.', true);
     }
   };
+}
+
+export async function requestFoundryLocalChatCompletion(
+  options: FoundryOptions,
+  body: {
+    messages: FoundryChatMessage[];
+    tools?: FoundryChatTool[];
+    tool_choice?: 'auto';
+    max_tokens?: number;
+  },
+  deadlineMs: number,
+  diagnostic: RequestDiagnostic = {},
+  normalizedUrl?: URL,
+  fetcher: Fetch = options.fetch ?? globalThis.fetch,
+): Promise<FoundryChatCompletion> {
+  const url = normalizedUrl ?? normalizeFoundryEndpoint(options.endpoint);
+  if (!isLoopbackFoundryEndpoint(options.endpoint)) {
+    throw new AgentAdapterError('provider_unavailable', 'Chat Completions requires Foundry Local.', false);
+  }
+  if (!options.deployment.trim() || options.deployment.length > 128) {
+    throw new TypeError('Foundry deployment is invalid.');
+  }
+  const headers = new Headers({ 'content-type': 'application/json' });
+  if (options.apiKey) headers.set('authorization', `Bearer ${options.apiKey}`);
+  try {
+    const response = await fetcher(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: options.deployment,
+        ...body,
+        stream: false,
+      }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(deadlineMs),
+    });
+    diagnostic.status = response.status;
+    diagnostic.requestId = response.headers.get('x-request-id')
+      ?? response.headers.get('apim-request-id')
+      ?? response.headers.get('x-ms-request-id');
+    const parsed: unknown = await response.json().catch(() => null);
+    if (!response.ok) {
+      const error = isRecord(parsed) && isRecord(parsed.error) ? parsed.error : {};
+      diagnostic.providerError = error;
+      throw adapterError(
+        response.status,
+        diagnostic.requestId,
+        typeof error.code === 'string' ? error.code : undefined,
+        typeof error.param === 'string' ? error.param : undefined,
+        response.headers.get('retry-after'),
+      );
+    }
+    return isRecord(parsed) ? parsed as FoundryChatCompletion : {};
+  } catch (error) {
+    if (error instanceof AgentAdapterError) throw error;
+    diagnostic.transportError = error;
+    if (isRedirectError(error)) {
+      throw new AgentAdapterError('provider_unavailable', 'Redirect rejected.');
+    }
+    if (error instanceof Error && (
+      error.name === 'TimeoutError'
+      || /timeout|timed out|abort/i.test(error.message)
+    )) {
+      throw new AgentAdapterError('deadline', 'Foundry request timed out.', true);
+    }
+    throw new AgentAdapterError('provider_unavailable', 'Foundry is unavailable.', true);
+  }
+}
+
+export function isLocalToolRequestRejected(error: unknown) {
+  return error instanceof FoundryResponseError
+    && error.status === 400
+    && error.reason === 'request_rejected';
 }
 
 export const OPERATION_MIN_TOKENS: Readonly<Record<ResponsesRequest['operation'], number>> = {

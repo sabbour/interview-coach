@@ -56,6 +56,11 @@ const FRAME_SAMPLES = 320;
 export class FoundryLocalChatProvider {
   private manager: FoundryLocalManager | null = null;
   private selectedModel: string | null = null;
+  private readonly toolCallingByModel = new Map<string, boolean | null>();
+  private readonly toolCallingOverrides = new Map<string, boolean>();
+  private downloadController: AbortController | null = null;
+  private downloadModelId: string | null = null;
+  private downloadStatus: FoundryLocalChatStatusReply['download'] = null;
 
   constructor(private readonly options: {
     appDataPath: string;
@@ -100,15 +105,21 @@ export class FoundryLocalChatProvider {
         id: choice.id,
         displayName: choice.info.displayName || model.info.displayName || choice.info.name || choice.alias,
         cached: choice.isCached,
-        supportsToolCalling: choice.supportsToolCalling,
+        supportsToolCalling: this.toolCallingOverrides.get(choice.id)
+          ?? choice.supportsToolCalling,
       }))
       .filter((model, index, all) => model.id && all.findIndex((other) => other.id === model.id) === index)
       .sort((a, b) => Number(b.cached) - Number(a.cached) || a.displayName.localeCompare(b.displayName));
+    for (const model of chatModels) {
+      this.toolCallingByModel.set(model.id, model.supportsToolCalling);
+      if (model.alias) this.toolCallingByModel.set(model.alias, model.supportsToolCalling);
+    }
     return {
       endpoint: this.endpoint(manager.urls),
       models: chatModels,
       selectedModel: this.selectedModel,
       serviceRunning: manager.isWebServiceRunning,
+      download: this.downloadStatus,
     };
   }
 
@@ -129,7 +140,76 @@ export class FoundryLocalChatProvider {
     return { ...(await this.discover()), endpoint, selectedModel: this.selectedModel, serviceRunning: true };
   }
 
+  toolCallingSupport(modelId: string): boolean | null {
+    return this.toolCallingByModel.get(modelId) ?? null;
+  }
+
+  markToolCallingUnsupported(modelId: string) {
+    this.toolCallingOverrides.set(modelId, false);
+    this.toolCallingByModel.set(modelId, false);
+  }
+
+  async download(modelId: string): Promise<FoundryLocalChatStatusReply> {
+    const manager = this.getManager();
+    const model = await manager.catalog.getModelVariant(modelId);
+    if (model.isCached) return this.discover();
+    if (this.downloadController) throw new TypeError('A Foundry Local model download is already active.');
+    const controller = new AbortController();
+    this.downloadController = controller;
+    this.downloadModelId = model.id || modelId;
+    this.downloadStatus = {
+      modelId: this.downloadModelId,
+      state: 'downloading',
+      progress: 0,
+      message: 'Downloading the model.',
+    };
+    void model.download((progress) => {
+      if (this.downloadController !== controller) return;
+      this.downloadStatus = {
+        modelId: this.downloadModelId!,
+        state: 'downloading',
+        progress: Math.max(0, Math.min(100, progress)),
+        message: 'Downloading the model.',
+      };
+    }, controller.signal).then(() => {
+      if (this.downloadController !== controller) return;
+      this.downloadStatus = {
+        modelId: this.downloadModelId!,
+        state: 'completed',
+        progress: 100,
+        message: 'Model download completed.',
+      };
+      this.downloadController = null;
+    }).catch(() => {
+      if (this.downloadController !== controller) return;
+      this.downloadStatus = {
+        modelId: this.downloadModelId!,
+        state: controller.signal.aborted ? 'cancelled' : 'error',
+        progress: controller.signal.aborted ? null : 0,
+        message: controller.signal.aborted
+          ? 'Model download stopped.'
+          : 'The model could not be downloaded.',
+      };
+      this.downloadController = null;
+    });
+    return this.discover();
+  }
+
+  async cancelDownload() {
+    this.downloadController?.abort();
+    return this.discover();
+  }
+
+  async retryDownload(modelId: string) {
+    if (this.downloadController) this.downloadController.abort();
+    this.downloadStatus = null;
+    return this.download(modelId);
+  }
+
   close() {
+    this.downloadController?.abort();
+    this.downloadController = null;
+    this.downloadModelId = null;
     if (!this.manager) return;
     if (this.manager.isWebServiceRunning) this.manager.stopWebService();
     this.manager.dispose();

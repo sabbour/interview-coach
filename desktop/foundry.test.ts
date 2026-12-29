@@ -47,6 +47,32 @@ const request: ResponsesRequest = {
 };
 
 describe('Foundry Responses adapter', () => {
+  it('keeps hosted Foundry on the Responses API without local Chat Completions tools', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      expect(String(input)).toContain('/openai/v1/responses');
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(body).not.toHaveProperty('tools');
+      expect(body).not.toHaveProperty('messages');
+      return new Response(JSON.stringify({
+        id: 'response-1',
+        status: 'completed',
+        model: 'hosted-model',
+        output_text: '{"questions":[]}',
+      }), { headers: { 'content-type': 'application/json' } });
+    });
+    const adapters = createFoundryAdapters({
+      endpoint: 'https://resource.services.ai.azure.com',
+      deployment: 'hosted-model',
+      apiKey: 'test-key',
+      fetch,
+    });
+
+    await expect(adapters.responses.create(request)).resolves.toMatchObject({
+      outputText: '{"questions":[]}',
+      providerVersion: 'hosted-model',
+    });
+  });
+
   it('parses Retry-After seconds and dates for transient retries', () => {
     expect(parseRetryAfterMs('1.5', 0)).toBe(1_500);
     expect(parseRetryAfterMs('Thu, 01 Jan 1970 00:00:02 GMT', 0)).toBe(2_000);

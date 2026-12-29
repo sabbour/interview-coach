@@ -14,6 +14,7 @@ import {
   type VoiceRole,
 } from './voice-settings';
 import type {
+  FoundryLocalChatModel,
   FoundryLocalChatStatusReply,
   FoundryLocalModelStatusReply,
   ConnectionErrorCode,
@@ -86,6 +87,160 @@ const characterHelp: Record<Character, string> = {
   neutral: 'Keeps follow-up questions direct and balanced.',
   challenging: 'Tests your choices with more direct follow-up questions.',
 };
+
+export function localChatModelsForToolMode(
+  models: readonly FoundryLocalChatModel[],
+  toolsOnly: boolean,
+) {
+  return toolsOnly ? models.filter((model) => model.supportsToolCalling === true) : [...models];
+}
+
+export function localChatCapabilityLabel(supportsToolCalling: boolean | null) {
+  if (supportsToolCalling === true) return 'Tools ready';
+  if (supportsToolCalling === false) return 'Plain chat';
+  return 'Tool support unknown';
+}
+
+export function localChatVariantLabel(modelId: string) {
+  const hardware = modelId.match(/(?:^|[-_:])((?:cpu|gpu|npu))(?:$|[-_:])/i)?.[1]?.toUpperCase();
+  return hardware ? `${hardware} variant` : 'Model variant';
+}
+
+export function FoundryLocalChatPicker(props: {
+  status: FoundryLocalChatStatusReply;
+  selectedModel: string;
+  toolsOnly: boolean;
+  busy: boolean;
+  message: string;
+  onSelect: (modelId: string) => void;
+  onToolsOnlyChange: (value: boolean) => void;
+  onRefresh: () => void;
+  onUse: () => void;
+  onDownload: (modelId: string) => void;
+  onCancelDownload: () => void;
+  onRetryDownload: (modelId: string) => void;
+}) {
+  const selected = props.status.models.find((model) => model.id === props.selectedModel);
+  const download = props.status.download;
+  const hasTools = props.status.models.some((model) => model.supportsToolCalling === true);
+  const toolsOnly = props.toolsOnly && hasTools;
+  const visible = localChatModelsForToolMode(props.status.models, toolsOnly);
+  return (
+    <div className="local-chat-picker">
+      <div className="local-chat-picker-heading">
+        <div>
+          <h4>Foundry Local models</h4>
+          <p>Choose a local chat variant. Interview and Coach tools stay off when the catalog does not confirm support.</p>
+        </div>
+        <label className="local-chat-filter">
+          <input
+            type="checkbox"
+            checked={toolsOnly}
+            disabled={!hasTools || props.busy}
+            onChange={(event) => props.onToolsOnlyChange(event.target.checked)}
+          />
+          <span>Tool-ready only</span>
+        </label>
+      </div>
+
+      <div className="local-chat-model-list" role="radiogroup" aria-label="Foundry Local model">
+        {visible.length > 0 ? visible.map((model) => {
+          const capability = localChatCapabilityLabel(model.supportsToolCalling);
+          return (
+            <label
+              className={`local-chat-model${model.id === props.selectedModel ? ' is-selected' : ''}`}
+              key={model.id}
+            >
+              <input
+                type="radio"
+                name="foundry-local-chat-model"
+                value={model.id}
+                checked={model.id === props.selectedModel}
+                onChange={() => props.onSelect(model.id)}
+              />
+              <span className="local-chat-model-copy">
+                <strong>{model.displayName}</strong>
+                <code>{model.id}</code>
+              </span>
+              <span className="local-chat-model-meta">
+                <span className={`local-chat-capability local-chat-capability--${model.supportsToolCalling === true ? 'ready' : model.supportsToolCalling === false ? 'plain' : 'unknown'}`}>
+                  {capability}
+                </span>
+                <span>{localChatVariantLabel(model.id)}</span>
+                <span>{model.cached ? 'Downloaded' : 'Not downloaded'}</span>
+              </span>
+            </label>
+          );
+        }) : (
+          <p className="local-chat-empty">
+            No downloaded catalog model confirms tool support. Show all models to use plain chat.
+          </p>
+        )}
+      </div>
+
+      {selected && (
+        <p className={`local-chat-selection-status${selected.supportsToolCalling === true ? ' is-ready' : ''}`}>
+          {selected.supportsToolCalling === true
+            ? 'This model will use the Interview and Coach tools.'
+            : selected.supportsToolCalling === false
+              ? 'This model uses plain chat. Interview and Coach tools are off.'
+              : 'The catalog does not report tool support. Interview Coach will use plain chat.'}
+        </p>
+      )}
+
+      {download && (
+        <div className={`local-chat-download local-chat-download--${download.state}`} role="status">
+          <div>
+            <strong>{download.state === 'downloading' ? 'Downloading model' : download.message}</strong>
+            <span>{download.modelId}</span>
+          </div>
+          {download.state === 'downloading' && (
+            <progress max={100} value={download.progress ?? undefined}>
+              {download.progress == null ? 'Downloading' : `${Math.round(download.progress)}%`}
+            </progress>
+          )}
+        </div>
+      )}
+
+      <div className="local-chat-actions">
+        <button className="secondary-button" type="button" onClick={props.onRefresh} disabled={props.busy}>
+          {props.busy ? 'Refreshing…' : 'Refresh models'}
+        </button>
+        {selected && !selected.cached && !['downloading', 'error'].includes(download?.state ?? '') && (
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() => props.onDownload(selected.id)}
+            disabled={props.busy}
+          >
+            Download model
+          </button>
+        )}
+        {selected && download?.state === 'error' && download.modelId === selected.id && !selected.cached && (
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() => props.onRetryDownload(selected.id)}
+            disabled={props.busy}
+          >
+            Retry download
+          </button>
+        )}
+        {download?.state === 'downloading' && (
+          <button className="secondary-button" type="button" onClick={props.onCancelDownload}>
+            Cancel download
+          </button>
+        )}
+        {selected?.cached && (
+          <button className="primary-button" type="button" onClick={props.onUse} disabled={props.busy}>
+            {props.busy ? 'Starting…' : 'Use this model'}
+          </button>
+        )}
+      </div>
+      {props.message && <p className="connection-test" role="status">{props.message}</p>}
+    </div>
+  );
+}
 
 function RoleVoiceControl({
   role,
@@ -365,6 +520,7 @@ export function SettingsPanel({
   const [localChatModel, setLocalChatModel] = useState('');
   const [localChatMessage, setLocalChatMessage] = useState('');
   const [localChatBusy, setLocalChatBusy] = useState(false);
+  const [localChatToolsOnly, setLocalChatToolsOnly] = useState(true);
   useEffect(() => {
     const diagnostics = window.interviewCoach?.diagnostics;
     if (!desktopApp || !diagnostics) return;
@@ -414,7 +570,17 @@ export function SettingsPanel({
       const existing = status.models.find((model) =>
         model.id === providerSettings.responsesDeployment
         || model.alias === providerSettings.responsesDeployment);
-      setLocalChatModel(existing?.id ?? status.models.find((model) => model.cached)?.id ?? '');
+      const hasToolModel = status.models.some((model) => model.supportsToolCalling === true);
+      if (!hasToolModel) setLocalChatToolsOnly(false);
+      const compatibleExisting = !hasToolModel || !localChatToolsOnly || existing?.supportsToolCalling === true
+        ? existing
+        : undefined;
+      const preferred = compatibleExisting
+        ?? status.models.find((model) => model.supportsToolCalling === true && model.cached)
+        ?? status.models.find((model) => model.cached)
+        ?? status.models.find((model) => model.supportsToolCalling === true)
+        ?? status.models[0];
+      setLocalChatModel(preferred?.id ?? '');
     } catch {
       setLocalChatMessage('Foundry Local models could not be read. Use the manual endpoint below.');
     } finally {
@@ -440,6 +606,47 @@ export function SettingsPanel({
       setLocalChatBusy(false);
     }
   };
+  const downloadLocalChat = async (modelId: string, retry = false) => {
+    if (!window.interviewCoach) return;
+    setLocalChatBusy(true);
+    setLocalChatMessage('');
+    try {
+      const status = retry
+        ? await window.interviewCoach.foundryLocal.retryChatModelDownload(modelId)
+        : await window.interviewCoach.foundryLocal.downloadChatModel(modelId);
+      setLocalChat(status);
+      setLocalChatModel(modelId);
+    } catch {
+      setLocalChatMessage('The model download could not start. Select Retry download.');
+    } finally {
+      setLocalChatBusy(false);
+    }
+  };
+  const cancelLocalChatDownload = async () => {
+    if (!window.interviewCoach) return;
+    try {
+      setLocalChat(await window.interviewCoach.foundryLocal.cancelChatModelDownload());
+    } catch {
+      setLocalChatMessage('The model download could not be cancelled.');
+    }
+  };
+  useEffect(() => {
+    if (!window.interviewCoach || localChat?.download?.state !== 'downloading') return;
+    const refresh = () => {
+      void window.interviewCoach!.foundryLocal.chatModels().then((status) => {
+        setLocalChat(status);
+        if (status.download?.state === 'completed') {
+          setLocalChatMessage('Model download completed. Select Use this model.');
+        } else if (status.download?.state === 'error' || status.download?.state === 'cancelled') {
+          setLocalChatMessage(status.download.message);
+        }
+      }, () => {
+        setLocalChatMessage('Download status could not be read.');
+      });
+    };
+    const timer = window.setInterval(refresh, 600);
+    return () => window.clearInterval(timer);
+  }, [localChat?.download?.state]);
   return (
     <main className="settings-screen" aria-labelledby="settings-title">
       <header className="settings-brand-bar">
@@ -679,40 +886,29 @@ export function SettingsPanel({
                       </button>
                     )}
                     {localChat && (
-                      <>
-                        <label>
-                          Foundry Local model
-                          <select value={localChatModel} onChange={(event) => setLocalChatModel(event.target.value)}>
-                            <option value="">Select a downloaded model</option>
-                            {localChat.models.map((model) => (
-                              <option key={model.id} value={model.id} disabled={!model.cached}>
-                                {model.displayName} · {model.id}{model.cached ? '' : ' · not downloaded'}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                        <div className="connection-key-actions">
-                          <button
-                            className="secondary-button"
-                            type="button"
-                            onClick={discoverLocalChat}
-                            disabled={localChatBusy}
-                          >
-                            Refresh
-                          </button>
-                          <button
-                            className="secondary-button"
-                            type="button"
-                            onClick={startLocalChat}
-                            disabled={localChatBusy || !localChat.models.some((model) =>
-                              model.id === localChatModel && model.cached)}
-                          >
-                            {localChatBusy ? 'Starting…' : 'Use this model'}
-                          </button>
-                        </div>
-                      </>
+                      <FoundryLocalChatPicker
+                        status={localChat}
+                        selectedModel={localChatModel}
+                        toolsOnly={localChatToolsOnly}
+                        busy={localChatBusy}
+                        message={localChatMessage}
+                        onSelect={setLocalChatModel}
+                        onToolsOnlyChange={(value) => {
+                          setLocalChatToolsOnly(value);
+                          if (!localChatModelsForToolMode(localChat.models, value)
+                            .some((model) => model.id === localChatModel)) {
+                            const next = localChatModelsForToolMode(localChat.models, value)[0];
+                            setLocalChatModel(next?.id ?? '');
+                          }
+                        }}
+                        onRefresh={discoverLocalChat}
+                        onUse={startLocalChat}
+                        onDownload={(modelId) => void downloadLocalChat(modelId)}
+                        onCancelDownload={() => void cancelLocalChatDownload()}
+                        onRetryDownload={(modelId) => void downloadLocalChat(modelId, true)}
+                      />
                     )}
-                    {localChatMessage && <p className="connection-test" role="status">{localChatMessage}</p>}
+                    {!localChat && localChatMessage && <p className="connection-test" role="status">{localChatMessage}</p>}
                   </div>
                   <p className="connection-note">
                     Hosted Azure endpoints use Responses. Manual Foundry Local uses <code>/v1/chat/completions</code>.
