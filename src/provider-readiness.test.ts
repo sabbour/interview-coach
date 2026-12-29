@@ -24,4 +24,16 @@ describe('Foundry readiness', () => {
       { endpoint: 'https://other.cognitiveservices.azure.com/', configured: true },
     )).toBe(false);
   });
+
+  it('allows a configured loopback model without a saved key', () => {
+    const localSettings = {
+      ...settings,
+      responsesEndpoint: 'http://127.0.0.1:54722/v1/chat/completions',
+      responsesDeployment: 'qwen3-vl-8b-instruct',
+    };
+    expect(isFoundryReady(localSettings, {
+      endpoint: localSettings.responsesEndpoint,
+      configured: false,
+    })).toBe(true);
+  });
 });

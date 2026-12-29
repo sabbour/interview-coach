@@ -132,11 +132,13 @@ The launch check is complete only after the main window opens and remains idle o
 
 ## Cloud connections
 
-The app uses API keys for Foundry Responses, Decision SystemOne, and MAI Voice 2. Interviewer and Coach share one Speech connection and key.
+The app uses API keys for hosted Foundry Responses, Decision SystemOne, and MAI Voice 2. Interviewer and Coach share one Speech connection and key.
 
 The Responses client accepts a Foundry resource origin, project endpoint, `/openai/v1` base, or full `/openai/v1/responses` URL. The OpenAI SDK sends the saved key as a bearer credential. The app stores one canonical key identity. If an older endpoint duplicated `/openai/v1`, save the Foundry key again for the corrected URL.
 
-A tailored desktop interview requires a Foundry endpoint, deployment, and saved key. The setup screen points to Settings until all three are ready. **Try a sample interview** uses the local fixture path and does not require a cloud connection.
+A tailored desktop interview requires a Foundry endpoint and model. A hosted endpoint also requires a saved key. A loopback endpoint does not require a key. The setup screen points to Settings until the provider is ready. **Try a sample interview** uses the local fixture path and does not require a cloud connection.
+
+Foundry Local has two settings paths. **Discover local models** uses the installed Foundry Local SDK to list cached chat models, load one, start its web service, and fill the endpoint and model fields. You can enter a manual loopback `/v1/chat/completions` endpoint when the model service runs outside the app. Both local paths use plain Chat Completions. The app validates model JSON locally and does not use provider tool calls or web research tools in this mode.
 
 Activity traces show live Setup, Call, Ask Coach, and Review steps. They show status, bundled skill names, counts, and fixed error codes. Browser sample sessions show local question selection, answer scoring, and review steps.
 

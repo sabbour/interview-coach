@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  isLoopbackFoundryEndpoint,
   migrateDecisionEnabledDefault,
   type ConnectionErrorCode,
   type ConnectionKeyRequest,
@@ -74,8 +75,14 @@ export class ConnectionKeyManager {
 
   async status(request: ConnectionKeyRequest): Promise<ConnectionKeyStatusReply> {
     try {
+      if (request.service === 'foundry' && isLoopbackFoundryEndpoint(request.endpoint)) {
+        canonicalConnectionEndpoint(request.service, request.endpoint);
+        return { configured: true };
+      }
       const { key } = await this.resolveForEndpoint(request.service, request.endpoint);
-      return { configured: key !== null };
+      return {
+        configured: key !== null,
+      };
     } catch (error) {
       return { configured: false, error: storeErrorCode(error) };
     }
@@ -83,6 +90,10 @@ export class ConnectionKeyManager {
 
   async save(request: ConnectionKeySaveRequest): Promise<ConnectionKeyResult> {
     try {
+      if (request.service === 'foundry' && isLoopbackFoundryEndpoint(request.endpoint)) {
+        canonicalConnectionEndpoint(request.service, request.endpoint);
+        return { ok: true };
+      }
       const key = validateConnectionKeyDraft(request.draftKey);
       const endpoint = canonicalConnectionEndpoint(request.service, request.endpoint);
       const target = connectionSecretTarget(request.service, endpoint);
@@ -96,6 +107,9 @@ export class ConnectionKeyManager {
   async remove(request: ConnectionKeyRequest): Promise<ConnectionKeyResult> {
     try {
       const endpoint = canonicalConnectionEndpoint(request.service, request.endpoint);
+      if (request.service === 'foundry' && isLoopbackFoundryEndpoint(request.endpoint)) {
+        return { ok: true };
+      }
       await this.store.delete(connectionSecretTarget(request.service, endpoint));
       return { ok: true };
     } catch (error) {
@@ -110,6 +124,9 @@ export class ConnectionKeyManager {
   ): Promise<ResolvedConnectionKey> {
     const canonicalEndpoint = canonicalConnectionEndpoint(service, endpoint);
     const target = connectionSecretTarget(service, canonicalEndpoint);
+    if (service === 'foundry' && isLoopbackFoundryEndpoint(endpoint)) {
+      return { service, endpoint: canonicalEndpoint, target, key: null };
+    }
     let key: string | null;
     if (draftKey !== undefined) {
       key = validateConnectionKeyDraft(draftKey);
@@ -143,7 +160,11 @@ export async function captureInterviewSecrets(
   if (foundryEndpoint || foundryDeployment) {
     if (!foundryEndpoint || !foundryDeployment) throw new ConnectionKeyError('endpoint_invalid');
     const resolved = await keys.resolve('foundry', foundryEndpoint);
-    foundry = { ...resolved, key: requireConnectionKey(resolved), deployment: foundryDeployment };
+    foundry = {
+      ...resolved,
+      key: isLoopbackFoundryEndpoint(foundryEndpoint) ? resolved.key : requireConnectionKey(resolved),
+      deployment: foundryDeployment,
+    };
   }
 
   let decision: ActiveConnectionSecrets['decision'] = null;

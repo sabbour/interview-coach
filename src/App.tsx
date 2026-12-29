@@ -113,6 +113,13 @@ import {
   type SetupCommand,
 } from './setup-commands';
 import {
+  freshSetupPromptHistory,
+  setupPromptHistory,
+  setupPromptHistoryAfterKey,
+  setupPromptHistoryDraft,
+  type SetupPromptHistoryState,
+} from './setup-prompt-history';
+import {
   advanceSetupEpoch,
   isCurrentSetupEpoch,
 } from './setup-epoch';
@@ -494,6 +501,7 @@ function App() {
   const setupScrollNearBottomRef = useRef(true);
   const setupPendingWasRef = useRef(false);
   const setupDraftElementRef = useRef<HTMLTextAreaElement>(null);
+  const setupPromptHistoryRef = useRef<SetupPromptHistoryState>(freshSetupPromptHistory());
   const [setupCommandIndex, setSetupCommandIndex] = useState(0);
   const [practiceMode, setPracticeMode] = useState<PracticeMode>('interview');
   const [dismissedSetupCommandQuery, setDismissedSetupCommandQuery] = useState('');
@@ -770,6 +778,7 @@ function App() {
       onFinalText: (text) => {
         if (!isCurrentSetupEpoch(setupChatGeneration, setupDictationEpochRef.current)) return;
         const next = appendDictationText(draftRef.current, text);
+        setupPromptHistoryRef.current = freshSetupPromptHistory();
         draftRef.current = next;
         setDraft(next);
         setSetupMessage('');
@@ -821,6 +830,7 @@ function App() {
 
   const currentQuestion = session?.questions[session.currentIndex] ?? null;
   const setupCommandItems = setupQuery ? setupCommandOptions(setupQuery) : [];
+  const setupPrompts = setupPromptHistory(setupMessages);
   const activeSetupCommandIndex = setupCommandIndex % Math.max(setupCommandItems.length, 1);
   const setupCommandListVisible = screen === 'setup'
     && setupQuery !== null
@@ -1204,6 +1214,7 @@ function App() {
           const before = draftRef.current;
           const next = appendDictationText(draftRef.current, text);
           record(before, next);
+          setupPromptHistoryRef.current = freshSetupPromptHistory();
           draftRef.current = next;
           setDraft(next);
           setSetupMessage('');
@@ -1363,6 +1374,7 @@ function App() {
           result,
         );
         if (nextDraft !== draftRef.current) {
+          setupPromptHistoryRef.current = freshSetupPromptHistory();
           draftRef.current = nextDraft;
           setDraft(nextDraft);
           setSetupMessage('');
@@ -2897,6 +2909,7 @@ function App() {
       setAnswerDraft('');
       draftRef.current = '';
       setDraft('');
+      setupPromptHistoryRef.current = freshSetupPromptHistory();
       startingInterviewIdRef.current = null;
       releaseSetupStart();
       advanceSetupEpoch(setupChatGeneration);
@@ -3027,6 +3040,7 @@ function App() {
 
     draftRef.current = '';
     setDraft('');
+    setupPromptHistoryRef.current = freshSetupPromptHistory();
     setPacket([]);
     setSentPacketIds([]);
     setSetupMessages([]);
@@ -3063,6 +3077,7 @@ function App() {
   const clearSetupDraft = () => {
     draftRef.current = '';
     setDraft('');
+    setupPromptHistoryRef.current = freshSetupPromptHistory();
     setSetupChoice('');
     setSetupMessage('');
   };
@@ -3156,12 +3171,39 @@ function App() {
       const selected = setupCommandItems[activeSetupCommandIndex] ?? setupCommandItems[0];
       const completion = selected && setupCommandCompletion(setupQuery, selected);
       if (completion) {
+        setupPromptHistoryRef.current = freshSetupPromptHistory();
         draftRef.current = completion;
         setDraft(completion);
       }
     } else if (action.action === 'execute') {
       handleSetupCommandText(draft);
     }
+    return true;
+  };
+
+  const handleSetupPromptHistoryKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    const nextState = setupPromptHistoryAfterKey(
+      setupPromptHistoryRef.current,
+      setupPrompts,
+      draftRef.current,
+      event.key,
+      event.currentTarget.selectionStart,
+      event.currentTarget.selectionEnd,
+      event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229,
+      event.ctrlKey || event.metaKey || event.altKey || event.shiftKey,
+    );
+    if (!nextState) return false;
+    event.preventDefault();
+    setupPromptHistoryRef.current = nextState;
+    const nextDraft = setupPromptHistoryDraft(nextState, setupPrompts);
+    flushSync(() => {
+      draftRef.current = nextDraft;
+      setDraft(nextDraft);
+      if (setupChoice) setSetupChoice('');
+      setSetupMessage('');
+    });
+    const field = setupDraftElementRef.current;
+    if (field?.isConnected) field.setSelectionRange(nextDraft.length, nextDraft.length);
     return true;
   };
 
@@ -3204,6 +3246,7 @@ function App() {
     setSetupChoice('');
     draftRef.current = '';
     setDraft('');
+    setupPromptHistoryRef.current = freshSetupPromptHistory();
     void requestSetupReply(nextTurns, packet);
   };
 
@@ -4058,6 +4101,7 @@ function App() {
     setScreen('call');
     setDraft('');
     draftRef.current = '';
+    setupPromptHistoryRef.current = freshSetupPromptHistory();
     setPacket(item.packet);
     answerDraftRef.current = resumed.draft;
     setAnswerDraft(resumed.draft);
@@ -4172,6 +4216,7 @@ function App() {
           setSession(restoredSession);
           answerDraftRef.current = attempt.draft;
           setAnswerDraft(answerDraftRef.current);
+          setupPromptHistoryRef.current = freshSetupPromptHistory();
           draftRef.current = attempt.brief;
           setDraft(attempt.brief);
           setPacket(attempt.packet);
@@ -4294,6 +4339,7 @@ function App() {
         setSession(restored);
         answerDraftRef.current = attempt.draft;
         setAnswerDraft(attempt.draft);
+        setupPromptHistoryRef.current = freshSetupPromptHistory();
         draftRef.current = attempt.brief;
         setDraft(attempt.brief);
         setPacket(attempt.packet);
@@ -4334,6 +4380,7 @@ function App() {
     setSession(restored);
     answerDraftRef.current = attempt.draft;
     setAnswerDraft(attempt.draft);
+    setupPromptHistoryRef.current = freshSetupPromptHistory();
     draftRef.current = attempt.brief;
     setDraft(attempt.brief);
     setPacket(attempt.packet);
@@ -4406,6 +4453,7 @@ function App() {
     setSetupAnnouncement('');
     draftRef.current = '';
     setDraft('');
+    setupPromptHistoryRef.current = freshSetupPromptHistory();
     setPacket([]);
     setSetupMessage('');
     answerDraftRef.current = '';
@@ -4654,6 +4702,7 @@ function App() {
               disabled={setupDictationListening || setupDictationPending || speechCapturePending}
               onClick={() => {
                 flushSync(() => {
+                  setupPromptHistoryRef.current = freshSetupPromptHistory();
                   draftRef.current = choice;
                   setDraft(choice);
                   setSetupChoice(choice);
@@ -4974,6 +5023,7 @@ function App() {
                     ref={setupDraftElementRef}
                     rows={1}
                     value={draft}
+                    aria-describedby="setup-history-help"
                     aria-expanded={setupCommandListVisible}
                     aria-controls={setupQuery !== null ? 'setup-command-list' : undefined}
                     aria-activedescendant={setupCommandListVisible && setupCommandItems.length > 0
@@ -4981,10 +5031,12 @@ function App() {
                       : undefined}
                     onKeyDown={(event) => {
                       if (handleSetupCommandKeyDown(event)) return;
+                      if (handleSetupPromptHistoryKeyDown(event)) return;
                       handleComposerKeyDown(
                         event,
                         () => event.currentTarget.form?.requestSubmit(),
                         (value) => {
+                          setupPromptHistoryRef.current = freshSetupPromptHistory();
                           draftRef.current = value;
                           setDraft(value);
                           if (setupChoice && value !== setupChoice) setSetupChoice('');
@@ -4995,6 +5047,7 @@ function App() {
                     }}
                     onChange={(event) => {
                       const nextValue = event.target.value;
+                      setupPromptHistoryRef.current = freshSetupPromptHistory();
                       setDraft(nextValue);
                       draftRef.current = nextValue;
                       if (setupChoice && nextValue !== setupChoice) setSetupChoice('');
@@ -5029,6 +5082,10 @@ function App() {
                     <Icon name="arrow" />
                   </button>
                 </div>
+                <p id="setup-history-help" className="sr-only">
+                  At the start of the draft, use Arrow Up and Arrow Down to recall prompts sent
+                  in this setup conversation.
+                </p>
                 {setupCommandListVisible && (
                   <div
                     className="setup-command-list"

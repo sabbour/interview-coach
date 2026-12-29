@@ -465,6 +465,88 @@ describe('Foundry Responses adapter', () => {
     expect(duplicated.href).toBe(project.href);
   });
 
+  it('normalizes explicit loopback endpoints to the Chat Completions route', () => {
+    expect(normalizeFoundryEndpoint('http://127.0.0.1:54722').href)
+      .toBe('http://127.0.0.1:54722/v1/chat/completions');
+    expect(normalizeFoundryEndpoint('http://localhost:54722/v1/').href)
+      .toBe('http://localhost:54722/v1/chat/completions');
+    expect(normalizeFoundryEndpoint('http://[::1]:54722/v1/chat/completions').href)
+      .toBe('http://[::1]:54722/v1/chat/completions');
+    expect(() => normalizeFoundryEndpoint('http://127.0.0.2:54722')).toThrow('invalid');
+    expect(() => normalizeFoundryEndpoint('http://example.com:54722/v1/chat/completions')).toThrow('invalid');
+    expect(() => normalizeFoundryEndpoint('http://127.0.0.1:54722/v1/responses')).toThrow('route');
+  });
+
+  it.each([
+    'qwen3-vl-8b-instruct',
+    'qwen3-vl-8b-instruct-generic-cpu:2',
+  ])('sends local %s unchanged through Chat Completions without a key or tools', async (model) => {
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe('http://127.0.0.1:54722/v1/chat/completions');
+      expect(init?.redirect).toBe('error');
+      expect(new Headers(init?.headers).get('authorization')).toBeNull();
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(body).toEqual({
+        model,
+        messages: [
+          { role: 'system', content: expect.stringContaining(JSON.stringify(request.text.format.schema)) },
+          { role: 'user', content: request.input },
+        ],
+        max_tokens: 8192,
+        stream: false,
+      });
+      expect(body).not.toHaveProperty('tools');
+      expect(body).not.toHaveProperty('response_format');
+      return new Response(JSON.stringify({
+        model,
+        choices: [{
+          finish_reason: 'stop',
+          message: { role: 'assistant', content: '{"questions":[]}' },
+        }],
+      }), { headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof globalThis.fetch;
+    const adapters = createFoundryAdapters({
+      endpoint: 'http://127.0.0.1:54722/v1/chat/completions',
+      deployment: model,
+      apiKey: '',
+      fetch,
+    });
+
+    await expect(adapters.responses.create(request)).resolves.toEqual({
+      outputText: '{"questions":[]}',
+      providerVersion: model,
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses prompt-only JSON fallback for local setup replies', async () => {
+    let body: Record<string, unknown> | undefined;
+    const plan = {
+      kind: 'plan',
+      message: 'Practice a technical interview.',
+      choices: [],
+      optional: false,
+      role: 'Engineer',
+      interviewType: 'Technical',
+    };
+    const adapters = createFoundryAdapters({
+      endpoint: 'http://localhost:54722',
+      deployment: 'qwen3-vl-8b-instruct',
+      apiKey: '',
+      fetch: vi.fn(async (_input, init?: RequestInit) => {
+        body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(plan) } }],
+        }), { headers: { 'content-type': 'application/json' } });
+      }) as unknown as typeof globalThis.fetch,
+    });
+
+    await expect(adapters.setup([{ role: 'user', text: 'Engineer' }])).resolves.toEqual(plan);
+    expect(body).not.toHaveProperty('tools');
+    expect(body).not.toHaveProperty('response_format');
+    expect(JSON.stringify(body?.messages)).toContain(JSON.stringify(setupSchema).replaceAll('"', '\\"'));
+  });
+
   it('reinforces exact answer quotes for Coach observations', async () => {
     let body: Record<string, unknown> | undefined;
     const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {

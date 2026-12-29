@@ -14,6 +14,7 @@ import {
   type VoiceRole,
 } from './voice-settings';
 import type {
+  FoundryLocalChatStatusReply,
   FoundryLocalModelStatusReply,
   ConnectionErrorCode,
   ConnectionKeyResult,
@@ -24,6 +25,7 @@ import type {
   SpeechCaptureStatusReply,
   SpeechStatusReply,
 } from '../desktop/contracts';
+import { isLoopbackFoundryEndpoint } from '../desktop/contracts';
 import { MAX_FOLLOW_UPS_PER_QUESTION } from './agent/types';
 import packageJson from '../package.json';
 
@@ -210,6 +212,7 @@ function ConnectionKeyControls({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const presentation = keyFieldPresentation(endpoint, status, draftKey);
+  const keyRequired = service !== 'foundry' || !isLoopbackFoundryEndpoint(endpoint);
   const configured = presentation.configured;
   const statusId = useId();
   const statusError = status.endpoint === endpoint ? status.error : undefined;
@@ -249,43 +252,51 @@ function ConnectionKeyControls({
   return (
     <>
       {children}
-      <label>
-        API key
-        <input
-          type="password"
-          value={draftKey}
-          placeholder={presentation.placeholder}
-          aria-describedby={statusId}
-          maxLength={4096}
-          autoComplete="new-password"
-          spellCheck={false}
-          onChange={(event) => {
-            setDraftKey(event.target.value);
-            setMessage('');
-          }}
-        />
-      </label>
-      <div className="connection-key-actions">
-        <span id={statusId} className="connection-key-status" role="status">
-          {presentation.statusText}
-        </span>
-        <div>
-          <button className="secondary-button" type="button" onClick={save} disabled={busy || !presentation.canSave}>
-            {busy ? 'Saving…' : 'Save'}
-          </button>
-          <button
-            className="secondary-button"
-            type="button"
-            onClick={() => { setDraftKey(''); setMessage(''); }}
-            disabled={busy}
-          >
-            Cancel
-          </button>
-          <button className="secondary-button" type="button" onClick={remove} disabled={busy || !configured}>
-            Remove
-          </button>
-        </div>
-      </div>
+      {keyRequired ? (
+        <>
+          <label>
+            API key
+            <input
+              type="password"
+              value={draftKey}
+              placeholder={presentation.placeholder}
+              aria-describedby={statusId}
+              maxLength={4096}
+              autoComplete="new-password"
+              spellCheck={false}
+              onChange={(event) => {
+                setDraftKey(event.target.value);
+                setMessage('');
+              }}
+            />
+          </label>
+          <div className="connection-key-actions">
+            <span id={statusId} className="connection-key-status" role="status">
+              {presentation.statusText}
+            </span>
+            <div>
+              <button className="secondary-button" type="button" onClick={save} disabled={busy || !presentation.canSave}>
+                {busy ? 'Saving…' : 'Save'}
+              </button>
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={() => { setDraftKey(''); setMessage(''); }}
+                disabled={busy}
+              >
+                Cancel
+              </button>
+              <button className="secondary-button" type="button" onClick={remove} disabled={busy || !configured}>
+                Remove
+              </button>
+            </div>
+          </div>
+        </>
+      ) : (
+        <p id={statusId} className="connection-key-status" role="status">
+          No API key is required for this loopback endpoint.
+        </p>
+      )}
       {(statusError || message) && (
         <p className="connection-test is-error" role="status">
           {message || connectionErrorCopy(statusError!)}
@@ -350,6 +361,10 @@ export function SettingsPanel({
 }: SettingsPanelProps) {
   const [diagnosticStatus, setDiagnosticStatus] = useState<DiagnosticLogStatusReply | null>(null);
   const [diagnosticMessage, setDiagnosticMessage] = useState('');
+  const [localChat, setLocalChat] = useState<FoundryLocalChatStatusReply | null>(null);
+  const [localChatModel, setLocalChatModel] = useState('');
+  const [localChatMessage, setLocalChatMessage] = useState('');
+  const [localChatBusy, setLocalChatBusy] = useState(false);
   useEffect(() => {
     const diagnostics = window.interviewCoach?.diagnostics;
     if (!desktopApp || !diagnostics) return;
@@ -388,6 +403,40 @@ export function SettingsPanel({
   };
   const updateProvider = (field: keyof ProviderSettings, value: string) => {
     onProviderSettingsChange({ ...providerSettings, [field]: value });
+  };
+  const discoverLocalChat = async () => {
+    if (!window.interviewCoach) return;
+    setLocalChatBusy(true);
+    setLocalChatMessage('');
+    try {
+      const status = await window.interviewCoach.foundryLocal.chatModels();
+      setLocalChat(status);
+      const existing = status.models.find((model) => model.alias === providerSettings.responsesDeployment);
+      setLocalChatModel(existing?.alias ?? status.models.find((model) => model.cached)?.alias ?? '');
+    } catch {
+      setLocalChatMessage('Foundry Local models could not be read. Use the manual endpoint below.');
+    } finally {
+      setLocalChatBusy(false);
+    }
+  };
+  const startLocalChat = async () => {
+    if (!window.interviewCoach || !localChatModel) return;
+    setLocalChatBusy(true);
+    setLocalChatMessage('');
+    try {
+      const status = await window.interviewCoach.foundryLocal.startChatModel(localChatModel);
+      setLocalChat(status);
+      onProviderSettingsChange({
+        ...providerSettings,
+        responsesEndpoint: status.endpoint,
+        responsesDeployment: localChatModel,
+      });
+      setLocalChatMessage('Foundry Local is ready. Select Test to confirm the model.');
+    } catch {
+      setLocalChatMessage('The selected model could not start. Download it with Foundry Local, then try again.');
+    } finally {
+      setLocalChatBusy(false);
+    }
   };
   return (
     <main className="settings-screen" aria-labelledby="settings-title">
@@ -614,10 +663,60 @@ export function SettingsPanel({
                   onRemove={onRemoveConnectionKey}
                 >
                   <div className="connection-row-heading">
-                    <div><h3>Foundry Responses</h3><p>Shared by Interviewer and Coach.</p></div>
+                    <div><h3>Foundry model</h3><p>Shared by Interviewer and Coach.</p></div>
                   </div>
-                  <label>Responses endpoint<input value={providerSettings.responsesEndpoint} onChange={(event) => updateProvider('responsesEndpoint', event.target.value)} autoComplete="url" /></label>
-                  <label>Deployment<input value={providerSettings.responsesDeployment} onChange={(event) => updateProvider('responsesDeployment', event.target.value)} /></label>
+                  <label>Endpoint<input value={providerSettings.responsesEndpoint} onChange={(event) => updateProvider('responsesEndpoint', event.target.value)} autoComplete="url" /></label>
+                  <label>Deployment or model<input value={providerSettings.responsesDeployment} onChange={(event) => updateProvider('responsesDeployment', event.target.value)} /></label>
+                  <div className="local-chat-provider">
+                    <p className="connection-note">
+                      Use a model managed by the Foundry Local SDK. The app derives the endpoint and model name.
+                    </p>
+                    {!localChat && (
+                      <button className="secondary-button" type="button" onClick={discoverLocalChat} disabled={localChatBusy}>
+                        {localChatBusy ? 'Loading…' : 'Discover local models'}
+                      </button>
+                    )}
+                    {localChat && (
+                      <>
+                        <label>
+                          Foundry Local model
+                          <select value={localChatModel} onChange={(event) => setLocalChatModel(event.target.value)}>
+                            <option value="">Select a downloaded model</option>
+                            {localChat.models.map((model) => (
+                              <option key={model.alias} value={model.alias} disabled={!model.cached}>
+                                {model.displayName}{model.cached ? '' : ' · not downloaded'}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <div className="connection-key-actions">
+                          <button
+                            className="secondary-button"
+                            type="button"
+                            onClick={discoverLocalChat}
+                            disabled={localChatBusy}
+                          >
+                            Refresh
+                          </button>
+                          <button
+                            className="secondary-button"
+                            type="button"
+                            onClick={startLocalChat}
+                            disabled={localChatBusy || !localChat.models.some((model) =>
+                              model.alias === localChatModel && model.cached)}
+                          >
+                            {localChatBusy ? 'Starting…' : 'Use this model'}
+                          </button>
+                        </div>
+                      </>
+                    )}
+                    {localChatMessage && <p className="connection-test" role="status">{localChatMessage}</p>}
+                  </div>
+                  <p className="connection-note">
+                    Hosted Azure endpoints use Responses. Manual Foundry Local uses <code>/v1/chat/completions</code>.
+                    Local mode uses plain chat and validates JSON in the app. It does not use web research tools
+                    or provider tool calling.
+                  </p>
                 </ConnectionKeyControls>
                 {statusTest('responses')}
               </div>

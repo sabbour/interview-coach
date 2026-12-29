@@ -1,6 +1,7 @@
 import { AgentAdapterError, type AgentAdapters, type ResponsesRequest } from '@agent-core';
 import OpenAI, { APIConnectionTimeoutError, APIError } from 'openai';
 import { OPERATION_DEADLINES } from './agent-assets';
+import { isLoopbackFoundryEndpoint } from './contracts';
 import {
   assertSetupReply,
   setupMessagesForProvider,
@@ -87,6 +88,17 @@ function isAzureFoundryHost(hostname: string) {
 
 export function normalizeFoundryEndpoint(endpoint: string) {
   const url = new URL(endpoint);
+  if (isLoopbackFoundryEndpoint(endpoint)) {
+    if (url.username || url.password || url.search || url.hash) {
+      throw new TypeError('Foundry endpoint is invalid.');
+    }
+    const pathname = url.pathname.replace(/\/+$/, '');
+    if (pathname !== '' && pathname !== '/v1' && pathname !== '/v1/chat/completions') {
+      throw new TypeError('Foundry endpoint route is invalid.');
+    }
+    url.pathname = '/v1/chat/completions';
+    return url;
+  }
   if (url.protocol !== 'https:' || !url.hostname || url.username || url.password
     || !isAzureFoundryHost(url.hostname)
     || (url.port && url.port !== '443') || url.search || url.hash) {
@@ -112,6 +124,9 @@ export function normalizeFoundryEndpoint(endpoint: string) {
 }
 
 export function foundrySdkBaseUrl(endpoint: string) {
+  if (isLoopbackFoundryEndpoint(endpoint)) {
+    throw new TypeError('Foundry Local does not use the Responses SDK transport.');
+  }
   const responseUrl = normalizeFoundryEndpoint(endpoint);
   responseUrl.pathname = responseUrl.pathname.replace(/\/responses$/, '');
   return responseUrl.href;
@@ -280,11 +295,14 @@ type RequestDiagnostic = { status?: number; requestId?: string | null; providerE
 
 function createFoundryRequest(options: FoundryOptions) {
   const url = normalizeFoundryEndpoint(options.endpoint);
-  const baseURL = foundrySdkBaseUrl(options.endpoint);
   if (!options.deployment.trim() || options.deployment.length > 128) {
     throw new TypeError('Foundry deployment is invalid.');
   }
   const fetcher = options.fetch ?? globalThis.fetch;
+  if (isLoopbackFoundryEndpoint(options.endpoint)) {
+    return createFoundryChatCompletionsRequest(options, url, fetcher);
+  }
+  const baseURL = foundrySdkBaseUrl(options.endpoint);
   const guardedClientFetch: typeof fetch = async (input, init = {}) => {
     const requestUrl = new URL(input instanceof Request ? input.url : String(input));
     if (requestUrl.origin !== url.origin
@@ -344,6 +362,101 @@ function createFoundryRequest(options: FoundryOptions) {
           error.param,
           error.headers?.get('retry-after'),
         );
+      }
+      if (error instanceof AgentAdapterError) throw error;
+      throw new AgentAdapterError('provider_unavailable', 'Foundry is unavailable.', true);
+    }
+  };
+}
+
+function chatContent(value: unknown) {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) return '';
+  return value.flatMap((part) => isRecord(part) && part.type === 'text' && typeof part.text === 'string'
+    ? [part.text]
+    : []).join('');
+}
+
+function createFoundryChatCompletionsRequest(
+  options: FoundryOptions,
+  url: URL,
+  fetcher: Fetch,
+) {
+  return async <T>(body: JsonRecord, deadlineMs: number, diagnostic?: RequestDiagnostic) => {
+    const instructions = typeof body.instructions === 'string' ? body.instructions : '';
+    const input = typeof body.input === 'string' ? body.input : JSON.stringify(body.input ?? '');
+    const maxTokens = typeof body.max_output_tokens === 'number'
+      ? body.max_output_tokens
+      : undefined;
+    const headers = new Headers({ 'content-type': 'application/json' });
+    if (options.apiKey) headers.set('authorization', `Bearer ${options.apiKey}`);
+    try {
+      const response = await fetcher(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: options.deployment,
+          messages: [
+            { role: 'system', content: instructions },
+            { role: 'user', content: input },
+          ],
+          ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+          stream: false,
+        }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(deadlineMs),
+      });
+      if (diagnostic) {
+        diagnostic.status = response.status;
+        diagnostic.requestId = response.headers.get('x-request-id')
+          ?? response.headers.get('apim-request-id')
+          ?? response.headers.get('x-ms-request-id');
+      }
+      if (!response.ok) {
+        const parsed: unknown = await response.json().catch(() => null);
+        const error = isRecord(parsed) && isRecord(parsed.error) ? parsed.error : {};
+        if (diagnostic) diagnostic.providerError = error;
+        throw adapterError(
+          response.status,
+          diagnostic?.requestId,
+          typeof error.code === 'string' ? error.code : undefined,
+          typeof error.param === 'string' ? error.param : undefined,
+          response.headers.get('retry-after'),
+        );
+      }
+      const parsed: unknown = await response.json();
+      if (diagnostic) diagnostic.status = response.status;
+      if (!isRecord(parsed) || !Array.isArray(parsed.choices) || !isRecord(parsed.choices[0])) {
+        return { status: 'completed', output_text: '' } as T;
+      }
+      const choice = parsed.choices[0];
+      const message = isRecord(choice.message) ? choice.message : {};
+      const content = chatContent(message.content);
+      if (choice.finish_reason === 'length') {
+        return {
+          status: 'incomplete',
+          incomplete_details: { reason: 'max_output_tokens' },
+          output: [],
+          ...(typeof parsed.model === 'string' ? { model: parsed.model } : {}),
+        } as T;
+      }
+      return {
+        status: 'completed',
+        output_text: content,
+        ...(typeof parsed.model === 'string' ? { model: parsed.model } : {}),
+      } as T;
+    } catch (error) {
+      if (diagnostic && !diagnostic.status && !(error instanceof AgentAdapterError)) {
+        diagnostic.transportError = error;
+      }
+      if (isRedirectError(error)) {
+        throw new AgentAdapterError('provider_unavailable', 'Redirect rejected.');
+      }
+      if (error instanceof Error && (
+        error.name === 'TimeoutError'
+        || /timeout|timed out|abort/i.test(error.message)
+      )) {
+        throw new AgentAdapterError('deadline', 'Foundry request timed out.', true);
       }
       if (error instanceof AgentAdapterError) throw error;
       throw new AgentAdapterError('provider_unavailable', 'Foundry is unavailable.', true);

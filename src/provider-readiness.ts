@@ -1,4 +1,8 @@
-import type { ConnectionKeyStatusReply, ProviderSettings } from '../desktop/contracts';
+import {
+  isLoopbackFoundryEndpoint,
+  type ConnectionKeyStatusReply,
+  type ProviderSettings,
+} from '../desktop/contracts';
 
 export function isFoundryReady(
   settings: ProviderSettings,
@@ -8,6 +12,6 @@ export function isFoundryReady(
     settings.responsesEndpoint.trim()
     && settings.responsesDeployment.trim()
     && status.endpoint === settings.responsesEndpoint
-    && status.configured,
+    && (isLoopbackFoundryEndpoint(settings.responsesEndpoint) || status.configured),
   );
 }

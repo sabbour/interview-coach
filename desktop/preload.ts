@@ -423,6 +423,13 @@ const api: InterviewCoachAPI = {
       assertFoundryLocalTestReply(reply);
       return reply;
     },
+    chatModels: () => ipcRenderer.invoke('foundryLocal.chatModels') as Promise<
+      import('./contracts').FoundryLocalChatStatusReply
+    >,
+    startChatModel: (modelAlias) => ipcRenderer.invoke(
+      'foundryLocal.startChatModel',
+      modelAlias,
+    ) as Promise<import('./contracts').FoundryLocalChatStatusReply>,
   },
   connections: {
     defaults: async () => {
