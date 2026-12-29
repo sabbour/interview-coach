@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadAgentBundle } from '@agent-core';
@@ -368,6 +368,19 @@ describe('editable agent assets', () => {
       expect(pinned.revision).toBe(bundle.revision);
       expect((await store.loadPinned(bundle.revision)).revision).toBe(bundle.revision);
       expect((await store.restoreDefaults()).revision).toBe(bundle.revision);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('loads and pins the profile when a junction or AppX redirection is above user data', async () => {
+    const root = path.resolve('desktop', `.test-agent-assets-${randomUUID()}`);
+    await mkdir(path.join(root, 'physical'), { recursive: true });
+    await symlink(path.join(root, 'physical'), path.join(root, 'userData'), 'junction');
+    const store = new AgentAssetStore(defaultRoot, path.join(root, 'userData', 'profile'));
+    try {
+      const bundle = await store.loadCurrent();
+      expect((await store.pin(bundle)).revision).toBe(bundle.revision);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
