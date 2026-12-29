@@ -1,5 +1,12 @@
 # interview-coach-local-prototype
 
+## 0.2.14
+
+### Patch Changes
+
+- Fix Markdown copy through the desktop clipboard bridge, with browser, legacy, and manual selection fallbacks that report failures.
+- Expand exported interview plans with safe reusable questions, clear question sources, and guidance for asking another assistant to generate more questions from approved sources.
+
 ## 0.2.13
 
 ### Patch Changes
