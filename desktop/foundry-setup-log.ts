@@ -212,7 +212,7 @@ export function diagnosticErrorSummary(value: unknown) {
   const error = record(value) ? value : {};
   const cause = record(error.cause) ? error.cause : {};
   const allowedNames = ['Error', 'TypeError', 'AbortError', 'TimeoutError', 'AgentAdapterError',
-    'FoundryResponseError', 'ConnectionKeyError', 'SetupContractError'];
+    'FoundryResponseError', 'ConnectionKeyError', 'SetupContractError', 'AgentBundleError'];
   const allowedCodes = [
     'EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'EEXIST', 'EMFILE', 'ECONNRESET',
     'ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'EAI_AGAIN', 'CERT_HAS_EXPIRED',

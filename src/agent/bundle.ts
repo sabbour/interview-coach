@@ -209,7 +209,8 @@ async function readAsset(root: string, assetPath: string): Promise<string> {
   }
 
   const resolvedTarget = await realpath(target);
-  const resolvedRelative = relative(root, resolvedTarget);
+  // Compare real paths: AppX redirection or a junction above the root changes the real path.
+  const resolvedRelative = relative(await realpath(root), resolvedTarget);
   if (
     !resolvedRelative ||
     resolvedRelative.startsWith(`..${sep}`) ||
