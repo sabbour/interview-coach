@@ -81,6 +81,7 @@ describe('Foundry Local model lifecycle', () => {
       catalog: {
         getModels: vi.fn(async () => [model]),
         getModel: vi.fn(async () => model),
+        getModelVariant: vi.fn(async () => model),
       },
       urls: ['http://127.0.0.1:54722/v1'],
       isWebServiceRunning: false,
@@ -105,9 +106,9 @@ describe('Foundry Local model lifecycle', () => {
       cached: true,
       supportsToolCalling: false,
     }]);
-    await expect(provider.start('qwen3-vl-8b-instruct')).resolves.toMatchObject({
-      endpoint: 'http://127.0.0.1:54722/v1/chat/completions',
-      selectedModel: 'qwen3-vl-8b-instruct',
+    await expect(provider.start('qwen3-vl-8b-instruct-generic-cpu:2')).resolves.toMatchObject({
+      endpoint: 'http://127.0.0.1:54722/v1',
+      selectedModel: 'qwen3-vl-8b-instruct-generic-cpu:2',
       serviceRunning: true,
     });
     expect(load).toHaveBeenCalledOnce();

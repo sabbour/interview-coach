@@ -411,8 +411,10 @@ export function SettingsPanel({
     try {
       const status = await window.interviewCoach.foundryLocal.chatModels();
       setLocalChat(status);
-      const existing = status.models.find((model) => model.alias === providerSettings.responsesDeployment);
-      setLocalChatModel(existing?.alias ?? status.models.find((model) => model.cached)?.alias ?? '');
+      const existing = status.models.find((model) =>
+        model.id === providerSettings.responsesDeployment
+        || model.alias === providerSettings.responsesDeployment);
+      setLocalChatModel(existing?.id ?? status.models.find((model) => model.cached)?.id ?? '');
     } catch {
       setLocalChatMessage('Foundry Local models could not be read. Use the manual endpoint below.');
     } finally {
@@ -429,7 +431,7 @@ export function SettingsPanel({
       onProviderSettingsChange({
         ...providerSettings,
         responsesEndpoint: status.endpoint,
-        responsesDeployment: localChatModel,
+        responsesDeployment: status.selectedModel ?? localChatModel,
       });
       setLocalChatMessage('Foundry Local is ready. Select Test to confirm the model.');
     } catch {
@@ -683,8 +685,8 @@ export function SettingsPanel({
                           <select value={localChatModel} onChange={(event) => setLocalChatModel(event.target.value)}>
                             <option value="">Select a downloaded model</option>
                             {localChat.models.map((model) => (
-                              <option key={model.alias} value={model.alias} disabled={!model.cached}>
-                                {model.displayName}{model.cached ? '' : ' · not downloaded'}
+                              <option key={model.id} value={model.id} disabled={!model.cached}>
+                                {model.displayName} · {model.id}{model.cached ? '' : ' · not downloaded'}
                               </option>
                             ))}
                           </select>
@@ -703,7 +705,7 @@ export function SettingsPanel({
                             type="button"
                             onClick={startLocalChat}
                             disabled={localChatBusy || !localChat.models.some((model) =>
-                              model.alias === localChatModel && model.cached)}
+                              model.id === localChatModel && model.cached)}
                           >
                             {localChatBusy ? 'Starting…' : 'Use this model'}
                           </button>
