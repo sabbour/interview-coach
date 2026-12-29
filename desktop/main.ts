@@ -12,6 +12,7 @@ import {
 import {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
   ipcMain,
   protocol,
@@ -24,6 +25,7 @@ import {
   type WebContents,
 } from 'electron';
 import {
+  assertClipboardText,
   assertAgentStatusReply,
   assertAgentStatusRequest,
   assertCancelPrefetchReply,
@@ -592,6 +594,12 @@ function windowStateReply() {
 }
 
 function registerIpcHandlers() {
+  ipcMain.handle('clipboard.writeText', (event, text: unknown) => {
+    requireTrustedFrame(event);
+    assertClipboardText(text);
+    clipboard.writeText(text);
+    return true;
+  });
   ipcMain.on('diagnostics.rendererFailure', (event, report: unknown) => {
     if (!isTrustedFrame(event)
       || typeof report !== 'object'

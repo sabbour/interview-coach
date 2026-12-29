@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { InterviewSession } from './attempts';
 import { createInterviewExport } from './interview-export';
 
@@ -9,16 +9,59 @@ type InterviewExportActionsProps = {
 
 export function InterviewExportActions({ session, className = '' }: InterviewExportActionsProps) {
   const [status, setStatus] = useState('');
+  const [manualCopy, setManualCopy] = useState(false);
+  const manualCopyRef = useRef<HTMLTextAreaElement>(null);
   const exported = createInterviewExport(session);
 
+  useEffect(() => {
+    if (!manualCopy) return;
+    manualCopyRef.current?.focus();
+    manualCopyRef.current?.select();
+  }, [manualCopy]);
+
+  const legacyCopy = (text: string) => {
+    if (typeof document.execCommand !== 'function') return false;
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.append(textarea);
+    textarea.focus();
+    textarea.select();
+    try {
+      return document.execCommand('copy');
+    } catch {
+      return false;
+    } finally {
+      textarea.remove();
+    }
+  };
+
   const copyMarkdown = async () => {
+    setManualCopy(false);
+    try {
+      if (!window.interviewCoach?.clipboard) throw new Error('Desktop clipboard is unavailable.');
+      await window.interviewCoach.clipboard.writeText(exported.markdown);
+      setStatus('Markdown copied.');
+      return;
+    } catch {
+      // Continue to browser and legacy fallbacks.
+    }
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard access is unavailable.');
       await navigator.clipboard.writeText(exported.markdown);
       setStatus('Markdown copied.');
+      return;
     } catch {
-      setStatus('Copy failed. Use Save Markdown instead.');
+      // Continue to the legacy copy command.
     }
+    if (legacyCopy(exported.markdown)) {
+      setStatus('Markdown copied.');
+      return;
+    }
+    setManualCopy(true);
+    setStatus('Copy failed. Select the Markdown below and copy it manually, or use Save Markdown.');
   };
 
   const saveMarkdown = () => {
@@ -55,6 +98,18 @@ export function InterviewExportActions({ session, className = '' }: InterviewExp
         </button>
       </div>
       <p className="interview-export-status" role="status" aria-live="polite">{status}</p>
+      {manualCopy ? (
+        <div className="interview-export-manual">
+          <label htmlFor={`interview-export-markdown-${session.id}`}>Copy Markdown manually</label>
+          <textarea
+            id={`interview-export-markdown-${session.id}`}
+            ref={manualCopyRef}
+            value={exported.markdown}
+            readOnly
+            rows={12}
+          />
+        </div>
+      ) : null}
     </section>
   );
 }

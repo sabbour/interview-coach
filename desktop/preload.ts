@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import { assertSetupResearchUpdate, assertSetupResult, assertSetupRequest } from './setup-chat';
 import {
+  assertClipboardText,
   assertAgentStatusReply,
   assertAgentStatusRequest,
   assertActivityStep,
@@ -58,6 +59,14 @@ import {
 } from './contracts';
 
 const api: InterviewCoachAPI = {
+  clipboard: {
+    writeText: async (text) => {
+      assertClipboardText(text);
+      if (await ipcRenderer.invoke('clipboard.writeText', text) !== true) {
+        throw new TypeError('Invalid clipboard response.');
+      }
+    },
+  },
   diagnostics: {
     status: async () => {
       assertWindowRequest(undefined);
