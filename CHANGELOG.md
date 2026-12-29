@@ -1,5 +1,12 @@
 # interview-coach-local-prototype
 
+## 0.2.13
+
+### Patch Changes
+
+- Fix research when Windows redirects AppX app data or a folder junction is above the user data folder. The agent profile now loads, so research no longer fails before it contacts Foundry.
+- Log agent bundle errors by name. Document that startup provider flags show environment defaults only.
+
 ## 0.2.12
 
 ### Patch Changes
