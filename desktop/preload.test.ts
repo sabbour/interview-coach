@@ -34,6 +34,16 @@ import './preload';
 import { ipcRenderer } from 'electron';
 import { createActivityRecorder } from './activity';
 
+it('writes clipboard text through the validated desktop bridge', async () => {
+  vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce(true);
+  await expect(state.api.clipboard.writeText('# Interview Plan')).resolves.toBeUndefined();
+  expect(ipcRenderer.invoke).toHaveBeenLastCalledWith('clipboard.writeText', '# Interview Plan');
+
+  vi.mocked(ipcRenderer.invoke).mockResolvedValueOnce(false);
+  await expect(state.api.clipboard.writeText('# Interview Plan')).rejects.toThrow('Invalid clipboard response.');
+  await expect(state.api.clipboard.writeText('')).rejects.toThrow('Invalid clipboard text.');
+});
+
 it('forwards validated diagnostic status and folder open replies', async () => {
   const status = {
     directory: String.raw`C:\Users\candidate\AppData\Roaming\Interview Coach\logs`,

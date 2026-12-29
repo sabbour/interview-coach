@@ -2485,6 +2485,27 @@ button:disabled {
   color: var(--accent);
 }
 
+.interview-export-manual {
+  display: grid;
+  gap: 8px;
+}
+
+.interview-export-manual label {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.interview-export-manual textarea {
+  width: 100%;
+  min-height: 180px;
+  resize: vertical;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-sm);
+  font: 14px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
 .review-export {
   max-width: 720px;
   margin-top: 24px;

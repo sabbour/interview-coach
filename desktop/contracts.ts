@@ -425,8 +425,18 @@ export type DiagnosticLogOpenReply = {
 };
 export type ResearchBrowserBoundsRequest = ResearchBrowserBounds & { readId: string };
 export type ResearchBrowserCloseRequest = { readId: string };
+export const MAX_CLIPBOARD_TEXT_LENGTH = 1_000_000;
+
+export function assertClipboardText(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || !value.length || value.length > MAX_CLIPBOARD_TEXT_LENGTH) {
+    throw new TypeError('Invalid clipboard text.');
+  }
+}
 
 export type InterviewCoachAPI = {
+  clipboard: {
+    writeText: (text: string) => Promise<void>;
+  };
   diagnostics: {
     status: () => Promise<DiagnosticLogStatusReply>;
     openLogsFolder: () => Promise<DiagnosticLogOpenReply>;
