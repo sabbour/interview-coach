@@ -512,7 +512,7 @@ export type InterviewCoachAPI = {
     retry: () => Promise<FoundryLocalModelStatusReply>;
     testTranscription: () => Promise<FoundryLocalTestReply>;
     chatModels: () => Promise<FoundryLocalChatStatusReply>;
-    startChatModel: (modelAlias: string) => Promise<FoundryLocalChatStatusReply>;
+    startChatModel: (modelId: string) => Promise<FoundryLocalChatStatusReply>;
   };
   connections: {
     defaults: () => Promise<ProviderSettings>;

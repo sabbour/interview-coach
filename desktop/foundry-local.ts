@@ -84,19 +84,25 @@ export class FoundryLocalChatProvider {
   async discover(): Promise<FoundryLocalChatStatusReply> {
     const manager = this.getManager();
     const models = await manager.catalog.getModels();
-    const chatModels = models
-      .filter((model) => {
-        const task = model.info.task?.toLowerCase() ?? '';
-        return task.includes('chat') || task === 'coding' || model.capabilities?.toLowerCase().includes('chat');
+    const variants = models.flatMap((model) => {
+      const choices = model.variants?.length ? model.variants : [model];
+      return choices.map((choice) => ({ model, choice }));
+    });
+    const chatModels = variants
+      .map(({ model, choice }) => ({ model, choice }))
+      .filter(({ model, choice }) => {
+        const task = model.info.task?.toLowerCase() ?? choice.info.task?.toLowerCase() ?? '';
+        return task.includes('chat') || task === 'coding'
+          || (model.capabilities ?? choice.capabilities)?.toLowerCase().includes('chat');
       })
-      .map((model) => ({
-        alias: model.alias || model.info.alias,
-        id: model.id,
-        displayName: model.info.displayName || model.info.name || model.alias,
-        cached: model.isCached,
-        supportsToolCalling: model.supportsToolCalling,
+      .map(({ model, choice }) => ({
+        alias: choice.alias || choice.info.alias || model.alias || model.info.alias,
+        id: choice.id,
+        displayName: choice.info.displayName || model.info.displayName || choice.info.name || choice.alias,
+        cached: choice.isCached,
+        supportsToolCalling: choice.supportsToolCalling,
       }))
-      .filter((model, index, all) => model.alias && all.findIndex((other) => other.alias === model.alias) === index)
+      .filter((model, index, all) => model.id && all.findIndex((other) => other.id === model.id) === index)
       .sort((a, b) => Number(b.cached) - Number(a.cached) || a.displayName.localeCompare(b.displayName));
     return {
       endpoint: this.endpoint(manager.urls),
@@ -106,15 +112,18 @@ export class FoundryLocalChatProvider {
     };
   }
 
-  async start(modelAlias: string): Promise<FoundryLocalChatStatusReply> {
+  async start(modelId: string): Promise<FoundryLocalChatStatusReply> {
     const manager = this.getManager();
-    const model = await manager.catalog.getModel(modelAlias);
+    const discovered = (await this.discover()).models.find((model) => model.id === modelId);
+    const model = discovered
+      ? await manager.catalog.getModelVariant(modelId)
+      : await manager.catalog.getModel(modelId);
     if (!model.isCached) {
       throw new TypeError('The selected Foundry Local model is not downloaded in this app cache.');
     }
     if (!await model.isLoaded()) await model.load();
     if (!manager.isWebServiceRunning) manager.startWebService();
-    this.selectedModel = model.alias || modelAlias;
+    this.selectedModel = model.id || modelId;
     const endpoint = this.endpoint(manager.urls);
     if (!endpoint) throw new TypeError('Foundry Local did not expose a loopback endpoint.');
     return { ...(await this.discover()), endpoint, selectedModel: this.selectedModel, serviceRunning: true };
@@ -133,7 +142,7 @@ export class FoundryLocalChatProvider {
       try {
         const url = new URL(candidate);
         if (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost' && url.hostname !== '[::1]') continue;
-        url.pathname = '/v1/chat/completions';
+        url.pathname = '/v1';
         url.search = '';
         url.hash = '';
         return url.href;
