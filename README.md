@@ -18,6 +18,10 @@ Interview Coach is a Windows desktop app for interview practice. It combines rol
 
 *Set the role and interview type, add a packet, dictate text, or start the local sample.*
 
+![Setup research in progress](docs/screenshots/setup-research.png)
+
+*Track research activity and read the active source in the embedded browser pane.*
+
 ![Interview practice and Coach](docs/screenshots/interview.png)
 
 *Practice one question at a time with a live answer guide, Coach conversation, and typed or dictated answers.*
