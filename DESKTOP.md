@@ -168,6 +168,12 @@ HTTP, request ID, transport, and response-structure details. The app does not
 write keys, tokens, URLs, provider messages, request text, packet contents,
 interview answers, or raw error messages. Unknown values use fixed categories.
 
+The startup `foundryConfigured`, `decisionConfigured`, and `speechConfigured`
+details and the agent runtime `backend` show environment-variable defaults
+only. They are `false` and `fixture` in a normal install. Saved Settings and
+Credential Manager keys apply to each request. The `prepare_completed` entry
+shows the backend that the interview used.
+
 The active log and its previous file are each limited to 256 KiB. The previous
 file is `foundry-setup-errors.previous.jsonl`. Settings shows an error
 when the app cannot write the log. The app also writes one short warning to the
