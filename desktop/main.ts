@@ -94,6 +94,8 @@ import {
   type PrepareRequest,
 } from './agent-runtime';
 import { createFixtureAgentAdapters } from './fixture-responses';
+import { createFoundryAdapters } from './foundry';
+import { isLoopbackFoundryEndpoint } from './contracts';
 import { CopilotSdkRuntime } from './copilot-sdk';
 import { EmbeddedResearchBrowser } from './browser-page-reader';
 import {
@@ -117,7 +119,12 @@ import { createActivityRecorder, runDeciderActivity, type ActivityTarget } from 
 import { replyWithValidActivities, submitTurnFailureReason, validSubmitTurnReply } from './ipc-replies';
 import { createSpeechAdapter, speechErrorMessage } from './speech';
 import { SpeechCaptureManager, fixtureStreamFactory, foundryLocalStreamFactory } from './speech-recognition';
-import { FoundryLocalSpeech, readPcm16Wav, runFoundryLocalSpike } from './foundry-local';
+import {
+  FoundryLocalChatProvider,
+  FoundryLocalSpeech,
+  readPcm16Wav,
+  runFoundryLocalSpike,
+} from './foundry-local';
 import {
   connectionErrorMessage,
   connectionFailureReply,
@@ -279,6 +286,7 @@ let copilotSdkRuntime: CopilotSdkRuntime | undefined;
 let copilotQuitDone = false;
 let speechCaptureManager: SpeechCaptureManager;
 let foundryLocalSpeech: FoundryLocalSpeech | FoundryLocalSpeechClient;
+let foundryLocalChat: FoundryLocalChatProvider;
 let agentRuntimeReady: Promise<void> = Promise.resolve();
 let secretStore: SecretStore;
 let connectionKeys: ConnectionKeyManager;
@@ -385,6 +393,7 @@ function finishSmoke(error?: unknown) {
   const cleanup = Promise.allSettled([
     verificationScreenshotsMode ? undefined : copilotSdkRuntime?.close(),
     Promise.resolve(foundryLocalSpeech?.close()),
+    Promise.resolve(foundryLocalChat?.close()),
   ]);
   if (error) {
     const message = error instanceof Error ? error.message : 'Unknown failure.';
@@ -767,8 +776,13 @@ function registerIpcHandlers() {
       details: { userTurnCount: request.messages.filter((message) => message.role === 'user').length },
     });
     try {
+      const foundryConnection = smokeMode
+        ? null
+        : await connectionKeys.resolve('foundry', request.endpoint);
       const apiKey = smokeMode ? 'fixture-key'
-        : requireConnectionKey(await connectionKeys.resolve('foundry', request.endpoint));
+        : isLoopbackFoundryEndpoint(request.endpoint)
+          ? foundryConnection?.key ?? ''
+          : requireConnectionKey(foundryConnection!);
       if (setupSignal?.aborted) throw new Error('Setup closed.');
       const userTurnCount = request.messages.filter((message) => message.role === 'user').length;
       activities = createActivities({
@@ -814,20 +828,34 @@ function registerIpcHandlers() {
           }],
         }), { status: 200, headers: { 'content-type': 'application/json' } });
       } : undefined;
-      if (!copilotSdkRuntime) {
-        throw new Error('Copilot runtime is not initialized.');
-      }
-      const { reply, sources } = await copilotSdkRuntime.runSetupTurn({
-        conversationId: request.conversationId,
-        company: request.company,
-        messages: request.messages,
-        excerpts: request.excerpts,
-        endpoint: smokeMode ? 'https://fixture.services.ai.azure.com' : request.endpoint,
-        deployment: smokeMode ? 'fixture' : request.deployment,
-        apiKey,
-        activities,
-        fetch: smokeFetch,
-      });
+      const localFoundry = !smokeMode && isLoopbackFoundryEndpoint(request.endpoint);
+      const setupResult = localFoundry
+        ? {
+            reply: await createFoundryAdapters({
+              endpoint: request.endpoint,
+              deployment: request.deployment,
+              apiKey,
+              setupFailureLog,
+            }).setup(request.messages, {
+              packetExcerpts: request.excerpts,
+            }),
+            sources: undefined,
+          }
+        : copilotSdkRuntime
+          ? await copilotSdkRuntime.runSetupTurn({
+              conversationId: request.conversationId,
+              company: request.company,
+              messages: request.messages,
+              excerpts: request.excerpts,
+              endpoint: smokeMode ? 'https://fixture.services.ai.azure.com' : request.endpoint,
+              deployment: smokeMode ? 'fixture' : request.deployment,
+              apiKey,
+              activities,
+              fetch: smokeFetch,
+            })
+          : null;
+      if (!setupResult) throw new Error('Copilot runtime is not initialized.');
+      const { reply, sources } = setupResult;
       assertSetupReply(reply);
       const company = reply.company?.trim() || request.company?.trim() || 'Not specified';
       if (!smokeMode && !setupSignal?.aborted
@@ -870,30 +898,37 @@ function registerIpcHandlers() {
         });
         const research = setupResearchFor(conversationId);
         const run = Symbol();
-        const researchAdapters = copilotSdkRuntime.createAgentAdapters({
-          endpoint: request.endpoint,
-          deployment: request.deployment,
-          apiKey,
-          activities: prefetchActivities,
-          privateExcerpts,
-          conversationId,
-          exploredSources: researchRequest.exploredSources,
-          onSource: (url, read) => {
-            if (research.status !== 'running') return;
-            if (read) {
-              research.read.add(url);
-              research.unreadable.delete(url);
-            } else if (!research.read.has(url)) {
-              research.unreadable.add(url);
-            }
-            sendSetupResearch(conversationId);
-          },
-          searchContext: {
-            company: researchRequest.publicContext.company,
-            role: researchRequest.publicContext.role,
-            interviewType: researchRequest.interviewType,
-          },
-        });
+        const researchAdapters: AgentAdapters = localFoundry
+          ? createFoundryAdapters({
+              endpoint: request.endpoint,
+              deployment: request.deployment,
+              apiKey,
+              setupFailureLog,
+            })
+          : copilotSdkRuntime!.createAgentAdapters({
+              endpoint: request.endpoint,
+              deployment: request.deployment,
+              apiKey,
+              activities: prefetchActivities,
+              privateExcerpts,
+              conversationId,
+              exploredSources: researchRequest.exploredSources,
+              onSource: (url, read) => {
+                if (research.status !== 'running') return;
+                if (read) {
+                  research.read.add(url);
+                  research.unreadable.delete(url);
+                } else if (!research.read.has(url)) {
+                  research.unreadable.add(url);
+                }
+                sendSetupResearch(conversationId);
+              },
+              searchContext: {
+                company: researchRequest.publicContext.company,
+                role: researchRequest.publicContext.role,
+                interviewType: researchRequest.interviewType,
+              },
+            });
         const settle = (status: SetupResearchUpdate['status']) => {
           if (research.run !== run) return;
           research.status = status;
@@ -1333,6 +1368,20 @@ function registerIpcHandlers() {
     return reply;
   });
 
+  ipcMain.handle('foundryLocal.chatModels', async (event, request: unknown) => {
+    requireTrustedFrame(event);
+    assertAgentStatusRequest(request);
+    return foundryLocalChat.discover();
+  });
+
+  ipcMain.handle('foundryLocal.startChatModel', async (event, modelAlias: unknown) => {
+    requireTrustedFrame(event);
+    if (typeof modelAlias !== 'string' || modelAlias.length === 0 || modelAlias.length > 128) {
+      throw new TypeError('Invalid Foundry Local model.');
+    }
+    return foundryLocalChat.start(modelAlias);
+  });
+
   ipcMain.handle('foundryLocal.testTranscription', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertAgentStatusRequest(request);
@@ -1384,7 +1433,9 @@ function registerIpcHandlers() {
     let reply;
     try {
       const connection = await connectionKeys.resolve('foundry', request.endpoint, request.draftKey);
-      const apiKey = requireConnectionKey(connection);
+      const apiKey = isLoopbackFoundryEndpoint(request.endpoint)
+        ? connection.key ?? ''
+        : requireConnectionKey(connection);
       reply = await testResponsesConnection(request, apiKey);
     } catch (error) {
       reply = connectionFailureReply('foundry', error);
@@ -3006,31 +3057,38 @@ async function initializeAgentRuntime() {
       const captured = activeConnectionSecrets.get(request.interviewId)?.foundry;
       const decision = activeConnectionSecrets.get(request.interviewId)?.decision;
       return {
-        adapters: copilotSdkRuntime.createAgentAdapters({
-          endpoint: captured?.endpoint ?? settings.responsesEndpoint,
-          deployment: captured?.deployment ?? settings.responsesDeployment,
-          apiKey: captured?.key ?? (foundrySmokeMode ? process.env.INTERVIEW_COACH_FOUNDRY_API_KEY ?? '' : ''),
-          activities,
-          privateExcerpts: request.privateExcerpts,
-          conversationId: request.setupConversationId,
-          exploredSources: request.exploredSources,
-          searchContext: {
-            company: request.publicContext.company,
-            role: request.publicContext.role,
-            interviewType: request.interviewType,
-          },
-          ...(decision?.coverageEnabled && decision.key && decision.endpoint && decision.deployment
-            ? {
-                decider: {
-                  scopeId: request.interviewId,
-                  endpoint: decision.endpoint,
-                  model: decision.deployment,
-                  apiKey: decision.key,
-                  cache: decisionCoverageCache,
-                },
-              }
-            : {}),
-        }),
+        adapters: isLoopbackFoundryEndpoint(settings.responsesEndpoint)
+          ? createFoundryAdapters({
+              endpoint: captured?.endpoint ?? settings.responsesEndpoint,
+              deployment: captured?.deployment ?? settings.responsesDeployment,
+              apiKey: captured?.key ?? '',
+              setupFailureLog,
+            })
+          : copilotSdkRuntime.createAgentAdapters({
+              endpoint: captured?.endpoint ?? settings.responsesEndpoint,
+              deployment: captured?.deployment ?? settings.responsesDeployment,
+              apiKey: captured?.key ?? (foundrySmokeMode ? process.env.INTERVIEW_COACH_FOUNDRY_API_KEY ?? '' : ''),
+              activities,
+              privateExcerpts: request.privateExcerpts,
+              conversationId: request.setupConversationId,
+              exploredSources: request.exploredSources,
+              searchContext: {
+                company: request.publicContext.company,
+                role: request.publicContext.role,
+                interviewType: request.interviewType,
+              },
+              ...(decision?.coverageEnabled && decision.key && decision.endpoint && decision.deployment
+                ? {
+                    decider: {
+                      scopeId: request.interviewId,
+                      endpoint: decision.endpoint,
+                      model: decision.deployment,
+                      apiKey: decision.key,
+                      cache: decisionCoverageCache,
+                    },
+                  }
+                : {}),
+            }),
         backend: 'foundry',
       };
     }
@@ -3058,6 +3116,11 @@ function initializeLocalServices() {
   });
   initializeConnectionKeys();
   defaultProviderSettings = readProviderSettings(process.env);
+  foundryLocalChat = new FoundryLocalChatProvider({
+    appDataPath: app.getPath('userData'),
+    packaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+  });
   if (smokeMode) {
     foundryLocalSpeech = new FoundryLocalSpeech({
       appDataPath: app.getPath('userData'),
@@ -3518,4 +3581,5 @@ app.on('before-quit', (event) => {
 
 app.on('will-quit', () => {
   void foundryLocalSpeech?.close();
+  foundryLocalChat?.close();
 });

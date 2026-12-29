@@ -9,6 +9,37 @@ import {
 import { createFoundryAdapters } from './foundry';
 
 describe('synthetic cloud connection tests', () => {
+  it('tests Foundry Local through the same keyless Chat Completions route used by operations', async () => {
+    const fetch = vi.fn(async (input, init) => {
+      expect(String(input)).toBe('http://127.0.0.1:54722/v1/chat/completions');
+      expect(new Headers(init?.headers).get('authorization')).toBeNull();
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(body).toMatchObject({
+        model: 'qwen3-vl-8b-instruct',
+        stream: false,
+        max_tokens: 1024,
+      });
+      expect(body).not.toHaveProperty('tools');
+      return new Response(JSON.stringify({
+        model: 'qwen3-vl-8b-instruct-generic-cpu:2',
+        choices: [{
+          finish_reason: 'stop',
+          message: { content: '{"ok":true}' },
+        }],
+      }), { headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof globalThis.fetch;
+
+    await expect(testResponsesConnection({
+      endpoint: 'http://127.0.0.1:54722/v1/chat/completions',
+      deployment: 'qwen3-vl-8b-instruct',
+    }, '', fetch)).resolves.toEqual({
+      ok: true,
+      backend: 'foundry',
+      message: 'Foundry connection works.',
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('uses the API key header and returns no key on failure', async () => {
     const apiKey = 'do-not-return-this-key';
     const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {

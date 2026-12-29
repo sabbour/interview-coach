@@ -79,6 +79,26 @@ describe('connection key storage', () => {
     expect(store.reads).toEqual([]);
   });
 
+  it('allows keyless loopback Foundry endpoints without reading the secret store', async () => {
+    const store = new FakeSecretStore();
+    const keys = new ConnectionKeyManager(store);
+    const endpoint = 'http://127.0.0.1:54722/v1/chat/completions';
+
+    await expect(keys.status({ service: 'foundry', endpoint }))
+      .resolves.toEqual({ configured: true });
+    const captured = await captureInterviewSecrets({
+      ...settings,
+      responsesEndpoint: endpoint,
+      responsesDeployment: 'qwen3-vl-8b-instruct',
+    }, keys);
+    expect(captured.foundry).toMatchObject({
+      endpoint,
+      key: null,
+      deployment: 'qwen3-vl-8b-instruct',
+    });
+    expect(store.reads).toHaveLength(0);
+  });
+
   it('keeps test drafts in memory and captures interview keys for the exact endpoint', async () => {
     const store = new FakeSecretStore();
     const keys = new ConnectionKeyManager(store);

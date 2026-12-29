@@ -11,6 +11,7 @@ import {
   type IModel,
   type StreamingResponse,
 } from 'foundry-local-sdk';
+import type { FoundryLocalChatStatusReply } from './contracts';
 
 export const FOUNDRY_LOCAL_MODEL_ALIAS = 'nemotron-speech-streaming-en-0.6b';
 export const FOUNDRY_LOCAL_SAMPLE_RATE = 16_000;
@@ -51,6 +52,98 @@ const defaultAudioSdk: FoundryLocalAudioSdk = {
 };
 const SAMPLE_RATE = 16_000;
 const FRAME_SAMPLES = 320;
+
+export class FoundryLocalChatProvider {
+  private manager: FoundryLocalManager | null = null;
+  private selectedModel: string | null = null;
+
+  constructor(private readonly options: {
+    appDataPath: string;
+    packaged: boolean;
+    resourcesPath: string;
+    createManager?: (config: Parameters<typeof FoundryLocalManager.create>[0]) => FoundryLocalManager;
+  }) {}
+
+  private getManager() {
+    if (this.manager) return this.manager;
+    const createManager = this.options.createManager ?? createFoundryLocalManager;
+    const dataPath = path.join(this.options.appDataPath, 'foundry-local');
+    this.manager = createManager({
+      appName: 'InterviewCoach',
+      appDataDir: dataPath,
+      modelCacheDir: path.join(dataPath, 'models'),
+      logsDir: path.join(dataPath, 'logs'),
+      libraryPath: resolveFoundryLocalLibraryPath(this.options),
+      useSharedHost: true,
+      disableNonessentialTelemetry: true,
+      logLevel: 'error',
+    });
+    return this.manager;
+  }
+
+  async discover(): Promise<FoundryLocalChatStatusReply> {
+    const manager = this.getManager();
+    const models = await manager.catalog.getModels();
+    const chatModels = models
+      .filter((model) => {
+        const task = model.info.task?.toLowerCase() ?? '';
+        return task.includes('chat') || task === 'coding' || model.capabilities?.toLowerCase().includes('chat');
+      })
+      .map((model) => ({
+        alias: model.alias || model.info.alias,
+        id: model.id,
+        displayName: model.info.displayName || model.info.name || model.alias,
+        cached: model.isCached,
+        supportsToolCalling: model.supportsToolCalling,
+      }))
+      .filter((model, index, all) => model.alias && all.findIndex((other) => other.alias === model.alias) === index)
+      .sort((a, b) => Number(b.cached) - Number(a.cached) || a.displayName.localeCompare(b.displayName));
+    return {
+      endpoint: this.endpoint(manager.urls),
+      models: chatModels,
+      selectedModel: this.selectedModel,
+      serviceRunning: manager.isWebServiceRunning,
+    };
+  }
+
+  async start(modelAlias: string): Promise<FoundryLocalChatStatusReply> {
+    const manager = this.getManager();
+    const model = await manager.catalog.getModel(modelAlias);
+    if (!model.isCached) {
+      throw new TypeError('The selected Foundry Local model is not downloaded in this app cache.');
+    }
+    if (!await model.isLoaded()) await model.load();
+    if (!manager.isWebServiceRunning) manager.startWebService();
+    this.selectedModel = model.alias || modelAlias;
+    const endpoint = this.endpoint(manager.urls);
+    if (!endpoint) throw new TypeError('Foundry Local did not expose a loopback endpoint.');
+    return { ...(await this.discover()), endpoint, selectedModel: this.selectedModel, serviceRunning: true };
+  }
+
+  close() {
+    if (!this.manager) return;
+    if (this.manager.isWebServiceRunning) this.manager.stopWebService();
+    this.manager.dispose();
+    this.manager = null;
+    this.selectedModel = null;
+  }
+
+  private endpoint(urls: readonly string[]) {
+    for (const candidate of urls) {
+      try {
+        const url = new URL(candidate);
+        if (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost' && url.hostname !== '[::1]') continue;
+        url.pathname = '/v1/chat/completions';
+        url.search = '';
+        url.hash = '';
+        return url.href;
+      } catch {
+        // Ignore non-URL values exposed by native discovery.
+      }
+    }
+    return '';
+  }
+}
 
 export function resolveFoundryLocalLibraryPath(options: {
   packaged: boolean;

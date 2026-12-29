@@ -333,6 +333,17 @@ export type ProviderSettings = {
   speechCoachVoice: string;
 };
 
+export function isLoopbackFoundryEndpoint(endpoint: string) {
+  try {
+    const url = new URL(endpoint);
+    const host = url.hostname.toLowerCase().replace(/\.$/, '');
+    return (url.protocol === 'http:' || url.protocol === 'https:')
+      && (host === 'localhost' || host === '127.0.0.1' || host === '[::1]');
+  } catch {
+    return false;
+  }
+}
+
 export function migrateDecisionEnabledDefault(settings: ProviderSettings, hasSavedKey: boolean): ProviderSettings {
   if (!hasSavedKey || !settings.decisionEndpoint.trim()
     || settings.decisionCoverageEnabled || settings.decisionEnabledDefaultV2) return settings;
@@ -381,6 +392,19 @@ export type FoundryLocalTestReply = {
   ok: true;
   transcript: string;
   finalSegments: number;
+};
+export type FoundryLocalChatModel = {
+  alias: string;
+  id: string;
+  displayName: string;
+  cached: boolean;
+  supportsToolCalling: boolean | null;
+};
+export type FoundryLocalChatStatusReply = {
+  endpoint: string;
+  models: readonly FoundryLocalChatModel[];
+  selectedModel: string | null;
+  serviceRunning: boolean;
 };
 export type SpeechCaptureSegment = { sequence: number; text: string };
 export type SpeechCaptureFinished = {
@@ -487,6 +511,8 @@ export type InterviewCoachAPI = {
     cancelDownload: () => Promise<FoundryLocalModelStatusReply>;
     retry: () => Promise<FoundryLocalModelStatusReply>;
     testTranscription: () => Promise<FoundryLocalTestReply>;
+    chatModels: () => Promise<FoundryLocalChatStatusReply>;
+    startChatModel: (modelAlias: string) => Promise<FoundryLocalChatStatusReply>;
   };
   connections: {
     defaults: () => Promise<ProviderSettings>;

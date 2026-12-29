@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import path from 'node:path';
 import type { AudioSession, IModel, Item, ItemQueue, Request } from 'foundry-local-sdk';
 import {
+  FoundryLocalChatProvider,
   createFoundryLocalRecognitionStream,
   FOUNDRY_LOCAL_MODEL_ALIAS,
   FOUNDRY_LOCAL_SAMPLE_PHRASE,
@@ -60,6 +61,59 @@ async function waitForState(service: FoundryLocalSpeech, state: string) {
 }
 
 describe('Foundry Local model lifecycle', () => {
+  it('discovers cached chat models and derives the Chat Completions endpoint', async () => {
+    const load = vi.fn(async () => {});
+    const model = {
+      id: 'qwen3-vl-8b-instruct-generic-cpu:2',
+      alias: 'qwen3-vl-8b-instruct',
+      info: {
+        alias: 'qwen3-vl-8b-instruct',
+        name: 'qwen3-vl-8b-instruct',
+        displayName: 'Qwen3 VL 8B Instruct',
+        task: 'chat-completion',
+      },
+      isCached: true,
+      supportsToolCalling: false,
+      isLoaded: vi.fn(async () => false),
+      load,
+    };
+    const manager = {
+      catalog: {
+        getModels: vi.fn(async () => [model]),
+        getModel: vi.fn(async () => model),
+      },
+      urls: ['http://127.0.0.1:54722/v1'],
+      isWebServiceRunning: false,
+      startWebService: vi.fn(() => {
+        manager.isWebServiceRunning = true;
+      }),
+      stopWebService: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const provider = new FoundryLocalChatProvider({
+      appDataPath: 'C:\\fixture',
+      packaged: false,
+      resourcesPath: 'C:\\resources',
+      createManager: () => manager as never,
+    });
+
+    const discovered = await provider.discover();
+    expect(discovered.models).toEqual([{
+      alias: 'qwen3-vl-8b-instruct',
+      id: 'qwen3-vl-8b-instruct-generic-cpu:2',
+      displayName: 'Qwen3 VL 8B Instruct',
+      cached: true,
+      supportsToolCalling: false,
+    }]);
+    await expect(provider.start('qwen3-vl-8b-instruct')).resolves.toMatchObject({
+      endpoint: 'http://127.0.0.1:54722/v1/chat/completions',
+      selectedModel: 'qwen3-vl-8b-instruct',
+      serviceRunning: true,
+    });
+    expect(load).toHaveBeenCalledOnce();
+    expect(manager.startWebService).toHaveBeenCalledOnce();
+  });
+
   it('bundles the spoken test as 16 kHz mono 16-bit PCM', async () => {
     const pcm = await readPcm16Wav(path.resolve('public', 'audio', 'transcription-test.wav'));
     expect(pcm.byteLength).toBeGreaterThan(10_000);
