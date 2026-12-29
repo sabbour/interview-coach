@@ -3037,7 +3037,8 @@ button:disabled {
   font-size: 14px;
 }
 
-.connection-row input {
+.connection-row input,
+.connection-row select {
   width: 100%;
   min-height: 42px;
   padding: 9px 11px;
@@ -3047,7 +3048,8 @@ button:disabled {
   background: var(--field);
 }
 
-.connection-row input:focus-visible {
+.connection-row input:focus-visible,
+.connection-row select:focus-visible {
   outline: 3px solid var(--focus);
   outline-offset: 3px;
 }

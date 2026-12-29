@@ -76,7 +76,7 @@ import {
   type ProviderSettings,
   type SpeechSettings,
 } from './contracts';
-import { createDecisionCoverageCache } from './decision-coverage';
+import { createDecisionCoverageCache, createDecisionCoverageClient, type DecisionConnection } from './decision-coverage';
 import { openDiagnosticLogsFolder } from './diagnostic-folder';
 import {
   captureInterviewSecrets,
@@ -288,10 +288,22 @@ let speechCaptureManager: SpeechCaptureManager;
 let foundryLocalSpeech: FoundryLocalSpeech | FoundryLocalSpeechClient;
 let foundryLocalChat: FoundryLocalChatProvider;
 
+function localDecisionConnection(model: string): DecisionConnection {
+  return { endpoint: '', model, apiKey: '',
+    decide: (request, signal) => foundryLocalChat.decide(model, request, signal) };
+}
+
+function decisionConnection(settings: ActiveConnectionSecrets['decision'] | undefined): DecisionConnection | undefined {
+  if (!settings?.coverageEnabled || !settings.deployment) return undefined;
+  const model = settings.deployment;
+  if (settings.local) return localDecisionConnection(model);
+  if (settings.key && settings.endpoint) return { endpoint: settings.endpoint, model, apiKey: settings.key };
+}
+
 function localFoundryAdapters(
   options: LocalFoundryAdapterOptions & Parameters<typeof createFoundryAdapters>[0],
 ) {
-  if (copilotSdkRuntime && foundryLocalChat.toolCallingSupport(options.deployment) === true) {
+  if (copilotSdkRuntime && foundryLocalChat.toolCallingSupport(options.deployment, options.endpoint) === true) {
     return copilotSdkRuntime.createLocalFoundryAdapters({
       ...options,
       onToolCallingUnavailable: () => {
@@ -1177,15 +1189,13 @@ function registerIpcHandlers() {
       };
       return replyWithValidActivities(reply, (value) => assertCoverageReply(value, request), 'coverage');
     }
-    if (connection?.coverageEnabled && connection.key && connection.endpoint && connection.deployment) {
-      const decisionKey = connection.key;
+    const decision = decisionConnection(connection);
+    if (decision) {
       try {
         const result = await runDeciderActivity(activities, () =>
           decisionCoverageCache.classify({
             scopeId: request.interviewId,
-            endpoint: connection.endpoint,
-            model: connection.deployment,
-            apiKey: decisionKey,
+            ...decision,
             question: validated.turn.question.text,
             answer: validated.turn.committedAnswer.text,
             anchors: validated.anchors,
@@ -1401,26 +1411,30 @@ function registerIpcHandlers() {
     return reply;
   });
 
-  ipcMain.handle('foundryLocal.chatModels', async (event, request: unknown) => {
-    requireTrustedFrame(event);
-    assertAgentStatusRequest(request);
-    return foundryLocalChat.discover();
-  });
-
-  ipcMain.handle('foundryLocal.startChatModel', async (event, modelAlias: unknown) => {
-    requireTrustedFrame(event);
-    if (typeof modelAlias !== 'string' || modelAlias.length === 0 || modelAlias.length > 128) {
+  const localModelKind = (value: unknown) => {
+    if (value === undefined || value === 'chat') return 'chat';
+    if (value === 'decision') return 'decision';
+    throw new TypeError('Invalid Foundry Local model type.');
+  };
+  const localModelId = (value: unknown) => {
+    if (typeof value !== 'string' || value.length === 0 || value.length > 128 || /[\u0000-\u001f\u007f]/.test(value)) {
       throw new TypeError('Invalid Foundry Local model.');
     }
-    return foundryLocalChat.start(modelAlias);
+    return value;
+  };
+  ipcMain.handle('foundryLocal.chatModels', async (event, kind: unknown) => {
+    requireTrustedFrame(event);
+    return foundryLocalChat.discover(localModelKind(kind));
   });
 
-  ipcMain.handle('foundryLocal.downloadChatModel', async (event, modelId: unknown) => {
+  ipcMain.handle('foundryLocal.startChatModel', async (event, modelId: unknown, kind: unknown) => {
     requireTrustedFrame(event);
-    if (typeof modelId !== 'string' || modelId.length === 0 || modelId.length > 128) {
-      throw new TypeError('Invalid Foundry Local model.');
-    }
-    return foundryLocalChat.download(modelId);
+    return foundryLocalChat.start(localModelId(modelId), localModelKind(kind));
+  });
+
+  ipcMain.handle('foundryLocal.downloadChatModel', async (event, modelId: unknown, kind: unknown) => {
+    requireTrustedFrame(event);
+    return foundryLocalChat.download(localModelId(modelId), localModelKind(kind));
   });
 
   ipcMain.handle('foundryLocal.cancelChatModelDownload', async (event) => {
@@ -1428,12 +1442,23 @@ function registerIpcHandlers() {
     return foundryLocalChat.cancelDownload();
   });
 
-  ipcMain.handle('foundryLocal.retryChatModelDownload', async (event, modelId: unknown) => {
+  ipcMain.handle('foundryLocal.retryChatModelDownload', async (event, modelId: unknown, kind: unknown) => {
     requireTrustedFrame(event);
-    if (typeof modelId !== 'string' || modelId.length === 0 || modelId.length > 128) {
-      throw new TypeError('Invalid Foundry Local model.');
+    return foundryLocalChat.retryDownload(localModelId(modelId), localModelKind(kind));
+  });
+
+  ipcMain.handle('foundryLocal.testDecisionModel', async (event, modelId: unknown) => {
+    requireTrustedFrame(event);
+    const model = localModelId(modelId);
+    try {
+      await createDecisionCoverageClient(localDecisionConnection(model)).classify('I measured a ten percent reduction in wait time.', [{
+        id: 'impact', label: 'Impact', coveredWhen: 'The answer gives a measured outcome.',
+        partialWhen: 'The answer gives an outcome without a measurement.',
+      }]);
+      return { ok: true, backend: 'decision', message: 'The local Decision model works.' };
+    } catch (error) {
+      return connectionFailureReply('decision', error);
     }
-    return foundryLocalChat.retryDownload(modelId);
   });
 
   ipcMain.handle('foundryLocal.testTranscription', async (event, request: unknown) => {
@@ -3109,7 +3134,7 @@ async function initializeAgentRuntime() {
     const settings = request.providerSettings;
     if (!smokeMode && !request.sample && settings.responsesEndpoint && settings.responsesDeployment && copilotSdkRuntime) {
       const captured = activeConnectionSecrets.get(request.interviewId)?.foundry;
-      const decision = activeConnectionSecrets.get(request.interviewId)?.decision;
+      const decision = decisionConnection(activeConnectionSecrets.get(request.interviewId)?.decision);
       return {
         adapters: isLoopbackFoundryEndpoint(settings.responsesEndpoint)
           ? localFoundryAdapters({
@@ -3126,13 +3151,11 @@ async function initializeAgentRuntime() {
                 role: request.publicContext.role,
                 interviewType: request.interviewType,
               },
-              ...(decision?.coverageEnabled && decision.key && decision.endpoint && decision.deployment
+              ...(decision
                 ? {
                     decider: {
                       scopeId: request.interviewId,
-                      endpoint: decision.endpoint,
-                      model: decision.deployment,
-                      apiKey: decision.key,
+                      ...decision,
                       cache: decisionCoverageCache,
                     },
                   }
@@ -3151,13 +3174,11 @@ async function initializeAgentRuntime() {
                 role: request.publicContext.role,
                 interviewType: request.interviewType,
               },
-              ...(decision?.coverageEnabled && decision.key && decision.endpoint && decision.deployment
+              ...(decision
                 ? {
                     decider: {
                       scopeId: request.interviewId,
-                      endpoint: decision.endpoint,
-                      model: decision.deployment,
-                      apiKey: decision.key,
+                      ...decision,
                       cache: decisionCoverageCache,
                     },
                   }
@@ -3170,12 +3191,10 @@ async function initializeAgentRuntime() {
   }, backend, (request) => {
     if (smokeMode || request.sample) return undefined;
     const secrets = activeConnectionSecrets.get(request.interviewId);
-    const decision = secrets?.decision;
-    if (!decision?.coverageEnabled || !decision.key || !decision.deployment) return undefined;
+    const decision = decisionConnection(secrets?.decision);
+    if (!decision) return undefined;
     return {
-      endpoint: decision.endpoint,
-      model: decision.deployment,
-      apiKey: decision.key,
+      ...decision,
       redact: [secrets?.foundry?.key, secrets?.speech?.key].filter((key): key is string => Boolean(key)),
     };
   });

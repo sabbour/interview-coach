@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_PROVIDER_SETTINGS } from './preferences';
-import { isFoundryReady } from './provider-readiness';
+import { activeModelConnection, isFoundryReady } from './provider-readiness';
 
 describe('Foundry readiness', () => {
   const settings = {
@@ -35,5 +35,27 @@ describe('Foundry readiness', () => {
       endpoint: localSettings.responsesEndpoint,
       configured: false,
     })).toBe(true);
+  });
+
+  it('routes only the selected provider and waits for a managed model to start', () => {
+    const local = {
+      ...settings,
+      modelProvider: 'local' as const,
+      localManaged: true as const,
+      localEndpoint: 'http://127.0.0.1:1111/v1',
+      localDeployment: 'model-generic-npu:1',
+    };
+    const savedKey = { endpoint: settings.responsesEndpoint, configured: true };
+    const newEndpoint = 'http://127.0.0.1:2222/v1';
+    expect(isFoundryReady(local, savedKey)).toBe(false);
+    expect(isFoundryReady(local, savedKey, newEndpoint)).toBe(true);
+    expect(activeModelConnection(local, newEndpoint)).toEqual({
+      provider: 'local', endpoint: newEndpoint, deployment: local.localDeployment,
+    });
+    const azure = { ...local, modelProvider: 'azure' as const };
+    expect(activeModelConnection(azure, newEndpoint)).toEqual({
+      provider: 'azure', endpoint: settings.responsesEndpoint, deployment: settings.responsesDeployment,
+    });
+    expect(isFoundryReady(azure, { ...savedKey, configured: false }, newEndpoint)).toBe(false);
   });
 });

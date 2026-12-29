@@ -322,6 +322,12 @@ export type SpeechCaptureStatusReply = {
 export type ProviderSettings = {
   responsesEndpoint: string;
   responsesDeployment: string;
+  modelProvider?: 'azure' | 'local';
+  localEndpoint?: string;
+  localDeployment?: string;
+  localManaged?: true;
+  decisionProvider?: 'azure' | 'local';
+  localDecisionModel?: string;
   decisionEndpoint: string;
   decisionDeployment: string;
   decisionCoverageEnabled: boolean;
@@ -397,9 +403,13 @@ export type FoundryLocalChatModel = {
   alias: string;
   id: string;
   displayName: string;
+  device: 'CPU' | 'GPU' | 'NPU' | null;
+  defaultVariant: boolean;
+  runtimeSetupRequired: boolean;
   cached: boolean;
   supportsToolCalling: boolean | null;
 };
+export type FoundryLocalModelKind = 'chat' | 'decision';
 export type FoundryLocalChatDownloadStatus = {
   modelId: string;
   state: 'downloading' | 'completed' | 'cancelled' | 'error';
@@ -518,11 +528,12 @@ export type InterviewCoachAPI = {
     cancelDownload: () => Promise<FoundryLocalModelStatusReply>;
     retry: () => Promise<FoundryLocalModelStatusReply>;
     testTranscription: () => Promise<FoundryLocalTestReply>;
-    chatModels: () => Promise<FoundryLocalChatStatusReply>;
-    startChatModel: (modelId: string) => Promise<FoundryLocalChatStatusReply>;
-    downloadChatModel: (modelId: string) => Promise<FoundryLocalChatStatusReply>;
+    chatModels: (kind?: FoundryLocalModelKind) => Promise<FoundryLocalChatStatusReply>;
+    startChatModel: (modelId: string, kind?: FoundryLocalModelKind) => Promise<FoundryLocalChatStatusReply>;
+    downloadChatModel: (modelId: string, kind?: FoundryLocalModelKind) => Promise<FoundryLocalChatStatusReply>;
     cancelChatModelDownload: () => Promise<FoundryLocalChatStatusReply>;
-    retryChatModelDownload: (modelId: string) => Promise<FoundryLocalChatStatusReply>;
+    retryChatModelDownload: (modelId: string, kind?: FoundryLocalModelKind) => Promise<FoundryLocalChatStatusReply>;
+    testDecisionModel: (modelId: string) => Promise<ConnectionTestReply>;
   };
   connections: {
     defaults: () => Promise<ProviderSettings>;
@@ -799,9 +810,15 @@ function isProviderSettings(value: unknown): value is ProviderSettings {
       'responsesEndpoint', 'responsesDeployment', 'decisionEndpoint', 'decisionDeployment',
       'decisionCoverageEnabled',
       'speechEndpoint', 'speechRegion', 'speechLocale', 'speechVoice', 'speechCoachVoice',
-    ], ['decisionEnabledDefaultV2'])
+    ], ['decisionEnabledDefaultV2', 'modelProvider', 'localEndpoint', 'localDeployment', 'localManaged', 'decisionProvider', 'localDecisionModel'])
     && validEndpointField(value.responsesEndpoint)
     && string(value.responsesDeployment, 0, 128)
+    && (value.modelProvider === undefined || value.modelProvider === 'azure' || value.modelProvider === 'local')
+    && (value.localEndpoint === undefined || validEndpointField(value.localEndpoint))
+    && (value.localDeployment === undefined || string(value.localDeployment, 0, 128))
+    && (value.localManaged === undefined || value.localManaged === true)
+    && (value.decisionProvider === undefined || value.decisionProvider === 'azure' || value.decisionProvider === 'local')
+    && (value.localDecisionModel === undefined || string(value.localDecisionModel, 0, 128))
     && validEndpointField(value.decisionEndpoint)
     && string(value.decisionDeployment, 0, 128)
     && typeof value.decisionCoverageEnabled === 'boolean'

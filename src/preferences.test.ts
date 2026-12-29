@@ -114,6 +114,29 @@ describe('browser preferences', () => {
     expect(settings.speechCoachVoice).toBe('en-US-Sage:MAI-Voice-2-Preview');
   });
 
+  it('migrates a local variant and keeps both providers when the selection changes', () => {
+    const storage = memoryStorage();
+    storage.setItem('interview-coach-provider-settings', JSON.stringify({
+      responsesEndpoint: 'http://127.0.0.1:54722/v1',
+      responsesDeployment: 'qwen-generic-gpu:2',
+    }));
+    const local = loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage);
+    expect(local).toMatchObject({
+      modelProvider: 'local', localManaged: true, localDeployment: 'qwen-generic-gpu:2',
+      responsesEndpoint: '', responsesDeployment: '',
+    });
+    const azure = {
+      ...local, modelProvider: 'azure' as const,
+      responsesEndpoint: 'https://resource.example.com/', responsesDeployment: 'azure-model',
+    };
+    saveProviderSettings(azure, storage);
+    expect(loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage)).toEqual(azure);
+    const switchedBack = { ...azure, modelProvider: 'local' as const };
+    saveProviderSettings(switchedBack, storage);
+    expect(loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage)).toEqual(switchedBack);
+    assertProviderSettings(switchedBack);
+  });
+
   it('defaults new and missing Decision preferences to On', () => {
     const storage = memoryStorage();
     expect(loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage).decisionCoverageEnabled).toBe(true);

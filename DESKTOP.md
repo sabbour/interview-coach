@@ -136,9 +136,13 @@ The app uses API keys for hosted Foundry Responses, Decision SystemOne, and MAI 
 
 The Responses client accepts a Foundry resource origin, project endpoint, `/openai/v1` base, or full `/openai/v1/responses` URL. The OpenAI SDK sends the saved key as a bearer credential. The app stores one canonical key identity. If an older endpoint duplicated `/openai/v1`, save the Foundry key again for the corrected URL.
 
-A tailored desktop interview requires a Foundry endpoint and model. A hosted endpoint also requires a saved key. A loopback endpoint does not require a key. The setup screen points to Settings until the provider is ready. **Try a sample interview** uses the local fixture path and does not require a cloud connection.
+A tailored desktop interview uses the selected **Model provider** in **Settings**. **Azure Foundry** requires an endpoint, deployment, and saved API key. **Foundry Local** runs on this PC and requires no key. Switching providers keeps both sets of settings. **Try a sample interview** does not require either provider.
 
-Foundry Local has two settings paths. **Discover local models** uses the installed Foundry Local SDK to list cached chat models, load one, start its web service, and fill the endpoint and model fields. You can enter a manual loopback `/v1/chat/completions` endpoint when the model service runs outside the app. Both local paths use plain Chat Completions. The app validates model JSON locally and does not use provider tool calls or web research tools in this mode.
+**Discover local models** uses the bundled Foundry Local SDK. The list shows the default CPU, GPU, or NPU target for each chat model. Select **Show all variants** to see other compatible targets. **Tool-ready only** hides variants that do not report tool support. Download a variant, then select **Use this model**. The app installs the required runtime and starts the model. If you run your own local service, use **Manual loopback connection**. Manual connections use plain chat.
+
+The model picker uses the standard Foundry cache. If Interview Coach already has chat models in its own cache, it continues to use that cache. When a compatible variant is in the cache, Foundry prefers it as the default target.
+
+Select **Decision provider** independently of the chat provider. **Azure Foundry** keeps the SystemOne endpoint, deployment, and saved key. **Foundry Local** runs compatible SystemOne models, such as KEV, through the native Decision session. Use **Test** to run a synthetic decision.
 
 Activity traces show live Setup, Call, Ask Coach, and Review steps. They show status, bundled skill names, counts, and fixed error codes. Browser sample sessions show local question selection, answer scoring, and review steps.
 

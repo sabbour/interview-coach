@@ -8,7 +8,6 @@ import {
   FoundryLocalChatPicker,
   localChatCapabilityLabel,
   localChatModelsForToolMode,
-  localChatVariantLabel,
   SettingsPanel,
 } from './SettingsPanel';
 import { DEFAULT_SETTINGS } from './attempts';
@@ -42,6 +41,10 @@ describe('SettingsPanel', () => {
       speechPreviewMessage: {},
       onSettingsChange: noOp,
       onProviderSettingsChange: noOp,
+      onUseLocalChatModel: noOp,
+      onUseLocalDecisionModel: noOp,
+      localConnectionReady: false,
+      localRestoreError: '',
       onPreview: noOp,
       onDownloadModel: noOp,
       onCancelModelDownload: noOp,
@@ -86,19 +89,42 @@ describe('SettingsPanel', () => {
     expect(markup).toContain('foundry-setup-errors.jsonl');
   });
 
-  it('filters local models by explicit tool capability without treating unknown as supported', () => {
-    const models = [
-      { alias: 'ready', id: 'ready-cpu:1', displayName: 'Ready', cached: true, supportsToolCalling: true },
-      { alias: 'plain', id: 'plain-cpu:1', displayName: 'Plain', cached: true, supportsToolCalling: false },
-      { alias: 'unknown', id: 'unknown-cpu:1', displayName: 'Unknown', cached: true, supportsToolCalling: null },
-    ] as const;
+  it('shows only the selected model provider and keeps the separate Azure connections', () => {
+    const base = props();
+    const settings = {
+      ...base.providerSettings,
+      responsesEndpoint: 'https://resource.example.com/',
+      responsesDeployment: 'azure-model',
+      localEndpoint: 'http://localhost:5272/v1',
+      localDeployment: 'local-model',
+    };
+    const provider = (modelProvider: 'azure' | 'local') => {
+      const markup = renderToStaticMarkup(<SettingsPanel {...base} desktopApp
+        providerSettings={{ ...settings, modelProvider }} />);
+      expect(markup).toContain('Decision-1');
+      const start = markup.indexOf('<section class="settings-section" aria-labelledby="model-provider-title"');
+      expect(start).toBeGreaterThan(-1);
+      return markup.slice(start, markup.indexOf('</section>', start));
+    };
+    expect(provider('azure')).toContain('type="password"');
+    expect(provider('azure')).toContain('azure-model');
+    expect(provider('azure')).not.toContain('local-model');
+    expect(provider('local')).toContain('Discover local models');
+    expect(provider('local')).toContain('local-model');
+    expect(provider('local')).not.toContain('type="password"');
+    expect(provider('local')).not.toContain('azure-model');
+  });
 
-    expect(localChatModelsForToolMode(models, true).map(({ id }) => id)).toEqual(['ready-cpu:1']);
+  it('filters local models by explicit tool capability without treating unknown as supported', () => {
+    const models = [true, false, null].map((supportsToolCalling, index) => ({
+      alias: 'same-model', id: `variant:${index}`, displayName: 'Same model',
+      cached: false, device: 'CPU' as const, defaultVariant: index === 0, runtimeSetupRequired: false, supportsToolCalling,
+    }));
+
+    expect(localChatModelsForToolMode(models, true).map(({ id }) => id)).toEqual(['variant:0']);
     expect(localChatModelsForToolMode(models, false)).toHaveLength(3);
     expect(localChatCapabilityLabel(null)).toBe('Tool support unknown');
     expect(localChatCapabilityLabel(false)).toBe('Plain chat');
-    expect(localChatVariantLabel('model-generic-cpu:2')).toBe('CPU variant');
-    expect(localChatVariantLabel('model-gpu:2')).toBe('GPU variant');
   });
 
   it('shows local model download and tool states in the Settings picker', () => {
@@ -107,21 +133,24 @@ describe('SettingsPanel', () => {
         endpoint: 'http://127.0.0.1:54321/v1',
         models: [{
           alias: 'ready',
-          id: 'ready-generic-cpu:2',
-          displayName: 'Ready CPU',
+          id: 'ready-opaque:2',
+          displayName: 'Ready GPU',
+          device: 'GPU',
+          defaultVariant: true,
+          runtimeSetupRequired: true,
           cached: false,
           supportsToolCalling: true,
         }],
         selectedModel: null,
         serviceRunning: false,
         download: {
-          modelId: 'ready-generic-cpu:2',
+          modelId: 'ready-opaque:2',
           state: 'downloading',
           progress: 45,
           message: 'Downloading the model.',
         },
       }}
-      selectedModel="ready-generic-cpu:2"
+      selectedModel="ready-opaque:2"
       toolsOnly
       busy={false}
       message=""
@@ -136,7 +165,28 @@ describe('SettingsPanel', () => {
 
     expect(markup).toContain('Tools ready');
     expect(markup).toContain('Downloading model');
-    expect(markup).toContain('ready-generic-cpu:2');
+    expect(markup).toContain('ready-opaque:2');
+    expect(markup).toContain('GPU variant');
+    expect(markup).toContain('installs the runtime');
     expect(markup).toContain('Cancel download');
+  });
+
+  it('switches Decision independently of the chat connection controls', () => {
+    const base = props();
+    const markup = renderToStaticMarkup(<SettingsPanel {...base} desktopApp providerSettings={{
+      ...base.providerSettings,
+      modelProvider: 'azure',
+      responsesDeployment: 'azure-chat',
+      decisionProvider: 'local',
+      decisionDeployment: 'azure-decision',
+      localDecisionModel: 'kev-0.8b-generic-gpu:2',
+    }} />);
+    const start = markup.indexOf('<section class="settings-section" aria-labelledby="decision-provider-title"');
+    expect(start).toBeGreaterThan(-1);
+    const decision = markup.slice(start, markup.indexOf('</section>', start));
+    expect(markup).toContain('azure-chat');
+    expect(decision).toContain('kev-0.8b-generic-gpu:2');
+    expect(decision).not.toContain('azure-decision');
+    expect(decision).not.toContain('type="password"');
   });
 });

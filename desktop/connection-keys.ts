@@ -35,6 +35,7 @@ export type ActiveConnectionSecrets = {
   decision: (ResolvedConnectionKey & {
     deployment: string;
     coverageEnabled: boolean;
+    local?: true;
   }) | null;
   speech: (ResolvedConnectionKey & { settings: SpeechSettings; coachVoice: string }) | null;
 };
@@ -168,7 +169,15 @@ export async function captureInterviewSecrets(
   }
 
   let decision: ActiveConnectionSecrets['decision'] = null;
-  if (settings.decisionEndpoint.trim()) {
+  if (settings.decisionProvider === 'local') {
+    if (settings.localDecisionModel?.trim()) {
+      decision = {
+        service: 'decision', endpoint: '', target: '', key: null, local: true,
+        deployment: settings.localDecisionModel.trim(),
+        coverageEnabled: settings.decisionCoverageEnabled,
+      };
+    }
+  } else if (settings.decisionEndpoint.trim()) {
     try {
       const resolved = await keys.resolve('decision', settings.decisionEndpoint);
       decision = {

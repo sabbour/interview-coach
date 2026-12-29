@@ -1,5 +1,5 @@
 import { DEFAULT_SETTINGS, normalizeInterviewSettings, type InterviewSettings } from './attempts';
-import type { ProviderSettings } from '../desktop/contracts';
+import { isLoopbackFoundryEndpoint, type ProviderSettings } from '../desktop/contracts';
 
 type LocalStore = Pick<Storage, 'getItem' | 'setItem'>;
 
@@ -27,9 +27,29 @@ export function normalizeProviderSettings(
 ): ProviderSettings {
   if (!value || typeof value !== 'object') return { ...defaults };
   const saved = value as Partial<ProviderSettings>;
+  const legacyLocal = saved.modelProvider === undefined
+    && typeof saved.responsesEndpoint === 'string'
+    && isLoopbackFoundryEndpoint(saved.responsesEndpoint);
+  const provider = saved.modelProvider === 'local' || legacyLocal ? 'local'
+    : saved.modelProvider === 'azure'
+      || (defaults.modelProvider === 'local' && typeof saved.responsesEndpoint === 'string') ? 'azure' : defaults.modelProvider;
+  const localEndpoint = legacyLocal ? saved.responsesEndpoint : saved.localEndpoint ?? defaults.localEndpoint;
+  const localDeployment = legacyLocal ? saved.responsesDeployment : saved.localDeployment ?? defaults.localDeployment;
+  // Older versions stored SDK selections as a loopback /v1 URL and a full variant ID.
+  const legacyManaged = legacyLocal && /\/v1\/?$/.test(localEndpoint ?? '')
+    && /-(?:cpu|gpu|npu):\d+$/i.test(localDeployment ?? '');
   return {
-    responsesEndpoint: typeof saved.responsesEndpoint === 'string' ? saved.responsesEndpoint.slice(0, 500) : defaults.responsesEndpoint,
-    responsesDeployment: typeof saved.responsesDeployment === 'string' ? saved.responsesDeployment.slice(0, 128) : defaults.responsesDeployment,
+    ...(provider ? { modelProvider: provider } : {}),
+    ...(typeof localEndpoint === 'string' && !legacyManaged ? { localEndpoint: localEndpoint.slice(0, 500) } : {}),
+    ...(typeof localDeployment === 'string' ? { localDeployment: localDeployment.slice(0, 128) } : {}),
+    ...(saved.localManaged === true || legacyManaged
+      || (defaults.localManaged && saved.localDeployment === undefined && !legacyLocal) ? { localManaged: true } : {}),
+    ...(saved.decisionProvider === 'local' || saved.decisionProvider === 'azure' ? { decisionProvider: saved.decisionProvider } : {}),
+    ...(typeof saved.localDecisionModel === 'string' ? { localDecisionModel: saved.localDecisionModel.slice(0, 128) } : {}),
+    responsesEndpoint: !legacyLocal && typeof saved.responsesEndpoint === 'string'
+      ? saved.responsesEndpoint.slice(0, 500) : defaults.responsesEndpoint,
+    responsesDeployment: !legacyLocal && typeof saved.responsesDeployment === 'string'
+      ? saved.responsesDeployment.slice(0, 128) : defaults.responsesDeployment,
     decisionEndpoint: typeof saved.decisionEndpoint === 'string' ? saved.decisionEndpoint.slice(0, 500) : defaults.decisionEndpoint,
     decisionDeployment: typeof saved.decisionDeployment === 'string' ? saved.decisionDeployment.slice(0, 128) : defaults.decisionDeployment,
     decisionCoverageEnabled: typeof saved.decisionCoverageEnabled === 'boolean'
@@ -52,11 +72,12 @@ export function normalizeProviderSettings(
 }
 
 export function loadProviderSettings(defaults: ProviderSettings = DEFAULT_PROVIDER_SETTINGS, storage?: LocalStore): ProviderSettings {
+  const normalizedDefaults = normalizeProviderSettings(defaults);
   try {
     const saved: unknown = JSON.parse((storage ?? globalThis.localStorage).getItem(PROVIDER_SETTINGS_KEY) ?? 'null');
-    return normalizeProviderSettings(saved, defaults);
+    return normalizeProviderSettings(saved, normalizedDefaults);
   } catch {
-    return { ...defaults };
+    return normalizedDefaults;
   }
 }
 

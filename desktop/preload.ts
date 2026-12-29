@@ -423,24 +423,32 @@ const api: InterviewCoachAPI = {
       assertFoundryLocalTestReply(reply);
       return reply;
     },
-    chatModels: () => ipcRenderer.invoke('foundryLocal.chatModels') as Promise<
+    chatModels: (kind) => ipcRenderer.invoke('foundryLocal.chatModels', kind) as Promise<
       import('./contracts').FoundryLocalChatStatusReply
     >,
-    startChatModel: (modelAlias) => ipcRenderer.invoke(
+    startChatModel: (modelAlias, kind) => ipcRenderer.invoke(
       'foundryLocal.startChatModel',
       modelAlias,
+      kind,
     ) as Promise<import('./contracts').FoundryLocalChatStatusReply>,
-    downloadChatModel: (modelId) => ipcRenderer.invoke(
+    downloadChatModel: (modelId, kind) => ipcRenderer.invoke(
       'foundryLocal.downloadChatModel',
       modelId,
+      kind,
     ) as Promise<import('./contracts').FoundryLocalChatStatusReply>,
     cancelChatModelDownload: () => ipcRenderer.invoke(
       'foundryLocal.cancelChatModelDownload',
     ) as Promise<import('./contracts').FoundryLocalChatStatusReply>,
-    retryChatModelDownload: (modelId) => ipcRenderer.invoke(
+    retryChatModelDownload: (modelId, kind) => ipcRenderer.invoke(
       'foundryLocal.retryChatModelDownload',
       modelId,
+      kind,
     ) as Promise<import('./contracts').FoundryLocalChatStatusReply>,
+    testDecisionModel: async (modelId) => {
+      const reply: unknown = await ipcRenderer.invoke('foundryLocal.testDecisionModel', modelId);
+      assertConnectionTestReply(reply);
+      return reply;
+    },
   },
   connections: {
     defaults: async () => {

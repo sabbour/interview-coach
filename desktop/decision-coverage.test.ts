@@ -51,6 +51,21 @@ describe('Decision coverage', () => {
     expect(JSON.stringify(payload)).not.toContain('raw draft');
   });
 
+  it('uses native SystemOne coverage without a cloud endpoint or key', async () => {
+    const model = 'kev-0.8b-generic-cpu:2';
+    const decide = vi.fn(async () => ({
+      model, answers: { criterion_0: covered('missing'), criterion_1: covered('covered') },
+      usage: { billing_units: 0 },
+    }));
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    await expect(createDecisionCoverageCache().classify({
+      scopeId: 'local-interview', endpoint: '', apiKey: '', model, decide, fetch,
+      question: 'What did you achieve?', answer: 'Wait time decreased 10%.', anchors,
+    })).resolves.toMatchObject({ model, coveredAnchorIds: ['result'] });
+    expect(decide).toHaveBeenCalledWith(buildCoveragePayload(model, 'Wait time decreased 10%.', anchors), expect.any(AbortSignal));
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   describe('Decision quality checks', () => {
     const input = {
       role: 'Product manager',

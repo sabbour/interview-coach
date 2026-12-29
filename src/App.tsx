@@ -83,7 +83,7 @@ import { WindowControls } from './WindowControls';
 import { ResearchBrowserPanel } from './research-browser';
 import { InterviewExportActions } from './InterviewExportActions';
 import type { ResearchBrowserStatus } from '../desktop/browser-page-reader';
-import { isFoundryReady } from './provider-readiness';
+import { activeModelConnection, isFoundryReady } from './provider-readiness';
 import { composerEnterAction, insertComposerNewline } from './composer-keyboard';
 import { serializeAsync } from './async-control';
 import {
@@ -516,6 +516,9 @@ function App() {
   const [preferredSettings, setPreferredSettings] = useState(loadSettings);
   const [providerSettings, setProviderSettings] = useState(loadProviderSettings);
   const [providerSettingsHydrated, setProviderSettingsHydrated] = useState(!isDesktopApp);
+  const [runningLocalModel, setRunningLocalModel] = useState<{ id: string; endpoint: string } | null>(null);
+  const [localRestoreError, setLocalRestoreError] = useState('');
+  const responsesTestRevision = useRef(0);
   const [foundryKeyStatusHydrated, setFoundryKeyStatusHydrated] = useState(!isDesktopApp);
   const [connectionKeyStatuses, setConnectionKeyStatuses] = useState<ConnectionKeyStatuses>({
     foundry: { endpoint: '', configured: false },
@@ -965,11 +968,15 @@ function App() {
   const liveCovered = currentQuestion
     ? savedAnswer?.covered ?? (isDesktopApp ? [] : scoreAnswer(answerDraft, currentQuestion))
     : [];
+  const managedEndpoint = runningLocalModel?.id === providerSettings.localDeployment
+    ? runningLocalModel?.endpoint : undefined;
+  const modelConnection = activeModelConnection(providerSettings, managedEndpoint);
   const foundryConfigured = isFoundryReady(
     providerSettings,
     connectionKeyStatuses.foundry,
+    managedEndpoint,
   );
-  const foundryKeyStatusUnavailable = connectionKeyStatuses.foundry.endpoint
+  const foundryKeyStatusUnavailable = modelConnection.provider === 'azure' && connectionKeyStatuses.foundry.endpoint
     === providerSettings.responsesEndpoint
     && connectionKeyStatuses.foundry.error !== undefined;
 
@@ -987,7 +994,7 @@ function App() {
   const showFoundrySetupCue = isDesktopApp
     && screen === 'setup'
     && providerSettingsHydrated
-    && foundryKeyStatusHydrated
+    && (modelConnection.provider === 'local' || foundryKeyStatusHydrated)
     && !foundryKeyStatusUnavailable
     && !foundryConfigured;
 
@@ -1019,6 +1026,20 @@ function App() {
       window.clearInterval(timer);
     };
   }, []);
+
+  const restoreLocalModel = providerSettingsHydrated && modelConnection.provider === 'local'
+    && providerSettings.localManaged ? providerSettings.localDeployment : undefined;
+  useEffect(() => {
+    if (!window.interviewCoach || !restoreLocalModel || runningLocalModel?.id === restoreLocalModel) return;
+    let active = true;
+    setLocalRestoreError('');
+    void window.interviewCoach.foundryLocal.startChatModel(restoreLocalModel).then((status) => {
+      if (active) setRunningLocalModel({ id: restoreLocalModel, endpoint: status.endpoint });
+    }, () => {
+      if (active) setLocalRestoreError('The saved local model did not start. Select it again in Settings.');
+    });
+    return () => { active = false; };
+  }, [restoreLocalModel, runningLocalModel?.id]);
 
   useEffect(() => {
     void refreshMicrophoneDevices();
@@ -1128,6 +1149,13 @@ function App() {
     if (!window.interviewCoach) throw new Error('Desktop bridge is unavailable.');
     const urls = urlsFromText(brief);
     const { excerpts: packetExcerpts } = await buildPacketExcerpts(selectedPacket);
+    let endpoint = runningLocalModel?.id === connectionSnapshot.localDeployment
+      ? runningLocalModel?.endpoint : undefined;
+    if (!sample && !endpoint && connectionSnapshot.localManaged && connectionSnapshot.localDeployment
+      && activeModelConnection(connectionSnapshot).provider === 'local') {
+      endpoint = (await window.interviewCoach.foundryLocal.startChatModel(connectionSnapshot.localDeployment)).endpoint;
+    }
+    const connection = activeModelConnection(connectionSnapshot, endpoint);
     return window.interviewCoach.interview.prepare({
       interviewId,
       publicContext: {
@@ -1141,13 +1169,11 @@ function App() {
       brief,
       questionCount,
       publicLinks: urls.map((url) => ({ url })),
-      providerSettings: sample
-        ? {
-            ...connectionSnapshot,
-            responsesEndpoint: '',
-            responsesDeployment: '',
-          }
-        : connectionSnapshot,
+      providerSettings: {
+        ...connectionSnapshot,
+        responsesEndpoint: sample ? '' : connection.endpoint,
+        responsesDeployment: sample ? '' : connection.deployment,
+      },
       maxFollowUpsPerQuestion,
       mode,
       ...(drillQuestion ? { drill: { question: practiceQuestionFromApp(drillQuestion) } } : {}),
@@ -2929,7 +2955,9 @@ function App() {
       if (!isCurrentStart()) return;
       const desktopDetail = isDesktopApp ? cleanDesktopErrorMessage(error) : null;
       setSetupMessage(isDesktopApp && !foundryConfigured && !sample
-        ? 'Add a Foundry endpoint, deployment, and saved API key in Settings to start a tailored interview.'
+        ? modelConnection.provider === 'local'
+          ? 'Choose a local model in Settings to start a tailored interview.'
+          : 'Add a Foundry endpoint, deployment, and saved API key in Settings to start a tailored interview.'
         : desktopDetail || 'Interview preparation stopped. Retry Start practice, or revise the setup below.');
     } finally {
       if (setupStartOwnerRef.current === owner) {
@@ -2972,8 +3000,8 @@ function App() {
         conversationId: setupConversationIdRef.current,
         company,
         messages: wireMessages,
-        endpoint: providerSettings.responsesEndpoint,
-        deployment: providerSettings.responsesDeployment,
+        endpoint: modelConnection.endpoint,
+        deployment: modelConnection.deployment,
         ...(excerpts.length > 0 ? { excerpts } : {}),
       });
       if (generation !== setupChatGeneration.current) return;
@@ -4536,12 +4564,32 @@ function App() {
   };
 
   const changeProviderSettings = (settings: ProviderSettings) => {
+    responsesTestRevision.current++;
     setProviderSettings(settings);
     setConnectionTests({
       responses: { pending: false, message: '', ok: null },
       decision: { pending: false, message: '', ok: null },
       speech: { pending: false, message: '', ok: null },
     });
+  };
+
+  const useLocalChatModel = (id: string, endpoint: string) => {
+    responsesTestRevision.current++;
+    setRunningLocalModel({ id, endpoint });
+    setLocalRestoreError('');
+    setProviderSettings((current) => ({ ...current, localDeployment: id, localManaged: true }));
+    setConnectionTests((current) => ({
+      ...current,
+      responses: { pending: false, message: '', ok: null },
+    }));
+  };
+
+  const useLocalDecisionModel = (id: string) => {
+    setProviderSettings((current) => ({ ...current, localDecisionModel: id }));
+    setConnectionTests((current) => ({
+      ...current,
+      decision: { pending: false, message: '', ok: null },
+    }));
   };
 
   const saveConnectionKey = async (
@@ -4577,17 +4625,20 @@ function App() {
     key: 'responses' | 'decision' | 'speech',
     test: () => Promise<{ ok: boolean; message: string }>,
   ) => {
+    const revision = key === 'responses' ? ++responsesTestRevision.current : null;
     setConnectionTests((current) => ({
       ...current,
       [key]: { pending: true, message: 'Testing…', ok: null },
     }));
     try {
       const result = await test();
+      if (revision !== null && revision !== responsesTestRevision.current) return;
       setConnectionTests((current) => ({
         ...current,
         [key]: { pending: false, message: result.message, ok: result.ok },
       }));
     } catch {
+      if (revision !== null && revision !== responsesTestRevision.current) return;
       setConnectionTests((current) => ({
         ...current,
         [key]: { pending: false, message: 'Connection test could not run.', ok: false },
@@ -4598,14 +4649,19 @@ function App() {
   const testResponses = (draftKey?: string) => {
     if (!window.interviewCoach) return;
     void runConnectionTest('responses', () => window.interviewCoach!.connections.testResponses({
-      endpoint: providerSettings.responsesEndpoint,
-      deployment: providerSettings.responsesDeployment,
+      endpoint: modelConnection.endpoint,
+      deployment: modelConnection.deployment,
       ...(draftKey ? { draftKey } : {}),
     }));
   };
 
   const testDecision = (draftKey?: string) => {
     if (!window.interviewCoach) return;
+    const modelId = providerSettings.localDecisionModel;
+    if (providerSettings.decisionProvider === 'local') {
+      if (modelId) void runConnectionTest('decision', () => window.interviewCoach!.foundryLocal.testDecisionModel(modelId));
+      return;
+    }
     void runConnectionTest('decision', () => window.interviewCoach!.connections.testDecision({
       endpoint: providerSettings.decisionEndpoint,
       deployment: providerSettings.decisionDeployment,
@@ -4791,7 +4847,7 @@ function App() {
             </button>
             {showFoundrySetupCue && (
               <div className="required-key-cue">
-                <span>Add a Foundry API key to start</span>
+                <span>{modelConnection.provider === 'local' ? 'Choose a local model to start' : 'Add a Foundry API key to start'}</span>
                 <svg viewBox="0 0 78 50" aria-hidden="true">
                   <path d="M3 43c29 0 42-13 45-34M48 9l-9 7m9-7 8 8" />
                 </svg>
@@ -5944,6 +6000,10 @@ function App() {
           speechPreviewMessage={speechPreviewMessage}
           onSettingsChange={changePreferredSettings}
           onProviderSettingsChange={changeProviderSettings}
+          onUseLocalChatModel={useLocalChatModel}
+          onUseLocalDecisionModel={useLocalDecisionModel}
+          localConnectionReady={modelConnection.provider === 'local' && foundryConfigured}
+          localRestoreError={modelConnection.provider === 'local' && providerSettings.localManaged ? localRestoreError : ''}
           onPreview={playVoicePreview}
           onDownloadModel={downloadLocalModel}
           onCancelModelDownload={cancelLocalModelDownload}

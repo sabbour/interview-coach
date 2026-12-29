@@ -149,6 +149,19 @@ describe('connection key storage', () => {
       .resolves.toMatchObject({ decision: null });
   });
 
+  it('keeps the saved Azure Decision key when switching to and from local Decision', async () => {
+    const store = new FakeSecretStore();
+    const keys = new ConnectionKeyManager(store);
+    const decisionEndpoint = 'https://resource.cognitiveservices.azure.com';
+    await keys.save({ service: 'decision', endpoint: decisionEndpoint, draftKey: 'decision-key' });
+    const preferences = { ...settings, decisionEndpoint, localDecisionModel: 'kev-0.8b-generic-cpu:2' };
+    expect((await captureInterviewSecrets({ ...preferences, decisionProvider: 'local' }, keys)).decision)
+      .toMatchObject({ local: true, key: null, deployment: preferences.localDecisionModel });
+    expect(store.reads).toHaveLength(0);
+    expect((await captureInterviewSecrets({ ...preferences, decisionProvider: 'azure' }, keys)).decision)
+      .toMatchObject({ key: 'decision-key', deployment: preferences.decisionDeployment });
+  });
+
   it('uses the required target format and rejects missing or oversized drafts', async () => {
     const canonicalEndpoint = canonicalConnectionEndpoint('speech', 'https://eastus.tts.speech.microsoft.com');
     const digest = createHash('sha256').update(canonicalEndpoint, 'utf8').digest('hex');

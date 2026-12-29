@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { DecisionRequest } from 'foundry-local-sdk';
 import type { CoachingContext, RoleBrief } from '@agent-core';
 import type { ActivityRecorder } from './activity';
 import type { RubricAnchor } from './contracts';
@@ -122,7 +123,7 @@ export function buildCoveragePayload(
   const questions = Object.fromEntries(anchors.map((anchor, index) => [
     `criterion_${index}`,
     {
-      type: 'choice',
+      type: 'choice' as const,
       instructions: `Classify whether the submitted answer explicitly meets the ${anchor.label} criterion. Do not infer missing evidence.`,
       criteria: {
         covered: anchor.coveredWhen,
@@ -256,18 +257,19 @@ async function readBoundedJson(response: Response) {
   }
 }
 
-type DecisionConnection = {
+export type DecisionConnection = {
   endpoint: string;
   model: string;
   apiKey: string;
   fetch?: Fetch;
+  decide?: (request: DecisionRequest, signal: AbortSignal) => Promise<unknown>;
 };
 
 async function requestChoices(
   options: DecisionConnection,
-  url: URL,
+  url: URL | null,
   payload: { model: string; state: string; questions: Record<string, {
-    type: string;
+    type: 'choice';
     instructions: string;
     criteria: Record<string, string>;
   }> },
@@ -278,7 +280,19 @@ async function requestChoices(
   if (Buffer.byteLength(body) > MAX_DECISION_REQUEST_BYTES) {
     throw new DecisionShadowError('Decision-1 request exceeds the size limit.');
   }
-  if (!options.apiKey) {
+  if (options.decide) {
+    onRequestStart?.();
+    let value: unknown;
+    try {
+      value = await options.decide(payload, signal);
+    } catch {
+      throw signal.aborted
+        ? new DecisionShadowError('Local Decision timed out.', 'timeout')
+        : new DecisionShadowError('Local Decision could not run.');
+    }
+    return validateChoiceReply(value, payload.model, payload.questions);
+  }
+  if (!options.apiKey || !url) {
     throw new DecisionShadowError('Decision-1 API key is required.', 'key_required');
   }
   const fetcher = options.fetch ?? globalThis.fetch;
@@ -320,7 +334,7 @@ async function requestChoices(
 export function createDecisionCoverageClient(options: DecisionConnection & {
   onRequestStart?: () => void;
 }) {
-  const url = normalizeDecisionEndpoint(options.endpoint);
+  const url = options.decide ? null : normalizeDecisionEndpoint(options.endpoint);
   async function classifyDetailed(
     answer: string,
     anchors: readonly RubricAnchor[],
@@ -363,7 +377,7 @@ const questionCriteria = {
       overloaded: 'A question asks for several separate things at once.',
     },
   },
-};
+} as const;
 
 const coachingCriteria = {
   company_method: {
@@ -382,7 +396,7 @@ const coachingCriteria = {
       generic_or_scripted: 'The coaching gives generic advice or scripts the candidate’s answer.',
     },
   },
-};
+} as const;
 
 const qualityFailureChoices = new Set(['spoils_answer', 'contrived', 'overloaded', 'misaligned', 'generic_or_scripted']);
 
@@ -404,12 +418,12 @@ export async function checkDecisionQuality(
   activities?: ActivityRecorder,
 ): Promise<string[]> {
   const timeLeft = Math.min(QUALITY_TIMEOUT_MS, deadlineAt - Date.now() - 100);
-  if (!options.apiKey || !options.endpoint.trim() || !options.model.trim() || timeLeft <= 0) return [];
+  if ((!options.decide && (!options.apiKey || !options.endpoint.trim())) || !options.model.trim() || timeLeft <= 0) return [];
   const recordTrace = startDecisionActivity(activities);
   const startedAt = Date.now();
-  let url: URL;
+  let url: URL | null;
   try {
-    url = normalizeDecisionEndpoint(options.endpoint);
+    url = options.decide ? null : normalizeDecisionEndpoint(options.endpoint);
   } catch (error) {
     if (!(error instanceof TypeError)) throw error;
     recordTrace(makeDecisionTrace('unavailable', null, startedAt, 'endpoint_invalid'));
@@ -479,22 +493,18 @@ export async function checkDecisionQuality(
   }
 }
 
-export type DecisionCoverageCacheRequest = {
+export type DecisionCoverageCacheRequest = DecisionConnection & {
   scopeId: string;
-  endpoint: string;
-  model: string;
-  apiKey: string;
   question: string;
   answer: string;
   anchors: readonly RubricAnchor[];
-  fetch?: Fetch;
   onTrace?: (trace: DecisionTrace) => void;
 };
 
 export type DecisionCoverageCache = ReturnType<typeof createDecisionCoverageCache>;
 
 function buildCoverageCacheKey(input: DecisionCoverageCacheRequest) {
-  const normalizedUrl = normalizeDecisionEndpoint(input.endpoint);
+  const normalizedUrl = input.decide ? 'foundry-local' : normalizeDecisionEndpoint(input.endpoint);
   const digest = createHash('sha256')
     .update(JSON.stringify([
       input.scopeId,
@@ -530,6 +540,7 @@ export function createDecisionCoverageCache() {
       model: input.model,
       apiKey: input.apiKey,
       fetch: input.fetch,
+      decide: input.decide,
       onRequestStart: () => { requestStartedAtMs = Date.now(); },
     });
     const promise = client.classifyDetailed(input.answer, input.anchors).catch((error: unknown) => {

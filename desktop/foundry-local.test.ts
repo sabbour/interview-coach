@@ -66,11 +66,13 @@ describe('Foundry Local model lifecycle', () => {
     const model = {
       id: 'qwen3-vl-8b-instruct-generic-cpu:2',
       alias: 'qwen3-vl-8b-instruct',
+      variants: [],
       info: {
         alias: 'qwen3-vl-8b-instruct',
         name: 'qwen3-vl-8b-instruct',
         displayName: 'Qwen3 VL 8B Instruct',
         task: 'chat-completion',
+        deviceType: 'CPU',
       },
       isCached: true,
       supportsToolCalling: false,
@@ -78,6 +80,7 @@ describe('Foundry Local model lifecycle', () => {
       load,
     };
     const manager = {
+      discoverEps: () => [],
       catalog: {
         getModels: vi.fn(async () => [model]),
         getModel: vi.fn(async () => model),
@@ -103,6 +106,9 @@ describe('Foundry Local model lifecycle', () => {
       alias: 'qwen3-vl-8b-instruct',
       id: 'qwen3-vl-8b-instruct-generic-cpu:2',
       displayName: 'Qwen3 VL 8B Instruct',
+      device: 'CPU',
+      defaultVariant: true,
+      runtimeSetupRequired: false,
       cached: true,
       supportsToolCalling: false,
     }]);
@@ -117,24 +123,46 @@ describe('Foundry Local model lifecycle', () => {
   });
 
   it('keeps true, false, and missing tool capability metadata distinct', async () => {
-    const variant = (id: string, supportsToolCalling: boolean | null) => ({
+    const variant = (id: string, supportsToolCalling: boolean | null, deviceType = 'CPU', executionProvider?: string) => ({
       id,
       alias: 'catalog-model',
-      info: { alias: 'catalog-model', displayName: id, task: 'chat-completion' },
+      info: { alias: 'catalog-model', displayName: id, task: 'chat-completion', deviceType, executionProvider },
       variants: [],
-      isCached: id === 'tool-ready',
+      isCached: id === 'tool-ready' || id === 'gpu-variant',
       supportsToolCalling,
+      isLoaded: async () => false,
+      load: vi.fn(async () => {}),
     });
+    const gpu = variant('gpu-variant', true, 'GPU', 'WebGPUExecutionProvider');
+    const npu = variant('npu-variant', false, 'NPU', 'QNNExecutionProvider');
+    const decision = { ...gpu, id: 'decision-variant', info: { ...gpu.info, task: 'decision' } };
     const model = variant('catalog-model', null);
+    model.info.task = 'embedding';
     model.variants = [
       variant('tool-ready', true),
       variant('plain-only', false),
       variant('unknown', null),
+      gpu,
+      npu,
+      variant('unsupported-nvidia', true, 'GPU', 'CUDAExecutionProvider'),
+      { ...gpu, id: 'unrelated-embedding', info: { ...gpu.info, task: 'embedding' } },
     ] as never;
+    let gpuRegistered = false;
     const manager = {
-      catalog: { getModels: vi.fn(async () => [model]) },
-      urls: [],
-      isWebServiceRunning: false,
+      catalog: { getModels: async () => [model, decision], getModelVariant: async (id: string) => {
+        if (id === gpu.id) return gpu;
+        throw new Error('Unexpected model ID.');
+      } },
+      discoverEps: () => [
+        { name: 'WebGpuExecutionProvider', isRegistered: gpuRegistered },
+        { name: 'QNNExecutionProvider', isRegistered: true },
+      ],
+      downloadAndRegisterEps: vi.fn(async () => {
+        gpuRegistered = true;
+        return { success: true };
+      }),
+      urls: ['http://127.0.0.1:54722/v1'],
+      isWebServiceRunning: true,
     };
     const provider = new FoundryLocalChatProvider({
       appDataPath: 'C:\\fixture',
@@ -144,8 +172,21 @@ describe('Foundry Local model lifecycle', () => {
     });
 
     const status = await provider.discover();
-    expect(status.models.map(({ supportsToolCalling }) => supportsToolCalling))
-      .toEqual([true, false, null]);
+    expect(status.models.filter((item) => item.defaultVariant).map((item) => item.id)).toEqual(['tool-ready']);
+    expect((await provider.discover('decision')).models).toMatchObject([{ id: decision.id, defaultVariant: true }]);
+    expect(status.models.map(({ id, device, cached, supportsToolCalling, runtimeSetupRequired }) =>
+      [id, device, cached, supportsToolCalling, runtimeSetupRequired])).toEqual([
+      ['gpu-variant', 'GPU', true, true, true],
+      ['tool-ready', 'CPU', true, true, false],
+      ['npu-variant', 'NPU', false, false, false],
+      ['plain-only', 'CPU', false, false, false],
+      ['unknown', 'CPU', false, null, false],
+    ]);
+    expect(manager.downloadAndRegisterEps).not.toHaveBeenCalled();
+    await expect(provider.start(gpu.id)).resolves.toMatchObject({ selectedModel: gpu.id });
+    expect(manager.downloadAndRegisterEps).toHaveBeenCalledWith(['WebGpuExecutionProvider']);
+    expect(gpu.load).toHaveBeenCalledOnce();
+    expect(provider.toolCallingSupport('catalog-model')).toBeNull();
     expect(provider.toolCallingSupport('tool-ready')).toBe(true);
     expect(provider.toolCallingSupport('plain-only')).toBe(false);
     expect(provider.toolCallingSupport('unknown')).toBeNull();
@@ -177,6 +218,7 @@ describe('Foundry Local model lifecycle', () => {
       }),
     };
     const manager = {
+      discoverEps: () => [],
       catalog: {
         getModels: vi.fn(async () => [model]),
         getModelVariant: vi.fn(async () => model),

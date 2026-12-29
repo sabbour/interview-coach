@@ -1,17 +1,20 @@
 import path from 'node:path';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import {
   AudioSession,
+  DecisionSession,
   FoundryLocalManager,
   Item,
   ItemQueue,
   Request,
+  type DecisionRequest,
   type IModel,
   type StreamingResponse,
 } from 'foundry-local-sdk';
-import type { FoundryLocalChatStatusReply } from './contracts';
+import type { FoundryLocalChatStatusReply, FoundryLocalModelKind } from './contracts';
 
 export const FOUNDRY_LOCAL_MODEL_ALIAS = 'nemotron-speech-streaming-en-0.6b';
 export const FOUNDRY_LOCAL_SAMPLE_RATE = 16_000;
@@ -55,18 +58,21 @@ const FRAME_SAMPLES = 320;
 
 export class FoundryLocalChatProvider {
   private manager: FoundryLocalManager | null = null;
-  private selectedModel: string | null = null;
+  private readonly selectedModels = new Map<FoundryLocalModelKind, string>();
+  private readonly starts = new Map<string, Promise<FoundryLocalChatStatusReply>>();
   private readonly toolCallingByModel = new Map<string, boolean | null>();
   private readonly toolCallingOverrides = new Map<string, boolean>();
   private downloadController: AbortController | null = null;
   private downloadModelId: string | null = null;
   private downloadStatus: FoundryLocalChatStatusReply['download'] = null;
+  private downloadKind: FoundryLocalModelKind = 'chat';
 
   constructor(private readonly options: {
     appDataPath: string;
     packaged: boolean;
     resourcesPath: string;
     createManager?: (config: Parameters<typeof FoundryLocalManager.create>[0]) => FoundryLocalManager;
+    modelCacheDir?: string;
   }) {}
 
   private getManager() {
@@ -76,7 +82,7 @@ export class FoundryLocalChatProvider {
     this.manager = createManager({
       appName: 'InterviewCoach',
       appDataDir: dataPath,
-      modelCacheDir: path.join(dataPath, 'models'),
+      modelCacheDir: this.options.modelCacheDir ?? modelCacheForPicker(path.join(dataPath, 'models')),
       logsDir: path.join(dataPath, 'logs'),
       libraryPath: resolveFoundryLocalLibraryPath(this.options),
       useSharedHost: true,
@@ -86,61 +92,114 @@ export class FoundryLocalChatProvider {
     return this.manager;
   }
 
-  async discover(): Promise<FoundryLocalChatStatusReply> {
-    const manager = this.getManager();
-    const models = await manager.catalog.getModels();
-    const variants = models.flatMap((model) => {
-      const choices = model.variants?.length ? model.variants : [model];
-      return choices.map((choice) => ({ model, choice }));
-    });
-    const chatModels = variants
-      .map(({ model, choice }) => ({ model, choice }))
-      .filter(({ model, choice }) => {
-        const task = model.info.task?.toLowerCase() ?? choice.info.task?.toLowerCase() ?? '';
-        return task.includes('chat') || task === 'coding'
-          || (model.capabilities ?? choice.capabilities)?.toLowerCase().includes('chat');
-      })
-      .map(({ model, choice }) => ({
-        alias: choice.alias || choice.info.alias || model.alias || model.info.alias,
-        id: choice.id,
-        displayName: choice.info.displayName || model.info.displayName || choice.info.name || choice.alias,
-        cached: choice.isCached,
-        supportsToolCalling: this.toolCallingOverrides.get(choice.id)
-          ?? choice.supportsToolCalling,
-      }))
-      .filter((model, index, all) => model.id && all.findIndex((other) => other.id === model.id) === index)
-      .sort((a, b) => Number(b.cached) - Number(a.cached) || a.displayName.localeCompare(b.displayName));
-    for (const model of chatModels) {
-      this.toolCallingByModel.set(model.id, model.supportsToolCalling);
-      if (model.alias) this.toolCallingByModel.set(model.alias, model.supportsToolCalling);
-    }
+  private executionProviders(manager: FoundryLocalManager) {
+    return new Map(manager.discoverEps().map((provider) => [provider.name.toLowerCase(), provider]));
+  }
+
+  private modelRuntime(model: IModel, providers: ReturnType<FoundryLocalChatProvider['executionProviders']>) {
+    const { runtime, deviceType, executionProvider } = model.info;
+    const device = runtime?.deviceType ?? deviceType;
+    const provider = (runtime?.executionProvider ?? executionProvider)?.toLowerCase();
+    const ep = provider ? providers.get(provider) : undefined;
     return {
-      endpoint: this.endpoint(manager.urls),
-      models: chatModels,
-      selectedModel: this.selectedModel,
-      serviceRunning: manager.isWebServiceRunning,
-      download: this.downloadStatus,
+      device,
+      ep,
+      compatible: (device !== 'GPU' && device !== 'NPU') || Boolean(ep),
     };
   }
 
-  async start(modelId: string): Promise<FoundryLocalChatStatusReply> {
+  async discover(kind: FoundryLocalModelKind = 'chat'): Promise<FoundryLocalChatStatusReply> {
     const manager = this.getManager();
-    const discovered = (await this.discover()).models.find((model) => model.id === modelId);
-    const model = discovered
-      ? await manager.catalog.getModelVariant(modelId)
-      : await manager.catalog.getModel(modelId);
-    if (!model.isCached) {
-      throw new TypeError('The selected Foundry Local model is not downloaded in this app cache.');
+    const executionProviders = this.executionProviders(manager);
+    const models = await manager.catalog.getModels();
+    const variants = models.flatMap((model) => {
+      const modelVariants = model.variants;
+      const choices = (modelVariants.length ? modelVariants : [model]).flatMap((choice) => {
+        if (!matchesModelTask(choice, kind, model)) return [];
+        const { device, ep, compatible } = this.modelRuntime(choice, executionProviders);
+        if (!compatible) return [];
+        return [{
+          alias: choice.alias || choice.info.alias || model.alias || model.info.alias,
+          id: choice.id,
+          displayName: model.info.displayName || choice.info.displayName || choice.alias,
+          device: device === 'GPU' || device === 'NPU' || device === 'CPU' ? device : null,
+          runtimeSetupRequired: ep?.isRegistered === false,
+          cached: choice.isCached,
+          supportsToolCalling: this.toolCallingOverrides.get(choice.id) ?? choice.supportsToolCalling ?? null,
+        }];
+      });
+      const preferred = choices.find((choice) => choice.id === model.id && choice.cached)
+        ?? choices.find((choice) => choice.cached)
+        ?? choices.find((choice) => choice.id === model.id)
+        ?? choices[0];
+      return choices.map((choice) => ({ ...choice, defaultVariant: choice === preferred }));
+    })
+      .filter((model, index, all) => model.id && all.findIndex((other) => other.id === model.id) === index)
+      .sort((a, b) => Number(b.cached) - Number(a.cached)
+        || Number(a.device === 'CPU') - Number(b.device === 'CPU')
+        || a.alias.localeCompare(b.alias));
+    if (kind === 'chat') {
+      this.toolCallingByModel.clear();
+      for (const model of variants) this.toolCallingByModel.set(model.id, model.supportsToolCalling);
     }
-    if (!await model.isLoaded()) await model.load();
-    if (!manager.isWebServiceRunning) manager.startWebService();
-    this.selectedModel = model.id || modelId;
-    const endpoint = this.endpoint(manager.urls);
-    if (!endpoint) throw new TypeError('Foundry Local did not expose a loopback endpoint.');
-    return { ...(await this.discover()), endpoint, selectedModel: this.selectedModel, serviceRunning: true };
+    return {
+      endpoint: this.endpoint(manager.urls),
+      models: variants,
+      selectedModel: this.selectedModels.get(kind) ?? null,
+      serviceRunning: manager.isWebServiceRunning,
+      download: this.downloadKind === kind ? this.downloadStatus : null,
+    };
   }
 
-  toolCallingSupport(modelId: string): boolean | null {
+  private async loadModel(modelId: string, kind: FoundryLocalModelKind) {
+    const manager = this.getManager();
+    const model = await manager.catalog.getModelVariant(modelId);
+    if (!matchesModelTask(model, kind)) throw new TypeError('The model does not support this task.');
+    const { device, ep, compatible } = this.modelRuntime(model, this.executionProviders(manager));
+    if (!compatible) throw new TypeError(`No compatible ${device} runtime was found.`);
+    if (!model.isCached) {
+      throw new TypeError('The selected model is not downloaded.');
+    }
+    if (ep?.isRegistered === false) {
+      const result = await manager.downloadAndRegisterEps([ep.name]);
+      if (!result.success) throw new TypeError(`The ${device} runtime could not be installed.`);
+    }
+    if (!await model.isLoaded()) await model.load();
+    return model;
+  }
+
+  start(modelId: string, kind: FoundryLocalModelKind = 'chat'): Promise<FoundryLocalChatStatusReply> {
+    const key = `${kind}:${modelId}`;
+    const pending = this.starts.get(key);
+    if (pending) return pending;
+    const operation = this.loadModel(modelId, kind).then(async (model) => {
+      const manager = this.getManager();
+      if (kind === 'chat') {
+        if (!manager.isWebServiceRunning) manager.startWebService();
+        if (!this.endpoint(manager.urls)) throw new TypeError('Foundry Local did not expose a loopback endpoint.');
+      }
+      this.selectedModels.set(kind, model.id);
+      return this.discover(kind);
+    }).finally(() => { this.starts.delete(key); });
+    this.starts.set(key, operation);
+    return operation;
+  }
+
+  async decide(modelId: string, request: DecisionRequest, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const model = await this.loadModel(modelId, 'decision');
+    signal.throwIfAborted();
+    const session = new DecisionSession(model);
+    try {
+      return await session.decide(request, { signal });
+    } finally {
+      session.dispose();
+    }
+  }
+
+  toolCallingSupport(modelId: string, endpoint?: string): boolean | null {
+    if (endpoint !== undefined && (!this.manager?.isWebServiceRunning
+      || endpoint !== this.endpoint(this.manager.urls))) return null;
     return this.toolCallingByModel.get(modelId) ?? null;
   }
 
@@ -149,14 +208,18 @@ export class FoundryLocalChatProvider {
     this.toolCallingByModel.set(modelId, false);
   }
 
-  async download(modelId: string): Promise<FoundryLocalChatStatusReply> {
+  async download(modelId: string, kind: FoundryLocalModelKind = 'chat'): Promise<FoundryLocalChatStatusReply> {
     const manager = this.getManager();
     const model = await manager.catalog.getModelVariant(modelId);
-    if (model.isCached) return this.discover();
+    if (!matchesModelTask(model, kind)) throw new TypeError('The model does not support this task.');
+    const { device, compatible } = this.modelRuntime(model, this.executionProviders(manager));
+    if (!compatible) throw new TypeError(`No compatible ${device} runtime was found.`);
+    if (model.isCached) return this.discover(kind);
     if (this.downloadController) throw new TypeError('A Foundry Local model download is already active.');
     const controller = new AbortController();
     this.downloadController = controller;
     this.downloadModelId = model.id || modelId;
+    this.downloadKind = kind;
     this.downloadStatus = {
       modelId: this.downloadModelId,
       state: 'downloading',
@@ -192,18 +255,16 @@ export class FoundryLocalChatProvider {
       };
       this.downloadController = null;
     });
-    return this.discover();
+    return this.discover(kind);
   }
 
   async cancelDownload() {
     this.downloadController?.abort();
-    return this.discover();
+    return this.discover(this.downloadKind);
   }
 
-  async retryDownload(modelId: string) {
-    if (this.downloadController) this.downloadController.abort();
-    this.downloadStatus = null;
-    return this.download(modelId);
+  async retryDownload(modelId: string, kind: FoundryLocalModelKind = 'chat') {
+    return this.download(modelId, kind);
   }
 
   close() {
@@ -214,7 +275,7 @@ export class FoundryLocalChatProvider {
     if (this.manager.isWebServiceRunning) this.manager.stopWebService();
     this.manager.dispose();
     this.manager = null;
-    this.selectedModel = null;
+    this.selectedModels.clear();
   }
 
   private endpoint(urls: readonly string[]) {
@@ -232,6 +293,22 @@ export class FoundryLocalChatProvider {
     }
     return '';
   }
+}
+
+function matchesModelTask(model: IModel, kind: FoundryLocalModelKind, parent?: IModel) {
+  const task = (model.info.task || parent?.info.task)?.toLowerCase() ?? '';
+  if (kind === 'decision') return task === 'decision';
+  return task.includes('chat') || task === 'coding'
+    || !!(model.capabilities ?? parent?.capabilities)?.toLowerCase().includes('chat');
+}
+
+function modelCacheForPicker(previous: string) {
+  if (existsSync(previous) && readdirSync(previous, { withFileTypes: true }).some((publisher) =>
+    publisher.isDirectory() && readdirSync(path.join(previous, publisher.name), { withFileTypes: true }).some((entry) =>
+      entry.isDirectory() && !entry.name.startsWith(`${FOUNDRY_LOCAL_MODEL_ALIAS}-`)))) {
+    return previous;
+  }
+  return path.join(homedir(), '.foundry', 'cache', 'models');
 }
 
 export function resolveFoundryLocalLibraryPath(options: {

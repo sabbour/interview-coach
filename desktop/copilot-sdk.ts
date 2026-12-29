@@ -47,7 +47,7 @@ import {
   activityQueryLabel,
 } from './activity-labels';
 import type { BrowserAction, EmbeddedResearchBrowser } from './browser-page-reader';
-import { startDecisionActivity, type DecisionCoverageCache } from './decision-coverage';
+import { startDecisionActivity, type DecisionConnection, type DecisionCoverageCache } from './decision-coverage';
 import {
   FoundryResponseError,
   OBSERVE_QUOTE_RULE,
@@ -2499,11 +2499,8 @@ export type CopilotAdapterOptions = {
   // Pages the user explored in the Setup browser. Research cites them without a new fetch.
   exploredSources?: readonly SourceExcerpt[];
   onSource?: (url: string, read: boolean) => void;
-  decider?: {
+  decider?: DecisionConnection & {
     scopeId: string;
-    endpoint: string;
-    model: string;
-    apiKey: string;
     cache: DecisionCoverageCache;
   };
   fetch?: Fetch;
@@ -4319,6 +4316,7 @@ export class CopilotSdkRuntime {
             endpoint: decider.endpoint,
             model: decider.model,
             apiKey: decider.apiKey,
+            decide: decider.decide,
             question: turn.question,
             answer: turn.answer,
             anchors: turn.anchors,
@@ -4629,6 +4627,7 @@ export class CopilotSdkRuntime {
                   endpoint: decider.endpoint,
                   model: decider.model,
                   apiKey: decider.apiKey,
+                  decide: decider.decide,
                   question: turn.question,
                   answer: turn.answer,
                   anchors: turn.anchors,

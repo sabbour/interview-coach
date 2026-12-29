@@ -16,6 +16,7 @@ import {
 import type {
   FoundryLocalChatModel,
   FoundryLocalChatStatusReply,
+  FoundryLocalModelKind,
   FoundryLocalModelStatusReply,
   ConnectionErrorCode,
   ConnectionKeyResult,
@@ -26,7 +27,7 @@ import type {
   SpeechCaptureStatusReply,
   SpeechStatusReply,
 } from '../desktop/contracts';
-import { isLoopbackFoundryEndpoint } from '../desktop/contracts';
+import { activeModelConnection } from './provider-readiness';
 import { MAX_FOLLOW_UPS_PER_QUESTION } from './agent/types';
 import packageJson from '../package.json';
 
@@ -52,6 +53,10 @@ type SettingsPanelProps = {
   speechPreviewMessage: Partial<Record<VoiceRole, string>>;
   onSettingsChange: (settings: InterviewSettings) => void;
   onProviderSettingsChange: (settings: ProviderSettings) => void;
+  onUseLocalChatModel: (id: string, endpoint: string) => void;
+  onUseLocalDecisionModel: (id: string) => void;
+  localConnectionReady: boolean;
+  localRestoreError: string;
   onPreview: (role: VoiceRole) => void;
   onDownloadModel: () => void;
   onCancelModelDownload: () => void;
@@ -101,12 +106,8 @@ export function localChatCapabilityLabel(supportsToolCalling: boolean | null) {
   return 'Tool support unknown';
 }
 
-export function localChatVariantLabel(modelId: string) {
-  const hardware = modelId.match(/(?:^|[-_:])((?:cpu|gpu|npu))(?:$|[-_:])/i)?.[1]?.toUpperCase();
-  return hardware ? `${hardware} variant` : 'Model variant';
-}
-
 export function FoundryLocalChatPicker(props: {
+  kind?: FoundryLocalModelKind;
   status: FoundryLocalChatStatusReply;
   selectedModel: string;
   toolsOnly: boolean;
@@ -115,24 +116,40 @@ export function FoundryLocalChatPicker(props: {
   onSelect: (modelId: string) => void;
   onToolsOnlyChange: (value: boolean) => void;
   onRefresh: () => void;
-  onUse: () => void;
+  onUse: (modelId: string) => void;
   onDownload: (modelId: string) => void;
   onCancelDownload: () => void;
   onRetryDownload: (modelId: string) => void;
 }) {
-  const selected = props.status.models.find((model) => model.id === props.selectedModel);
+  const decision = props.kind === 'decision';
+  const [device, setDevice] = useState('');
+  const [showVariants, setShowVariants] = useState(() =>
+    props.status.models.some((model) => model.id === props.selectedModel && !model.defaultVariant));
   const download = props.status.download;
   const hasTools = props.status.models.some((model) => model.supportsToolCalling === true);
   const toolsOnly = props.toolsOnly && hasTools;
-  const visible = localChatModelsForToolMode(props.status.models, toolsOnly);
+  const visible = localChatModelsForToolMode(props.status.models, toolsOnly)
+    .filter((model) => showVariants || device || model.defaultVariant)
+    .filter((model) => !device || model.device === device);
+  const selected = visible.find((model) => model.id === props.selectedModel) ?? visible[0];
   return (
     <div className="local-chat-picker">
       <div className="local-chat-picker-heading">
         <div>
-          <h4>Foundry Local models</h4>
-          <p>Choose a local chat variant. Interview and Coach tools stay off when the catalog does not confirm support.</p>
+          <h4>{decision ? 'Foundry Local Decision models' : 'Foundry Local models'}</h4>
+          <p>{decision ? 'Choose a SystemOne model for this PC.' : 'Choose a chat model for this PC.'}</p>
         </div>
-        <label className="local-chat-filter">
+        <label>
+          Hardware
+          <select value={device} onChange={(event) => setDevice(event.target.value)}>
+            <option value="">All compatible hardware</option>
+            {(['NPU', 'GPU', 'CPU'] as const).map((kind) => {
+              const count = props.status.models.filter((model) => model.device === kind).length;
+              return <option key={kind} value={kind}>{kind} ({count})</option>;
+            })}
+          </select>
+        </label>
+        {!decision && <label className="local-chat-filter">
           <input
             type="checkbox"
             checked={toolsOnly}
@@ -140,6 +157,11 @@ export function FoundryLocalChatPicker(props: {
             onChange={(event) => props.onToolsOnlyChange(event.target.checked)}
           />
           <span>Tool-ready only</span>
+        </label>}
+        <label className="local-chat-filter">
+          <input type="checkbox" checked={showVariants || Boolean(device)} disabled={Boolean(device)}
+            onChange={(event) => setShowVariants(event.target.checked)} />
+          <span>Show all variants</span>
         </label>
       </div>
 
@@ -148,14 +170,15 @@ export function FoundryLocalChatPicker(props: {
           const capability = localChatCapabilityLabel(model.supportsToolCalling);
           return (
             <label
-              className={`local-chat-model${model.id === props.selectedModel ? ' is-selected' : ''}`}
+              className={`local-chat-model${model.id === selected?.id ? ' is-selected' : ''}`}
               key={model.id}
             >
               <input
                 type="radio"
-                name="foundry-local-chat-model"
+                name={`foundry-local-${props.kind ?? 'chat'}-model`}
                 value={model.id}
-                checked={model.id === props.selectedModel}
+                checked={model.id === selected?.id}
+                disabled={props.busy}
                 onChange={() => props.onSelect(model.id)}
               />
               <span className="local-chat-model-copy">
@@ -163,28 +186,34 @@ export function FoundryLocalChatPicker(props: {
                 <code>{model.id}</code>
               </span>
               <span className="local-chat-model-meta">
-                <span className={`local-chat-capability local-chat-capability--${model.supportsToolCalling === true ? 'ready' : model.supportsToolCalling === false ? 'plain' : 'unknown'}`}>
+                {!decision && <span className={`local-chat-capability local-chat-capability--${model.supportsToolCalling === true ? 'ready' : model.supportsToolCalling === false ? 'plain' : 'unknown'}`}>
                   {capability}
-                </span>
-                <span>{localChatVariantLabel(model.id)}</span>
+                </span>}
+                {model.device && <span>{model.device} variant</span>}
+                {model.defaultVariant && <span>Default target</span>}
                 <span>{model.cached ? 'Downloaded' : 'Not downloaded'}</span>
               </span>
             </label>
           );
         }) : (
           <p className="local-chat-empty">
-            No downloaded catalog model confirms tool support. Show all models to use plain chat.
+            {toolsOnly
+              ? 'No models in this view report tool support. Clear Tool-ready only to see more models.'
+              : device === 'GPU' || device === 'NPU'
+                ? `Foundry Local found no compatible ${device} variants.`
+                : `Foundry Local found no compatible ${decision ? 'Decision' : 'chat'} models.`}
           </p>
         )}
       </div>
 
-      {selected && (
+      {selected && (!decision || selected.runtimeSetupRequired) && (
         <p className={`local-chat-selection-status${selected.supportsToolCalling === true ? ' is-ready' : ''}`}>
-          {selected.supportsToolCalling === true
+          {!decision && (selected.supportsToolCalling === true
             ? 'This model will use the Interview and Coach tools.'
             : selected.supportsToolCalling === false
               ? 'This model uses plain chat. Interview and Coach tools are off.'
-              : 'The catalog does not report tool support. Interview Coach will use plain chat.'}
+              : 'The catalog does not report tool support. Interview Coach will use plain chat.')}
+          {selected.runtimeSetupRequired && <span> Foundry Local installs the runtime when you start this model.</span>}
         </p>
       )}
 
@@ -206,7 +235,8 @@ export function FoundryLocalChatPicker(props: {
         <button className="secondary-button" type="button" onClick={props.onRefresh} disabled={props.busy}>
           {props.busy ? 'Refreshing…' : 'Refresh models'}
         </button>
-        {selected && !selected.cached && !['downloading', 'error'].includes(download?.state ?? '') && (
+        {selected && !selected.cached && download?.state !== 'downloading'
+          && !(download?.state === 'error' && download.modelId === selected.id) && (
           <button
             className="secondary-button"
             type="button"
@@ -232,7 +262,7 @@ export function FoundryLocalChatPicker(props: {
           </button>
         )}
         {selected?.cached && (
-          <button className="primary-button" type="button" onClick={props.onUse} disabled={props.busy}>
+          <button className="primary-button" type="button" onClick={() => props.onUse(selected.id)} disabled={props.busy}>
             {props.busy ? 'Starting…' : 'Use this model'}
           </button>
         )}
@@ -240,6 +270,83 @@ export function FoundryLocalChatPicker(props: {
       {props.message && <p className="connection-test" role="status">{props.message}</p>}
     </div>
   );
+}
+
+function LocalModelControls({ kind, savedModel, onUse }: {
+  kind: FoundryLocalModelKind;
+  savedModel?: string;
+  onUse: (modelId: string, endpoint: string) => void;
+}) {
+  const [status, setStatus] = useState<FoundryLocalChatStatusReply | null>(null);
+  const [model, setModel] = useState(savedModel ?? '');
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [toolsOnly, setToolsOnly] = useState(false);
+  const sdk = window.interviewCoach?.foundryLocal;
+  const run = async (
+    action: () => Promise<FoundryLocalChatStatusReply>,
+    failure: string,
+    onResult?: (status: FoundryLocalChatStatusReply) => void,
+    pending = '',
+  ) => {
+    setBusy(true);
+    setMessage(pending);
+    try {
+      const result = await action();
+      setStatus(result);
+      onResult?.(result);
+    } catch {
+      setMessage(failure);
+    } finally {
+      setBusy(false);
+    }
+  };
+  useEffect(() => {
+    if (!sdk || status?.download?.state !== 'downloading') return;
+    const timer = window.setInterval(() => {
+      void sdk.chatModels(kind).then((result) => {
+        setStatus(result);
+        if (result.download?.state === 'completed') {
+          setMessage('Model download completed. Select Use this model.');
+        }
+      }, () => setMessage('Download status could not be read.'));
+    }, 600);
+    return () => window.clearInterval(timer);
+  }, [sdk, kind, status?.download?.state]);
+  const refresh = () => {
+    if (sdk) void run(() => sdk.chatModels(kind), 'The model catalog could not be read. Try again.');
+  };
+  if (!status || !sdk) return <>
+    <button className="secondary-button" type="button" onClick={refresh} disabled={busy || !sdk}>
+      {busy ? 'Loading…' : kind === 'decision' ? 'Discover Decision models' : 'Discover local models'}
+    </button>
+    {message && <p className="connection-test" role="status">{message}</p>}
+  </>;
+  return <FoundryLocalChatPicker
+    kind={kind}
+    status={status}
+    selectedModel={model}
+    toolsOnly={toolsOnly}
+    busy={busy}
+    message={message}
+    onSelect={setModel}
+    onToolsOnlyChange={setToolsOnly}
+    onRefresh={refresh}
+    onUse={(id) => {
+      const runtimeSetup = status.models.find((item) => item.id === id)?.runtimeSetupRequired;
+      void run(() => sdk.startChatModel(id, kind),
+        'The model could not start. Refresh the list and try again.',
+        (result) => {
+          setModel(result.selectedModel ?? id);
+          onUse(result.selectedModel ?? id, result.endpoint);
+          setMessage('The local model is ready.');
+        }, runtimeSetup ? 'Installing the hardware runtime.' : 'Starting the model.');
+    }}
+    onDownload={(id) => void run(() => sdk.downloadChatModel(id, kind),
+      'The download could not start. Try again.', () => setModel(id))}
+    onCancelDownload={() => void run(() => sdk.cancelChatModelDownload(), 'The download could not be stopped.')}
+    onRetryDownload={(id) => void run(() => sdk.retryChatModelDownload(id, kind), 'The download could not start. Try again.')}
+  />;
 }
 
 function RoleVoiceControl({
@@ -367,7 +474,6 @@ function ConnectionKeyControls({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const presentation = keyFieldPresentation(endpoint, status, draftKey);
-  const keyRequired = service !== 'foundry' || !isLoopbackFoundryEndpoint(endpoint);
   const configured = presentation.configured;
   const statusId = useId();
   const statusError = status.endpoint === endpoint ? status.error : undefined;
@@ -407,51 +513,43 @@ function ConnectionKeyControls({
   return (
     <>
       {children}
-      {keyRequired ? (
-        <>
-          <label>
-            API key
-            <input
-              type="password"
-              value={draftKey}
-              placeholder={presentation.placeholder}
-              aria-describedby={statusId}
-              maxLength={4096}
-              autoComplete="new-password"
-              spellCheck={false}
-              onChange={(event) => {
-                setDraftKey(event.target.value);
-                setMessage('');
-              }}
-            />
-          </label>
-          <div className="connection-key-actions">
-            <span id={statusId} className="connection-key-status" role="status">
-              {presentation.statusText}
-            </span>
-            <div>
-              <button className="secondary-button" type="button" onClick={save} disabled={busy || !presentation.canSave}>
-                {busy ? 'Saving…' : 'Save'}
-              </button>
-              <button
-                className="secondary-button"
-                type="button"
-                onClick={() => { setDraftKey(''); setMessage(''); }}
-                disabled={busy}
-              >
-                Cancel
-              </button>
-              <button className="secondary-button" type="button" onClick={remove} disabled={busy || !configured}>
-                Remove
-              </button>
-            </div>
-          </div>
-        </>
-      ) : (
-        <p id={statusId} className="connection-key-status" role="status">
-          No API key is required for this loopback endpoint.
-        </p>
-      )}
+      <label>
+        API key
+        <input
+          type="password"
+          value={draftKey}
+          placeholder={presentation.placeholder}
+          aria-describedby={statusId}
+          maxLength={4096}
+          autoComplete="new-password"
+          spellCheck={false}
+          onChange={(event) => {
+            setDraftKey(event.target.value);
+            setMessage('');
+          }}
+        />
+      </label>
+      <div className="connection-key-actions">
+        <span id={statusId} className="connection-key-status" role="status">
+          {presentation.statusText}
+        </span>
+        <div>
+          <button className="secondary-button" type="button" onClick={save} disabled={busy || !presentation.canSave}>
+            {busy ? 'Saving…' : 'Save'}
+          </button>
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() => { setDraftKey(''); setMessage(''); }}
+            disabled={busy}
+          >
+            Cancel
+          </button>
+          <button className="secondary-button" type="button" onClick={remove} disabled={busy || !configured}>
+            Remove
+          </button>
+        </div>
+      </div>
       {(statusError || message) && (
         <p className="connection-test is-error" role="status">
           {message || connectionErrorCopy(statusError!)}
@@ -491,6 +589,10 @@ export function SettingsPanel({
   speechPreviewMessage,
   onSettingsChange,
   onProviderSettingsChange,
+  onUseLocalChatModel,
+  onUseLocalDecisionModel,
+  localConnectionReady,
+  localRestoreError,
   onPreview,
   onDownloadModel,
   onCancelModelDownload,
@@ -516,11 +618,6 @@ export function SettingsPanel({
 }: SettingsPanelProps) {
   const [diagnosticStatus, setDiagnosticStatus] = useState<DiagnosticLogStatusReply | null>(null);
   const [diagnosticMessage, setDiagnosticMessage] = useState('');
-  const [localChat, setLocalChat] = useState<FoundryLocalChatStatusReply | null>(null);
-  const [localChatModel, setLocalChatModel] = useState('');
-  const [localChatMessage, setLocalChatMessage] = useState('');
-  const [localChatBusy, setLocalChatBusy] = useState(false);
-  const [localChatToolsOnly, setLocalChatToolsOnly] = useState(true);
   useEffect(() => {
     const diagnostics = window.interviewCoach?.diagnostics;
     if (!desktopApp || !diagnostics) return;
@@ -560,93 +657,8 @@ export function SettingsPanel({
   const updateProvider = (field: keyof ProviderSettings, value: string) => {
     onProviderSettingsChange({ ...providerSettings, [field]: value });
   };
-  const discoverLocalChat = async () => {
-    if (!window.interviewCoach) return;
-    setLocalChatBusy(true);
-    setLocalChatMessage('');
-    try {
-      const status = await window.interviewCoach.foundryLocal.chatModels();
-      setLocalChat(status);
-      const existing = status.models.find((model) =>
-        model.id === providerSettings.responsesDeployment
-        || model.alias === providerSettings.responsesDeployment);
-      const hasToolModel = status.models.some((model) => model.supportsToolCalling === true);
-      if (!hasToolModel) setLocalChatToolsOnly(false);
-      const compatibleExisting = !hasToolModel || !localChatToolsOnly || existing?.supportsToolCalling === true
-        ? existing
-        : undefined;
-      const preferred = compatibleExisting
-        ?? status.models.find((model) => model.supportsToolCalling === true && model.cached)
-        ?? status.models.find((model) => model.cached)
-        ?? status.models.find((model) => model.supportsToolCalling === true)
-        ?? status.models[0];
-      setLocalChatModel(preferred?.id ?? '');
-    } catch {
-      setLocalChatMessage('Foundry Local models could not be read. Use the manual endpoint below.');
-    } finally {
-      setLocalChatBusy(false);
-    }
-  };
-  const startLocalChat = async () => {
-    if (!window.interviewCoach || !localChatModel) return;
-    setLocalChatBusy(true);
-    setLocalChatMessage('');
-    try {
-      const status = await window.interviewCoach.foundryLocal.startChatModel(localChatModel);
-      setLocalChat(status);
-      onProviderSettingsChange({
-        ...providerSettings,
-        responsesEndpoint: status.endpoint,
-        responsesDeployment: status.selectedModel ?? localChatModel,
-      });
-      setLocalChatMessage('Foundry Local is ready. Select Test to confirm the model.');
-    } catch {
-      setLocalChatMessage('The selected model could not start. Download it with Foundry Local, then try again.');
-    } finally {
-      setLocalChatBusy(false);
-    }
-  };
-  const downloadLocalChat = async (modelId: string, retry = false) => {
-    if (!window.interviewCoach) return;
-    setLocalChatBusy(true);
-    setLocalChatMessage('');
-    try {
-      const status = retry
-        ? await window.interviewCoach.foundryLocal.retryChatModelDownload(modelId)
-        : await window.interviewCoach.foundryLocal.downloadChatModel(modelId);
-      setLocalChat(status);
-      setLocalChatModel(modelId);
-    } catch {
-      setLocalChatMessage('The model download could not start. Select Retry download.');
-    } finally {
-      setLocalChatBusy(false);
-    }
-  };
-  const cancelLocalChatDownload = async () => {
-    if (!window.interviewCoach) return;
-    try {
-      setLocalChat(await window.interviewCoach.foundryLocal.cancelChatModelDownload());
-    } catch {
-      setLocalChatMessage('The model download could not be cancelled.');
-    }
-  };
-  useEffect(() => {
-    if (!window.interviewCoach || localChat?.download?.state !== 'downloading') return;
-    const refresh = () => {
-      void window.interviewCoach!.foundryLocal.chatModels().then((status) => {
-        setLocalChat(status);
-        if (status.download?.state === 'completed') {
-          setLocalChatMessage('Model download completed. Select Use this model.');
-        } else if (status.download?.state === 'error' || status.download?.state === 'cancelled') {
-          setLocalChatMessage(status.download.message);
-        }
-      }, () => {
-        setLocalChatMessage('Download status could not be read.');
-      });
-    };
-    const timer = window.setInterval(refresh, 600);
-    return () => window.clearInterval(timer);
-  }, [localChat?.download?.state]);
+  const modelProvider = activeModelConnection(providerSettings).provider;
+  const decisionProvider = providerSettings.decisionProvider ?? 'azure';
   return (
     <main className="settings-screen" aria-labelledby="settings-title">
       <header className="settings-brand-bar">
@@ -853,116 +865,148 @@ export function SettingsPanel({
               </div>
             </section>
 
+            <section className="settings-section" aria-labelledby="model-provider-title">
+              <div className="settings-section-heading">
+                <h2 id="model-provider-title">Model provider</h2>
+                <span>Saved for the next interview</span>
+              </div>
+              <div className="connection-row">
+                <p className="connection-note">Interviewer and Coach share this provider. Active interviews keep their settings. Tests use synthetic requests.</p>
+                <label>
+                  Provider
+                  <select value={modelProvider} onChange={(event) => {
+                    onProviderSettingsChange({
+                      ...providerSettings,
+                      modelProvider: event.target.value === 'local' ? 'local' : 'azure',
+                    });
+                  }}>
+                    <option value="azure">Azure Foundry</option>
+                    <option value="local">Foundry Local</option>
+                  </select>
+                </label>
+                {modelProvider === 'azure' ? (
+                  <ConnectionKeyControls
+                    key={`foundry:${providerSettings.responsesEndpoint}`}
+                    service="foundry"
+                    endpoint={providerSettings.responsesEndpoint}
+                    status={connectionKeyStatuses.foundry}
+                    pending={connectionTests.responses.pending}
+                    onTest={onTestResponses}
+                    onSave={onSaveConnectionKey}
+                    onRemove={onRemoveConnectionKey}
+                  >
+                    <label>Endpoint<input value={providerSettings.responsesEndpoint} onChange={(event) => updateProvider('responsesEndpoint', event.target.value)} autoComplete="url" /></label>
+                    <label>Deployment<input value={providerSettings.responsesDeployment} onChange={(event) => updateProvider('responsesDeployment', event.target.value)} /></label>
+                  </ConnectionKeyControls>
+                ) : (
+                  <div className="local-chat-provider">
+                    <p className="connection-note">
+                      Run a model on this PC. No API key is required.
+                    </p>
+                    {providerSettings.localManaged && providerSettings.localDeployment && (
+                      <p className="connection-note" role="status">
+                        {localRestoreError || (localConnectionReady ? 'Active model: ' : 'Starting model: ')}
+                        {!localRestoreError && <code>{providerSettings.localDeployment}</code>}
+                      </p>
+                    )}
+                    <LocalModelControls kind="chat" savedModel={providerSettings.localDeployment} onUse={onUseLocalChatModel} />
+                    <details open={!providerSettings.localManaged && Boolean(providerSettings.localEndpoint)}>
+                      <summary>Manual loopback connection</summary>
+                      <label>Local endpoint<input value={providerSettings.localEndpoint ?? ''} onChange={(event) => onProviderSettingsChange({
+                        ...providerSettings, localManaged: undefined, localEndpoint: event.target.value,
+                        localDeployment: providerSettings.localManaged ? '' : providerSettings.localDeployment,
+                      })} placeholder="http://127.0.0.1:5272/v1" autoComplete="url" /></label>
+                      <label>Local model name<input value={providerSettings.localManaged ? '' : providerSettings.localDeployment ?? ''} onChange={(event) => onProviderSettingsChange({
+                        ...providerSettings, localManaged: undefined, localDeployment: event.target.value,
+                      })} /></label>
+                      <p className="connection-note">Use a model service on this PC. Manual connections use plain chat.</p>
+                    </details>
+                    <button className="secondary-button connection-key-test" type="button" onClick={() => onTestResponses()}
+                      disabled={!localConnectionReady || connectionTests.responses.pending}>
+                      {connectionTests.responses.pending ? 'Testing…' : 'Test'}
+                    </button>
+                  </div>
+                )}
+                {statusTest('responses')}
+              </div>
+            </section>
+
+            <section className="settings-section" aria-labelledby="decision-provider-title">
+              <div className="settings-section-heading">
+                <h2 id="decision-provider-title">Decision provider</h2>
+                <span>Saved for the next interview</span>
+              </div>
+              <div className="connection-row">
+                <div className="settings-row settings-row--decision-coverage">
+                  <div>
+                    <h4>Quality checks and answer coverage</h4>
+                    <p>Decision checks questions, coaching, and submitted answers.</p>
+                  </div>
+                  <button
+                    className="settings-switch"
+                    type="button"
+                    role="switch"
+                    aria-checked={providerSettings.decisionCoverageEnabled}
+                    aria-label="Use Decision during practice"
+                    onClick={() => onProviderSettingsChange({
+                      ...providerSettings,
+                      decisionCoverageEnabled: !providerSettings.decisionCoverageEnabled,
+                      decisionEnabledDefaultV2: true,
+                    })}
+                  >
+                    <span>{providerSettings.decisionCoverageEnabled ? 'On' : 'Off'}</span>
+                    <span className="switch-track" aria-hidden="true"><span /></span>
+                  </button>
+                </div>
+                <label>
+                  Decision provider
+                  <select value={decisionProvider} onChange={(event) => {
+                    onProviderSettingsChange({
+                      ...providerSettings,
+                      decisionProvider: event.target.value === 'local' ? 'local' : 'azure',
+                    });
+                  }}>
+                    <option value="azure">Azure Foundry</option>
+                    <option value="local">Foundry Local</option>
+                  </select>
+                </label>
+                {decisionProvider === 'azure' ? (
+                  <ConnectionKeyControls
+                    key={`decision:${providerSettings.decisionEndpoint}`}
+                    service="decision"
+                    endpoint={providerSettings.decisionEndpoint}
+                    status={connectionKeyStatuses.decision}
+                    pending={connectionTests.decision.pending}
+                    onTest={onTestDecision}
+                    onSave={onSaveConnectionKey}
+                    onRemove={onRemoveConnectionKey}
+                  >
+                    <label>SystemOne endpoint<input value={providerSettings.decisionEndpoint} onChange={(event) => updateProvider('decisionEndpoint', event.target.value)} autoComplete="url" /></label>
+                    <label>Decision deployment<input value={providerSettings.decisionDeployment} onChange={(event) => updateProvider('decisionDeployment', event.target.value)} /></label>
+                  </ConnectionKeyControls>
+                ) : (
+                  <div className="local-chat-provider">
+                    <p className="connection-note">Run Decision on this PC. No API key is required.</p>
+                    {providerSettings.localDecisionModel && <p className="connection-note">
+                      Selected model: <code>{providerSettings.localDecisionModel}</code>
+                    </p>}
+                    <LocalModelControls kind="decision" savedModel={providerSettings.localDecisionModel} onUse={onUseLocalDecisionModel} />
+                    <button className="secondary-button connection-key-test" type="button" onClick={() => onTestDecision()}
+                      disabled={!providerSettings.localDecisionModel || connectionTests.decision.pending}>
+                      {connectionTests.decision.pending ? 'Testing…' : 'Test'}
+                    </button>
+                  </div>
+                )}
+                {statusTest('decision')}
+              </div>
+            </section>
+
             <section className="settings-section" aria-labelledby="azure-connections-title">
               <div className="settings-section-heading">
                 <h2 id="azure-connections-title">Azure connections</h2>
                 <span>Saved for the next interview</span>
               </div>
-              <p className="connection-note">Active interviews keep their saved connection settings. Tests use synthetic requests.</p>
-
-              <div className="connection-row">
-                <ConnectionKeyControls
-                  key={`foundry:${providerSettings.responsesEndpoint}`}
-                  service="foundry"
-                  endpoint={providerSettings.responsesEndpoint}
-                  status={connectionKeyStatuses.foundry}
-                  pending={connectionTests.responses.pending}
-                  onTest={onTestResponses}
-                  onSave={onSaveConnectionKey}
-                  onRemove={onRemoveConnectionKey}
-                >
-                  <div className="connection-row-heading">
-                    <div><h3>Foundry model</h3><p>Shared by Interviewer and Coach.</p></div>
-                  </div>
-                  <label>Endpoint<input value={providerSettings.responsesEndpoint} onChange={(event) => updateProvider('responsesEndpoint', event.target.value)} autoComplete="url" /></label>
-                  <label>Deployment or model<input value={providerSettings.responsesDeployment} onChange={(event) => updateProvider('responsesDeployment', event.target.value)} /></label>
-                  <div className="local-chat-provider">
-                    <p className="connection-note">
-                      Use a model managed by the Foundry Local SDK. The app derives the endpoint and model name.
-                    </p>
-                    {!localChat && (
-                      <button className="secondary-button" type="button" onClick={discoverLocalChat} disabled={localChatBusy}>
-                        {localChatBusy ? 'Loading…' : 'Discover local models'}
-                      </button>
-                    )}
-                    {localChat && (
-                      <FoundryLocalChatPicker
-                        status={localChat}
-                        selectedModel={localChatModel}
-                        toolsOnly={localChatToolsOnly}
-                        busy={localChatBusy}
-                        message={localChatMessage}
-                        onSelect={setLocalChatModel}
-                        onToolsOnlyChange={(value) => {
-                          setLocalChatToolsOnly(value);
-                          if (!localChatModelsForToolMode(localChat.models, value)
-                            .some((model) => model.id === localChatModel)) {
-                            const next = localChatModelsForToolMode(localChat.models, value)[0];
-                            setLocalChatModel(next?.id ?? '');
-                          }
-                        }}
-                        onRefresh={discoverLocalChat}
-                        onUse={startLocalChat}
-                        onDownload={(modelId) => void downloadLocalChat(modelId)}
-                        onCancelDownload={() => void cancelLocalChatDownload()}
-                        onRetryDownload={(modelId) => void downloadLocalChat(modelId, true)}
-                      />
-                    )}
-                    {!localChat && localChatMessage && <p className="connection-test" role="status">{localChatMessage}</p>}
-                  </div>
-                  <p className="connection-note">
-                    Hosted Azure endpoints use Responses. Manual Foundry Local uses <code>/v1/chat/completions</code>.
-                    Local mode uses plain chat and validates JSON in the app. It does not use web research tools
-                    or provider tool calling.
-                  </p>
-                </ConnectionKeyControls>
-                {statusTest('responses')}
-              </div>
-
-              <div className="connection-row">
-                <ConnectionKeyControls
-                  key={`decision:${providerSettings.decisionEndpoint}`}
-                  service="decision"
-                  endpoint={providerSettings.decisionEndpoint}
-                  status={connectionKeyStatuses.decision}
-                  pending={connectionTests.decision.pending}
-                  onTest={onTestDecision}
-                  onSave={onSaveConnectionKey}
-                  onRemove={onRemoveConnectionKey}
-                >
-                  <div className="connection-row-heading">
-                    <div>
-                      <h3>Decision-1</h3>
-                      <p>Save a key to use Decision-1 during practice.</p>
-                    </div>
-                  </div>
-                  <label>SystemOne endpoint<input value={providerSettings.decisionEndpoint} onChange={(event) => updateProvider('decisionEndpoint', event.target.value)} autoComplete="url" /></label>
-                  <label>Decision deployment<input value={providerSettings.decisionDeployment} onChange={(event) => updateProvider('decisionDeployment', event.target.value)} /></label>
-                  <div className="settings-row settings-row--decision-coverage">
-                    <div>
-                      <h4>Quality checks and answer coverage</h4>
-                      <p>Decision-1 checks questions, coaching, and submitted answers. Each new interview keeps this choice.</p>
-                    </div>
-                    <button
-                      className="settings-switch"
-                      type="button"
-                      role="switch"
-                      aria-checked={providerSettings.decisionCoverageEnabled}
-                      aria-label="Use Decision-1 during practice"
-                      onClick={() => onProviderSettingsChange({
-                        ...providerSettings,
-                        decisionCoverageEnabled: !providerSettings.decisionCoverageEnabled,
-                        decisionEnabledDefaultV2: true,
-                      })}
-                    >
-                      <span>{providerSettings.decisionCoverageEnabled ? 'On' : 'Off'}</span>
-                      <span className="switch-track" aria-hidden="true"><span /></span>
-                    </button>
-                  </div>
-                </ConnectionKeyControls>
-                {statusTest('decision')}
-              </div>
-
+              <p className="connection-note">Tests use synthetic requests.</p>
               <div className="connection-row">
                 <ConnectionKeyControls
                   key={`speech:${providerSettings.speechEndpoint}`}
