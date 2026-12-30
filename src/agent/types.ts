@@ -223,6 +223,7 @@ export interface SourceExcerpt {
   url?: string;
   text: string;
   contentHash: string;
+  searchAttempt?: number;
   partial?: boolean;
   partialReason?: "deadline";
 }

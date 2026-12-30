@@ -16,6 +16,7 @@ import {
   type AnswerStructureStep,
   type SourcedClaim,
 } from '../src/agent/types';
+import { publicSearchSite } from './local-web-search';
 
 type AgentOperation = 'research' | 'prepare' | 'proposeProbe' | 'observe' | 'review';
 type RoleId = 'interviewer' | 'coach';
@@ -127,6 +128,7 @@ type AgentProfileStatus = {
 };
 export type PrepareRequest = {
   interviewId: string;
+  localSearchSite?: string;
   publicContext: { company: string; role: string };
   interviewType: string;
   brief: string;
@@ -356,7 +358,7 @@ export function migrateDecisionEnabledDefault(settings: ProviderSettings, hasSav
   return { ...settings, decisionCoverageEnabled: true, decisionEnabledDefaultV2: true };
 }
 
-export type ConnectionService = 'foundry' | 'decision' | 'speech';
+export type ConnectionService = 'foundry' | 'decision' | 'speech' | 'brave';
 export type ConnectionErrorCode =
   | 'endpoint_invalid'
   | 'key_required'
@@ -834,7 +836,7 @@ function isProviderSettings(value: unknown): value is ProviderSettings {
 }
 
 function isConnectionService(value: unknown): value is ConnectionService {
-  return value === 'foundry' || value === 'decision' || value === 'speech';
+  return value === 'foundry' || value === 'decision' || value === 'speech' || value === 'brave';
 }
 
 function isConnectionErrorCode(value: unknown): value is ConnectionErrorCode {
@@ -1065,7 +1067,7 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
     || !exactOptional(value, [
       'interviewId', 'publicContext', 'interviewType',
       'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings',
-    ], ['maxFollowUpsPerQuestion', 'restore', 'sample', 'setupConversationId', 'mode', 'drill'])
+    ], ['maxFollowUpsPerQuestion', 'restore', 'sample', 'setupConversationId', 'mode', 'drill', 'localSearchSite'])
     || !string(value.interviewId, 1, 128)
     || !isRecord(value.publicContext)
     || !exact(value.publicContext, ['company', 'role'])
@@ -1087,6 +1089,8 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
     && (!string(value.setupConversationId, 1, 128)
       || !/^[A-Za-z0-9:_-]+$/.test(value.setupConversationId))) return false;
   if (!isProviderSettings(value.providerSettings)) return false;
+  if (value.localSearchSite !== undefined
+    && (!string(value.localSearchSite, 1, 120) || publicSearchSite(value.localSearchSite) !== value.localSearchSite)) return false;
   if (value.maxFollowUpsPerQuestion !== undefined
     && (!Number.isInteger(value.maxFollowUpsPerQuestion)
       || Number(value.maxFollowUpsPerQuestion) < 0

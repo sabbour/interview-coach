@@ -8,6 +8,7 @@ import {
   connectionSecretTarget,
 } from './connection-keys';
 import type { SecretStore } from './secret-store';
+import { BRAVE_SEARCH_ENDPOINT } from './local-web-search';
 
 class FakeSecretStore implements SecretStore {
   readonly values = new Map<string, string>();
@@ -97,6 +98,21 @@ describe('connection key storage', () => {
       deployment: 'qwen3-vl-8b-instruct',
     });
     expect(store.reads).toHaveLength(0);
+  });
+
+  it('reads the Brave key only for the fixed Brave endpoint', async () => {
+    const store = new FakeSecretStore();
+    const keys = new ConnectionKeyManager(store);
+    const request: ConnectionKeyRequest = { service: 'brave', endpoint: BRAVE_SEARCH_ENDPOINT };
+    await expect(keys.save({ ...request, draftKey: 'test-brave-key' })).resolves.toEqual({ ok: true });
+    await expect(keys.resolve('brave', `${BRAVE_SEARCH_ENDPOINT}?q=unexpected`))
+      .rejects.toMatchObject({ code: 'endpoint_invalid' });
+    expect(store.reads).toHaveLength(0);
+    await expect(keys.resolve('brave', BRAVE_SEARCH_ENDPOINT)).resolves.toMatchObject({
+      key: 'test-brave-key',
+    });
+    await expect(keys.remove(request)).resolves.toEqual({ ok: true });
+    await expect(keys.status(request)).resolves.toEqual({ configured: false });
   });
 
   it('keeps test drafts in memory and captures interview keys for the exact endpoint', async () => {

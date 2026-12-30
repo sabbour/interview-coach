@@ -217,16 +217,45 @@ describe('Copilot SDK helpers and transport invariants', () => {
     expect(fetch).toHaveBeenCalledTimes(6);
   });
 
-  it('exposes only allowlisted public URLs to the local research web tool', async () => {
-    const publicUrl = 'https://company.example/careers';
+  it.each([false, true])('allows local research URLs only from approved sources (Brave enabled: %s)', async (searchEnabled) => {
+    const publicUrl = 'https://company.com/careers';
+    const unlistedUrl = 'https://company.com/unlisted';
+    const privateText = 'PRIVATE: do not send to the web.';
+    const braveKey = 'fixture-brave-key';
     let call = 0;
-    const fetch = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+    let searchCalls = 0;
+    const reply = (payload: unknown) => new Response(JSON.stringify(payload), {
+      headers: { 'content-type': 'application/json' },
+    });
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const url = String(input);
+      if (url === 'https://api.search.brave.com/res/v1/web/search') {
+        searchCalls++;
+        expect(init).toMatchObject({ method: 'POST', redirect: 'error' });
+        expect(new Headers(init?.headers).get('X-Subscription-Token')).toBe(braveKey);
+        expect(JSON.parse(String(init?.body))).toEqual({
+          q: 'site:company.com careers', count: 5, result_filter: ['web'],
+          safesearch: 'strict', spellcheck: false, text_decorations: false,
+        });
+        return reply({ type: 'search', web: { results: [
+          { url: publicUrl, title: 'Careers' },
+          { url: 'https://outside.com/careers', title: 'Outside approved site' },
+          { url: 'https://company.com/preview?access_token=preview', title: 'Unsafe URL' },
+        ] } });
+      }
+      expect(url).toBe('http://127.0.0.1:54321/v1/chat/completions');
+      expect(String(init?.body)).not.toContain(braveKey);
+      expect(new Headers(init?.headers).has('X-Subscription-Token')).toBe(false);
       call += 1;
       const body = JSON.parse(String(init?.body)) as { tools?: { function: { name: string } }[] };
       expect(body.tools?.map(({ function: tool }) => tool.name)).toEqual([
+        ...(searchEnabled ? ['web_search'] : []),
         'web_fetch',
         'submit_role_brief',
       ]);
+      const toolCall = (id: string, name: string, args: object) => ({
+        id, type: 'function', function: { name, arguments: JSON.stringify(args) },
+      });
       const roleBrief = {
         roleScope: 'Product manager',
         seniority: 'Senior',
@@ -243,31 +272,36 @@ describe('Copilot SDK helpers and transport invariants', () => {
         gaps: [],
         sourceStatus: 'grounded',
       };
-      const message = call === 1
-        ? {
-            role: 'assistant',
-            content: null,
-            tool_calls: [{
-              id: 'fetch-1',
-              type: 'function',
-              function: { name: 'web_fetch', arguments: JSON.stringify({ url: publicUrl }) },
-            }],
-          }
-        : call === 2
-          ? {
-              role: 'assistant',
-              content: null,
-              tool_calls: [{
-                id: 'submit-1',
-                type: 'function',
-                function: { name: 'submit_role_brief', arguments: JSON.stringify(roleBrief) },
-              }],
-            }
-          : { role: 'assistant', content: 'Research complete.' };
-      return new Response(JSON.stringify({
+      const rounds = [
+        ...(searchEnabled ? [[
+          toolCall('bad-query', 'web_search', { topic: 'careers', query: privateText }),
+          toolCall('bad-topic', 'web_search', { topic: privateText }),
+          toolCall('search', 'web_search', { topic: 'careers' }),
+          toolCall('duplicate', 'web_search', { topic: 'careers' }),
+        ]] : []),
+        [
+          toolCall('fetch-unlisted', 'web_fetch', { url: unlistedUrl }),
+          toolCall('fetch-external', 'web_fetch', { url: 'https://outside.com/careers' }),
+          toolCall('fetch-unsafe', 'web_fetch', { url: 'https://company.com/preview?access_token=preview' }),
+          toolCall('fetch-ok', 'web_fetch', { url: publicUrl }),
+        ],
+        [toolCall('submit-1', 'submit_role_brief', roleBrief)],
+      ];
+      const tools = rounds[call - 1];
+      if (searchEnabled && call === 2) {
+        expect(String(init?.body)).toContain('invalid_arguments');
+        expect(String(init?.body)).toContain('topic_already_searched');
+        expect(String(init?.body)).not.toContain('site:company.com careers');
+      }
+      return reply({
         model: 'local-model',
-        choices: [{ finish_reason: call < 3 ? 'tool_calls' : 'stop', message }],
-      }), { headers: { 'content-type': 'application/json' } });
+        choices: [{
+          finish_reason: tools ? 'tool_calls' : 'stop',
+          message: tools
+            ? { role: 'assistant', content: null, tool_calls: tools }
+            : { role: 'assistant', content: 'Research complete.' },
+        }],
+      });
     });
     const readBrowserPage = vi.fn(async (_url: URL, _options: unknown) => ({
       kind: 'page' as const,
@@ -285,9 +319,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
       deployment: 'local-model',
       apiKey: '',
       fetch,
+      ...(searchEnabled ? { braveSearch: { site: 'company.com', apiKey: braveKey } } : {}),
     });
 
-    const reply = await adapters.researchWithTools!.research({
+    const research = await adapters.researchWithTools!.research({
       operation: 'research',
       roleId: 'interviewer',
       roleVersion: 'role-v1',
@@ -307,12 +342,12 @@ describe('Copilot SDK helpers and transport invariants', () => {
       instructions: 'Research the role.',
       publicContext: { company: 'Company', role: 'Product manager' },
       interviewType: 'Behavioral interview',
-      publicLinks: [publicUrl],
+      publicLinks: searchEnabled ? [] : [publicUrl],
       privateExcerpts: [{
         id: 'private-1',
         label: 'Private packet',
         locator: 'packet.txt',
-        text: 'PRIVATE: do not send to the web.',
+        text: privateText,
       }],
       evidenceRevision: 'evidence-1',
       outputSchema: {
@@ -321,10 +356,12 @@ describe('Copilot SDK helpers and transport invariants', () => {
       },
     });
 
+    expect(searchCalls).toBe(searchEnabled ? 1 : 0);
     expect(readBrowserPage).toHaveBeenCalledOnce();
-    expect(reply.sources).toEqual([
-      expect.objectContaining({ id: 'link-1', url: publicUrl }),
+    expect(research.sources).toEqual([
+      expect.objectContaining({ id: 'link-1', url: publicUrl, ...(searchEnabled ? { searchAttempt: 1 } : {}) }),
     ]);
+    expect(JSON.stringify(research)).not.toContain('site:company.com careers');
     expect(readBrowserPage.mock.calls[0]![0].href).toBe(publicUrl);
   });
 

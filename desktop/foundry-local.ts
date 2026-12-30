@@ -198,8 +198,11 @@ export class FoundryLocalChatProvider {
   }
 
   toolCallingSupport(modelId: string, endpoint?: string): boolean | null {
-    if (endpoint !== undefined && (!this.manager?.isWebServiceRunning
-      || endpoint !== this.endpoint(this.manager.urls))) return null;
+    if (endpoint !== undefined) {
+      if (!this.manager?.isWebServiceRunning) return null;
+      const base = this.endpoint(this.manager.urls);
+      if (!base || (endpoint !== base && endpoint !== `${base}/chat/completions`)) return null;
+    }
     return this.toolCallingByModel.get(modelId) ?? null;
   }
 

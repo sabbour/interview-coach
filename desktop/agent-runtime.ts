@@ -45,6 +45,7 @@ import {
 
 export type PrepareRequest = {
   interviewId: string;
+  localSearchSite?: string;
   publicContext: { company: string; role: string };
   interviewType: string;
   brief: string;
@@ -311,7 +312,7 @@ function normalizedResearchInput(request: PrepareRequest) {
 
 function setupResearchFingerprint(request: PrepareRequest, bundleRevision: string) {
   return createHash('sha256')
-    .update(JSON.stringify([bundleRevision, normalizedResearchInput(request)]))
+    .update(JSON.stringify([bundleRevision, normalizedResearchInput(request), request.localSearchSite]))
     .digest('hex');
 }
 

@@ -797,6 +797,31 @@ button:disabled {
   margin-bottom: 12px;
 }
 
+.setup-local-search {
+  flex-basis: 100%;
+}
+
+.setup-local-search summary {
+  cursor: pointer;
+}
+
+.setup-local-search label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.setup-local-search p,
+.setup-local-search ul {
+  margin: 8px 0;
+}
+
+.setup-local-search code {
+  overflow-wrap: anywhere;
+}
+
 .setup-choice,
 .setup-action {
   margin: 0;

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { BRAVE_SEARCH_ENDPOINT } from './local-web-search';
 import {
   isLoopbackFoundryEndpoint,
   migrateDecisionEnabledDefault,
@@ -31,6 +32,7 @@ export type ResolvedConnectionKey = {
 };
 
 export type ActiveConnectionSecrets = {
+  braveSearch?: { site: string; apiKey: string };
   foundry: (ResolvedConnectionKey & { deployment: string }) | null;
   decision: (ResolvedConnectionKey & {
     deployment: string;
@@ -46,6 +48,9 @@ export function canonicalConnectionEndpoint(service: ConnectionService, endpoint
       case 'foundry': return normalizeFoundryEndpoint(endpoint).href;
       case 'decision': return normalizeDecisionEndpoint(endpoint).href;
       case 'speech': return normalizeSpeechEndpoint(endpoint);
+      case 'brave':
+        if (endpoint === BRAVE_SEARCH_ENDPOINT) return BRAVE_SEARCH_ENDPOINT;
+        throw new ConnectionKeyError('endpoint_invalid');
     }
   } catch {
     throw new ConnectionKeyError('endpoint_invalid');

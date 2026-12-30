@@ -104,6 +104,7 @@ import {
   type PublicPageResult,
   type PublicWebFetchToolContext,
 } from './web-fetch';
+import { BRAVE_SEARCH_ENDPOINT, LOCAL_SEARCH_TOPICS, localSearchQuery, publicSearchSite } from './local-web-search';
 
 type Fetch = typeof globalThis.fetch;
 type JsonRecord = Record<string, unknown>;
@@ -1092,7 +1093,7 @@ function safeProviderParam(value: unknown): string | undefined {
     : undefined;
 }
 
-async function readBoundedJson(response: Response): Promise<unknown> {
+async function readBoundedJson(response: Response, maxBytes = MAX_PROVIDER_ERROR_BYTES): Promise<unknown> {
   if (!response.body) return undefined;
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -1102,7 +1103,7 @@ async function readBoundedJson(response: Response): Promise<unknown> {
       const next = await reader.read();
       if (next.done) break;
       length += next.value.byteLength;
-      if (length > MAX_PROVIDER_ERROR_BYTES) {
+      if (length > maxBytes) {
         await reader.cancel();
         return undefined;
       }
@@ -2508,6 +2509,7 @@ export type CopilotAdapterOptions = {
 
 export type LocalFoundryAdapterOptions = CopilotAdapterOptions & {
   onToolCallingUnavailable?: () => void;
+  braveSearch?: { site: string; apiKey: string };
 };
 
 const LOCAL_CHAT_MAX_TOOL_ROUNDS = 6;
@@ -2520,6 +2522,82 @@ type LocalChatTool = {
   parameters: JsonRecord;
   handler: (args: unknown) => Promise<string> | string;
 };
+
+function createLocalWebSearch(
+  options: LocalFoundryAdapterOptions,
+  allowResult: (url: string, attempt: number) => void,
+): LocalChatTool | undefined {
+  const config = options.braveSearch;
+  const site = config && publicSearchSite(config.site);
+  if (!config?.apiKey || !site) return undefined;
+  let attempts = 0;
+  const searched = new Set<string>();
+  return {
+    name: 'web_search',
+    description: 'Search the approved public website for a preset topic. Call web_fetch on a returned URL before citing it.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: { topic: { type: 'string', enum: [...LOCAL_SEARCH_TOPICS] } },
+      required: ['topic'],
+    },
+    handler: async (args) => {
+      const topic = isRecord(args) && Object.keys(args).length === 1
+        ? LOCAL_SEARCH_TOPICS.find((item) => item === args.topic) : undefined;
+      if (!topic) return JSON.stringify({ ok: false, error: 'invalid_arguments' });
+      if (attempts >= RESEARCH_WEB_SEARCH_CALLS) return JSON.stringify({ ok: false, error: 'search_limit_reached' });
+      if (searched.has(topic)) return JSON.stringify({ ok: false, error: 'topic_already_searched' });
+      searched.add(topic);
+      const attempt = ++attempts;
+      const search = async () => {
+        const response = await (options.fetch ?? globalThis.fetch)(BRAVE_SEARCH_ENDPOINT, {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(8_000),
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'X-Subscription-Token': config.apiKey,
+          },
+          body: JSON.stringify({
+            q: localSearchQuery(site, topic), count: 5, result_filter: ['web'],
+            safesearch: 'strict', spellcheck: false, text_decorations: false,
+          }),
+        });
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new AgentAdapterError('provider_unavailable', 'Brave Search did not return results.', false);
+        }
+        const payload = await readBoundedJson(response, 128 * 1024);
+        if (!isRecord(payload) || payload.type !== 'search') {
+          throw new AgentAdapterError('provider_unavailable', 'Brave Search returned an invalid reply.', false);
+        }
+        const hits = isRecord(payload.web) && Array.isArray(payload.web.results) ? payload.web.results : [];
+        const urls = new Map<string, string>();
+        for (const hit of hits.slice(0, MAX_SEARCH_RESULT_URLS)) {
+          if (!isRecord(hit) || typeof hit.url !== 'string') continue;
+          const url = publicWebUrlKey(hit.url);
+          if (!url || isSearchBlockedHost(url)) continue;
+          const host = new URL(url).hostname;
+          if (host !== site && !host.endsWith(`.${site}`)) continue;
+          if (!urls.has(url)) urls.set(url, typeof hit.title === 'string' ? hit.title.slice(0, 300) : '');
+        }
+        for (const url of urls.keys()) allowResult(url, attempt);
+        return JSON.stringify({
+          ok: true,
+          results: [...urls].map(([url, title]) => ({ title, url, searchAttempt: attempt, fetchRequired: true })),
+        });
+      };
+      try {
+        return await (options.activities
+          ? options.activities.run('tool', 'web-search', search, { errorCode: () => 'provider_unavailable' })
+          : search());
+      } catch {
+        return JSON.stringify({ ok: false, error: 'search_unavailable' });
+      }
+    },
+  };
+}
 
 export async function runFoundryLocalToolChat(options: {
   endpoint: string;
@@ -4797,6 +4875,12 @@ export class CopilotSdkRuntime {
         const allowed = new Map(request.publicLinks
           .map((url) => [publicWebUrlKey(url), url] as const)
           .filter((entry): entry is [string, string] => Boolean(entry[0])));
+        const searchProvenance = new Map<string, number>();
+        const search = createLocalWebSearch(options, (url, attempt) => {
+          if (allowed.has(url)) return;
+          allowed.set(url, url);
+          searchProvenance.set(url, attempt);
+        });
         const sources = new Map<string, SourceExcerpt>();
         let fetchCount = 0;
         let submittedJson: string | undefined;
@@ -4814,9 +4898,12 @@ export class CopilotSdkRuntime {
               { role: 'system', content: [
                 request.instructions,
                 RESEARCH_CONTRACT_RULE,
-                'Use web_fetch only for URLs in publicLinks. Never put packet or resume text in a web request.',
+                search
+                  ? 'Use web_search with a preset topic to search the approved public site. Use web_fetch only on supplied or returned URLs.'
+                  : 'Use web_fetch only for URLs in publicLinks. Foundry Local web search is not enabled.',
+                'Never put packet or resume text in a web request.',
                 'Cite only fetched public sources. Use candidateSources for supplied private material.',
-                'Foundry Local has no app-owned web search tool. Record explicit gaps when public evidence is absent.',
+                'Record explicit gaps when public evidence is absent.',
                 `Finish by calling \`submit_role_brief\` with an object matching this schema: ${JSON.stringify(request.outputSchema)}`,
               ].join('\n\n') },
               {
@@ -4832,9 +4919,10 @@ export class CopilotSdkRuntime {
               },
             ],
             tools: [
+              ...(search ? [search] : []),
               {
                 name: 'web_fetch',
-                description: 'Read one public HTTPS URL from publicLinks through the app-owned safe fetcher.',
+                description: 'Read one allowed public HTTPS URL through the app-owned safe fetcher.',
                 parameters: {
                   type: 'object',
                   additionalProperties: false,
@@ -4848,13 +4936,15 @@ export class CopilotSdkRuntime {
                     }
                     if (fetchCount >= 3) return JSON.stringify({ ok: false, error: 'fetch_limit_reached' });
                     const key = publicWebUrlKey(args.url);
-                    if (!key || !allowed.has(key)) {
+                    const allowedUrl = key ? allowed.get(key) : undefined;
+                    if (!key || !allowedUrl) {
                       return JSON.stringify({ ok: false, error: 'source_not_allowed' });
                     }
                     fetchCount += 1;
                     try {
-                      const page = await fetchPublicWebPage(args.url, {
+                      const page = await fetchPublicWebPage(allowedUrl, {
                         maxLength: MAX_EXCERPT_CHARACTERS,
+                        ...(searchProvenance.has(key) ? { blockedRedirectHosts: SEARCH_BLOCKED_HOSTS } : {}),
                       }, { ...(readBrowserPage ? { readBrowserPage } : {}) });
                       const sourceId = `link-${sources.size + 1}`;
                       const text = page.text.slice(0, MAX_EXCERPT_CHARACTERS);
@@ -4866,12 +4956,13 @@ export class CopilotSdkRuntime {
                         url: page.url,
                         text,
                         contentHash: createHash('sha256').update(text).digest('hex'),
+                        ...(searchProvenance.has(key) ? { searchAttempt: searchProvenance.get(key) } : {}),
                       };
                       sources.set(sourceId, source);
                       options.onSource?.(page.url, true);
                       return JSON.stringify({ ok: true, source: { ...source } });
                     } catch (error) {
-                      options.onSource?.(args.url, false);
+                      options.onSource?.(allowedUrl, false);
                       return JSON.stringify({
                         ok: false,
                         error: error instanceof PublicFetchError ? error.code : 'fetch_failed',

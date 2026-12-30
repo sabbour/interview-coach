@@ -28,6 +28,7 @@ import type {
   SpeechStatusReply,
 } from '../desktop/contracts';
 import { activeModelConnection } from './provider-readiness';
+import { BRAVE_SEARCH_ENDPOINT } from '../desktop/local-web-search';
 import { MAX_FOLLOW_UPS_PER_QUESTION } from './agent/types';
 import packageJson from '../package.json';
 
@@ -53,7 +54,7 @@ type SettingsPanelProps = {
   speechPreviewMessage: Partial<Record<VoiceRole, string>>;
   onSettingsChange: (settings: InterviewSettings) => void;
   onProviderSettingsChange: (settings: ProviderSettings) => void;
-  onUseLocalChatModel: (id: string, endpoint: string) => void;
+  onUseLocalChatModel: (id: string, endpoint: string, supportsTools: boolean) => void;
   onUseLocalDecisionModel: (id: string) => void;
   localConnectionReady: boolean;
   localRestoreError: string;
@@ -275,7 +276,7 @@ export function FoundryLocalChatPicker(props: {
 function LocalModelControls({ kind, savedModel, onUse }: {
   kind: FoundryLocalModelKind;
   savedModel?: string;
-  onUse: (modelId: string, endpoint: string) => void;
+  onUse: (modelId: string, endpoint: string, supportsTools: boolean) => void;
 }) {
   const [status, setStatus] = useState<FoundryLocalChatStatusReply | null>(null);
   const [model, setModel] = useState(savedModel ?? '');
@@ -338,7 +339,8 @@ function LocalModelControls({ kind, savedModel, onUse }: {
         'The model could not start. Refresh the list and try again.',
         (result) => {
           setModel(result.selectedModel ?? id);
-          onUse(result.selectedModel ?? id, result.endpoint);
+          onUse(result.selectedModel ?? id, result.endpoint,
+            result.models.find((entry) => entry.id === (result.selectedModel ?? id))?.supportsToolCalling === true);
           setMessage('The local model is ready.');
         }, runtimeSetup ? 'Installing the hardware runtime.' : 'Starting the model.');
     }}
@@ -465,7 +467,7 @@ function ConnectionKeyControls({
   endpoint: string;
   status: ConnectionKeyStatusReply & { endpoint: string };
   pending: boolean;
-  onTest: (draftKey?: string) => void;
+  onTest?: (draftKey?: string) => void;
   onSave: (service: ConnectionService, endpoint: string, draftKey: string) => Promise<ConnectionKeyResult>;
   onRemove: (service: ConnectionService, endpoint: string) => Promise<ConnectionKeyResult>;
   children: ReactNode;
@@ -555,14 +557,14 @@ function ConnectionKeyControls({
           {message || connectionErrorCopy(statusError!)}
         </p>
       )}
-      <button
+      {onTest && <button
         className="secondary-button connection-key-test"
         type="button"
         onClick={() => onTest(presentation.testDraft)}
         disabled={pending}
       >
         {pending ? 'Testing…' : 'Test'}
-      </button>
+      </button>}
     </>
   );
 }
@@ -930,6 +932,26 @@ export function SettingsPanel({
                 {statusTest('responses')}
               </div>
             </section>
+
+            {modelProvider === 'local' && (
+              <section className="settings-section" aria-labelledby="brave-search-title">
+                <div className="settings-section-heading">
+                  <h2 id="brave-search-title">Brave Search</h2>
+                  <span>Optional</span>
+                </div>
+                <div className="connection-row">
+                  <p className="connection-note">
+                    Save a Brave Search API key to search a public site you approve in Setup.
+                    Search requires a local model that supports tools.
+                  </p>
+                  <ConnectionKeyControls service="brave" endpoint={BRAVE_SEARCH_ENDPOINT}
+                    status={connectionKeyStatuses.brave} pending={false}
+                    onSave={onSaveConnectionKey} onRemove={onRemoveConnectionKey}>
+                    {null}
+                  </ConnectionKeyControls>
+                </div>
+              </section>
+            )}
 
             <section className="settings-section" aria-labelledby="decision-provider-title">
               <div className="settings-section-heading">

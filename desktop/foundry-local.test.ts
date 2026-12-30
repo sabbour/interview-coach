@@ -188,6 +188,8 @@ describe('Foundry Local model lifecycle', () => {
     expect(gpu.load).toHaveBeenCalledOnce();
     expect(provider.toolCallingSupport('catalog-model')).toBeNull();
     expect(provider.toolCallingSupport('tool-ready')).toBe(true);
+    expect(provider.toolCallingSupport('tool-ready', 'http://127.0.0.1:54722/v1/chat/completions')).toBe(true);
+    expect(provider.toolCallingSupport('tool-ready', 'http://127.0.0.1:54723/v1/chat/completions')).toBeNull();
     expect(provider.toolCallingSupport('plain-only')).toBe(false);
     expect(provider.toolCallingSupport('unknown')).toBeNull();
     provider.markToolCallingUnsupported('tool-ready');

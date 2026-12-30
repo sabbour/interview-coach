@@ -95,6 +95,7 @@ import {
 } from './agent-runtime';
 import { createFixtureAgentAdapters } from './fixture-responses';
 import { createFoundryAdapters } from './foundry';
+import { BRAVE_SEARCH_ENDPOINT } from './local-web-search';
 import { isLoopbackFoundryEndpoint } from './contracts';
 import { CopilotSdkRuntime, type LocalFoundryAdapterOptions } from './copilot-sdk';
 import { EmbeddedResearchBrowser } from './browser-page-reader';
@@ -1062,6 +1063,12 @@ function registerIpcHandlers() {
         throw new Error('Foundry endpoint, deployment, and key are required for tailored interviews.');
       }
       captured = await captureInterviewSecrets(request.providerSettings, connectionKeys);
+      if (request.localSearchSite && !request.sample && !request.restore && request.providerSettings.localManaged
+        && request.providerSettings.modelProvider === 'local' && captured.foundry?.endpoint
+        && foundryLocalChat.toolCallingSupport(captured.foundry.deployment, captured.foundry.endpoint) === true) {
+        const connection = await connectionKeys.resolve('brave', BRAVE_SEARCH_ENDPOINT);
+        captured.braveSearch = { site: request.localSearchSite, apiKey: requireConnectionKey(connection) };
+      }
       if (setupSignal?.aborted) throw new Error('Setup closed.');
       activeConnectionSecrets.set(request.interviewId, captured);
       const reply = await agentRuntime.prepare({
@@ -3133,8 +3140,9 @@ async function initializeAgentRuntime() {
   agentRuntime = new AgentRuntime(assetStore, (request, activities) => {
     const settings = request.providerSettings;
     if (!smokeMode && !request.sample && settings.responsesEndpoint && settings.responsesDeployment && copilotSdkRuntime) {
-      const captured = activeConnectionSecrets.get(request.interviewId)?.foundry;
-      const decision = decisionConnection(activeConnectionSecrets.get(request.interviewId)?.decision);
+      const secrets = activeConnectionSecrets.get(request.interviewId);
+      const captured = secrets?.foundry;
+      const decision = decisionConnection(secrets?.decision);
       return {
         adapters: isLoopbackFoundryEndpoint(settings.responsesEndpoint)
           ? localFoundryAdapters({
@@ -3151,6 +3159,7 @@ async function initializeAgentRuntime() {
                 role: request.publicContext.role,
                 interviewType: request.interviewType,
               },
+              braveSearch: secrets?.braveSearch,
               ...(decision
                 ? {
                     decider: {
