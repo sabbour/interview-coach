@@ -1178,10 +1178,6 @@ export function SettingsPanel({
               <div className="settings-section-heading">
                 <h2 id="model-provider-title">Inference</h2>
                 <select aria-label="Inference provider" value={modelProvider} onChange={(event) => {
-                  if (event.target.value === 'add-custom') {
-                    setCustomEndpointForm('inference');
-                    return;
-                  }
                   onProviderSettingsChange({
                     ...providerSettings, modelProvider: event.target.value as typeof modelProvider,
                   });
@@ -1191,8 +1187,11 @@ export function SettingsPanel({
                   {providerSettings.customEndpoint && (
                     <option value="custom">{providerSettings.customDisplayName || 'Custom endpoint'}</option>
                   )}
-                  <option value="add-custom">Add custom endpoint…</option>
                 </select>
+                <button className="secondary-button" type="button"
+                  onClick={() => setCustomEndpointForm('inference')}>
+                  Add custom endpoint…
+                </button>
               </div>
               <div className="connection-row model-settings">
                 <p className="connection-note">Setup, Interviewer, and Coach use this model for your next interview.</p>
@@ -1256,10 +1255,6 @@ export function SettingsPanel({
               <div className="settings-section-heading">
                 <h2 id="decision-provider-title">Decision</h2>
                 <select aria-label="Decision provider" value={decisionProvider} onChange={(event) => {
-                  if (event.target.value === 'add-custom') {
-                    setCustomEndpointForm('decision');
-                    return;
-                  }
                   onProviderSettingsChange({
                     ...providerSettings, decisionProvider: event.target.value as typeof decisionProvider,
                   });
@@ -1269,8 +1264,11 @@ export function SettingsPanel({
                   {providerSettings.customDecisionEndpoint && (
                     <option value="custom">{providerSettings.customDecisionDisplayName || 'Custom endpoint'}</option>
                   )}
-                  <option value="add-custom">Add custom endpoint…</option>
                 </select>
+                <button className="secondary-button" type="button"
+                  onClick={() => setCustomEndpointForm('decision')}>
+                  Add custom endpoint…
+                </button>
               </div>
               <div className="connection-row model-settings">
                 <div className="settings-row settings-row--decision-coverage">

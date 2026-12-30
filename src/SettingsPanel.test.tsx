@@ -123,6 +123,53 @@ describe('SettingsPanel', () => {
     expect(provider('local')).not.toContain('azure-model');
   });
 
+  it('keeps custom endpoint forms closed on initial load and opens each explicitly', async () => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<SettingsPanel {...props()} desktopApp />));
+      const select = (label: string) => container.querySelector(`select[aria-label="${label}"]`) as HTMLSelectElement;
+      expect(select('Inference provider').value).toBe('azure');
+      expect(select('Decision provider').value).toBe('azure');
+      expect(container.querySelector('[role="dialog"]')).toBeNull();
+
+      for (const label of ['Inference provider', 'Decision provider']) {
+        const button = select(label).parentElement!.querySelector('button') as HTMLButtonElement;
+        await act(async () => button.click());
+        expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+        await act(async () => (container.querySelector('.custom-endpoint-cancel') as HTMLButtonElement).click());
+      }
+    } finally {
+      await act(async () => root.unmount());
+      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
+    }
+  });
+
+  it('preserves configured custom selections without opening the forms', async () => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const base = props();
+    try {
+      await act(async () => root.render(<SettingsPanel {...base} desktopApp providerSettings={{
+        ...base.providerSettings,
+        modelProvider: 'custom',
+        customEndpoint: 'https://chat.example/v1',
+        customDisplayName: 'Interview gateway',
+        decisionProvider: 'custom',
+        customDecisionEndpoint: 'https://judge.example/v1',
+        customDecisionDisplayName: 'Decision gateway',
+      }} />));
+      expect((container.querySelector('select[aria-label="Inference provider"]') as HTMLSelectElement).value).toBe('custom');
+      expect((container.querySelector('select[aria-label="Decision provider"]') as HTMLSelectElement).value).toBe('custom');
+      expect(container.querySelector('[role="dialog"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
+    }
+  });
+
   it('filters local models by explicit tool capability without treating unknown as supported', () => {
     const models = [true, false, null].map((supportsToolCalling, index) => ({
       alias: 'same-model', id: `variant:${index}`, displayName: 'Same model',
