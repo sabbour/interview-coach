@@ -171,6 +171,9 @@ export const DIAGNOSTIC_LOG_PREVIOUS_FILENAME = 'foundry-setup-errors.previous.j
 const safeAppDiagnosticDetails = (details: AppDiagnosticEntry['details']) => {
   if (!details) return undefined;
   const allowed: NonNullable<AppDiagnosticEntry['details']> = {};
+  if (typeof details.route === 'string' && ['local_chat', 'local_tools', 'azure', 'fixture'].includes(details.route)) {
+    allowed.route = details.route;
+  }
   if (typeof details.version === 'string' && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(details.version)) {
     allowed.version = details.version;
   }
@@ -228,6 +231,10 @@ export function diagnosticErrorSummary(value: unknown) {
     : [];
   return {
     name: state(error.name, allowedNames),
+    ...(typeof error.status === 'number' && Number.isInteger(error.status) && error.status >= 100 && error.status <= 599
+      ? { status: error.status } : {}),
+    ...(typeof error.reason === 'string' && ['context_length', 'invalid_output', 'incomplete_output', 'request_rejected', 'max_output_tokens', 'not_found'].includes(error.reason)
+      ? { reason: error.reason } : {}),
     code: state(error.code, allowedCodes),
     causeName: state(cause.name, allowedNames),
     causeCode: state(cause.code, allowedCodes),

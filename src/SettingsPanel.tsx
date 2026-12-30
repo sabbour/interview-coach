@@ -106,6 +106,49 @@ export function localChatCapabilityLabel(supportsToolCalling: boolean | null) {
   return 'Tool support unknown';
 }
 
+function storage(bytes?: number) {
+  if (bytes == null) return 'Unknown';
+  return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GiB` : `${Math.ceil(bytes / 1024 ** 2)} MiB`;
+}
+
+function ModelRequirements({ model, hardware }: {
+  model: FoundryLocalChatModel;
+  hardware: FoundryLocalChatStatusReply['hardware'];
+}) {
+  const target = model.device;
+  const runtime = model.executionProvider?.replace(/ExecutionProvider$/i, '');
+  const requirement = (device: string) => !target ? 'Unknown' : target === device
+    ? runtime || `${device} runtime` : device === 'CPU' ? 'Host CPU' : 'Not required';
+  const download = model.downloadMb ? `${model.downloadMb.toLocaleString()} MB` : 'Unknown';
+  const lowDisk = !model.cached && hardware?.freeDisk != null && model.downloadMb
+    && hardware.freeDisk < model.downloadMb * 1_000_000;
+  const summary = model.runtimeUnavailable
+    ? `No ${runtime || target} runtime found. Choose another variant.`
+    : lowDisk ? 'The download exceeds the free disk space. Free space or choose a smaller model.'
+      : !target ? 'Hardware compatibility unknown.'
+        : model.runtimeSetupRequired ? `Foundry Local installs the ${target} runtime when you start the model. Memory requirements unknown.`
+          : `${target} runtime available. Memory requirements unknown.`;
+  return <div className="local-fit">
+    <p className={model.runtimeUnavailable || lowDisk ? 'local-warning' : ''} role="status">{summary}</p>
+    <details>
+      <summary>Requirements and this PC</summary>
+      <table aria-label="Model requirements and this PC">
+        <thead><tr><th>Resource</th><th>Model</th><th>This PC</th></tr></thead>
+        <tbody>
+          <tr><th>Download</th><td>{download} (estimate)</td><td>{model.cached ? 'Downloaded' : 'Not downloaded'}</td></tr>
+          <tr><th>Disk</th><td>{model.cachedBytes != null ? `${storage(model.cachedBytes)} in files` : 'Installed size unknown'}</td><td>{hardware?.freeDisk != null ? `${storage(hardware.freeDisk)} free` : 'Unknown'}</td></tr>
+          <tr><th>RAM</th><td>Unknown</td><td>{hardware ? `${storage(hardware.freeRam)} free of ${storage(hardware.totalRam)}` : 'Unknown'}</td></tr>
+          <tr><th>CPU</th><td>{requirement('CPU')}</td><td>{hardware?.cpu || 'Unknown'}</td></tr>
+          <tr><th>GPU</th><td>{requirement('GPU')}</td><td>{hardware?.gpu || 'Not reported'}</td></tr>
+          <tr><th>GPU memory</th><td>{target && target !== 'GPU' ? 'Not required' : 'Unknown'}</td><td>Free memory unknown</td></tr>
+          <tr><th>NPU</th><td>{requirement('NPU')}</td><td>{hardware?.npu || 'Not reported'}</td></tr>
+        </tbody>
+      </table>
+      <p>Variant: <code>{model.id}</code>{model.contextLength ? ` · ${model.contextLength.toLocaleString()} tokens of context` : ''}</p>
+    </details>
+  </div>;
+}
+
 export function FoundryLocalChatPicker(props: {
   kind?: FoundryLocalModelKind;
   status: FoundryLocalChatStatusReply;
@@ -113,6 +156,7 @@ export function FoundryLocalChatPicker(props: {
   toolsOnly: boolean;
   busy: boolean;
   message: string;
+  activeModel?: string;
   onSelect: (modelId: string) => void;
   onToolsOnlyChange: (value: boolean) => void;
   onRefresh: () => void;
@@ -131,24 +175,38 @@ export function FoundryLocalChatPicker(props: {
   const visible = localChatModelsForToolMode(props.status.models, toolsOnly)
     .filter((model) => showVariants || device || model.defaultVariant)
     .filter((model) => !device || model.device === device);
-  const selected = visible.find((model) => model.id === props.selectedModel) ?? visible[0];
+  const selected = visible.find((model) => model.id === props.selectedModel)
+    ?? visible.find((model) => !model.runtimeUnavailable) ?? visible[0];
   return (
     <div className="local-chat-picker">
       <div className="local-chat-picker-heading">
-        <div>
-          <h4>{decision ? 'Foundry Local Decision models' : 'Foundry Local models'}</h4>
-          <p>{decision ? 'Choose a SystemOne model for this PC.' : 'Choose a chat model for this PC.'}</p>
-        </div>
         <label>
           Hardware
-          <select value={device} onChange={(event) => setDevice(event.target.value)}>
-            <option value="">All compatible hardware</option>
+          <select disabled={props.busy} value={device} onChange={(event) => setDevice(event.target.value)}>
+            <option value="">All hardware</option>
             {(['NPU', 'GPU', 'CPU'] as const).map((kind) => {
               const count = props.status.models.filter((model) => model.device === kind).length;
               return <option key={kind} value={kind}>{kind} ({count})</option>;
             })}
           </select>
         </label>
+        {selected && <label>
+          {decision ? 'Decision model' : 'Chat model'}
+          <select value={selected.id} disabled={props.busy} onChange={(e) => props.onSelect(e.target.value)}>
+            {visible.map((model) => (
+              <option key={model.id} value={model.id}>
+                {[
+                  device || showVariants ? model.id : model.alias || model.displayName,
+                  model.device, !decision && localChatCapabilityLabel(model.supportsToolCalling),
+                  model.runtimeUnavailable ? 'Unavailable' : model.cached ? 'Downloaded'
+                    : model.downloadMb ? `${model.downloadMb.toLocaleString()} MB` : 'Not downloaded',
+                ].filter(Boolean).join(' · ')}
+              </option>
+            ))}
+          </select>
+        </label>}
+      </div>
+      <div className="local-options">
         {!decision && <label className="local-chat-filter">
           <input
             type="checkbox"
@@ -159,62 +217,23 @@ export function FoundryLocalChatPicker(props: {
           <span>Tool-ready only</span>
         </label>}
         <label className="local-chat-filter">
-          <input type="checkbox" checked={showVariants || Boolean(device)} disabled={Boolean(device)}
+          <input type="checkbox" checked={showVariants || Boolean(device)} disabled={props.busy || Boolean(device)}
             onChange={(event) => setShowVariants(event.target.checked)} />
           <span>Show all variants</span>
         </label>
+        <button className="local-refresh" type="button" onClick={props.onRefresh} disabled={props.busy}>
+          Refresh models
+        </button>
       </div>
 
-      <div className="local-chat-model-list" role="radiogroup" aria-label="Foundry Local model">
-        {visible.length > 0 ? visible.map((model) => {
-          const capability = localChatCapabilityLabel(model.supportsToolCalling);
-          return (
-            <label
-              className={`local-chat-model${model.id === selected?.id ? ' is-selected' : ''}`}
-              key={model.id}
-            >
-              <input
-                type="radio"
-                name={`foundry-local-${props.kind ?? 'chat'}-model`}
-                value={model.id}
-                checked={model.id === selected?.id}
-                disabled={props.busy}
-                onChange={() => props.onSelect(model.id)}
-              />
-              <span className="local-chat-model-copy">
-                <strong>{model.displayName}</strong>
-                <code>{model.id}</code>
-              </span>
-              <span className="local-chat-model-meta">
-                {!decision && <span className={`local-chat-capability local-chat-capability--${model.supportsToolCalling === true ? 'ready' : model.supportsToolCalling === false ? 'plain' : 'unknown'}`}>
-                  {capability}
-                </span>}
-                {model.device && <span>{model.device} variant</span>}
-                {model.defaultVariant && <span>Default target</span>}
-                <span>{model.cached ? 'Downloaded' : 'Not downloaded'}</span>
-              </span>
-            </label>
-          );
-        }) : (
+      {selected ? (
+        <ModelRequirements model={selected} hardware={props.status.hardware} />
+      ) : (
           <p className="local-chat-empty">
             {toolsOnly
               ? 'No models in this view report tool support. Clear Tool-ready only to see more models.'
-              : device === 'GPU' || device === 'NPU'
-                ? `Foundry Local found no compatible ${device} variants.`
-                : `Foundry Local found no compatible ${decision ? 'Decision' : 'chat'} models.`}
+              : `No ${device} ${decision ? 'Decision' : 'chat'} models in this view.`}
           </p>
-        )}
-      </div>
-
-      {selected && (!decision || selected.runtimeSetupRequired) && (
-        <p className={`local-chat-selection-status${selected.supportsToolCalling === true ? ' is-ready' : ''}`}>
-          {!decision && (selected.supportsToolCalling === true
-            ? 'This model will use the Interview and Coach tools.'
-            : selected.supportsToolCalling === false
-              ? 'This model uses plain chat. Interview and Coach tools are off.'
-              : 'The catalog does not report tool support. Interview Coach will use plain chat.')}
-          {selected.runtimeSetupRequired && <span> Foundry Local installs the runtime when you start this model.</span>}
-        </p>
       )}
 
       {download && (
@@ -232,13 +251,10 @@ export function FoundryLocalChatPicker(props: {
       )}
 
       <div className="local-chat-actions">
-        <button className="secondary-button" type="button" onClick={props.onRefresh} disabled={props.busy}>
-          {props.busy ? 'Refreshing…' : 'Refresh models'}
-        </button>
-        {selected && !selected.cached && download?.state !== 'downloading'
+        {selected && !selected.runtimeUnavailable && !selected.cached && download?.state !== 'downloading'
           && !(download?.state === 'error' && download.modelId === selected.id) && (
           <button
-            className="secondary-button"
+            className="primary-button"
             type="button"
             onClick={() => props.onDownload(selected.id)}
             disabled={props.busy}
@@ -246,7 +262,7 @@ export function FoundryLocalChatPicker(props: {
             Download model
           </button>
         )}
-        {selected && download?.state === 'error' && download.modelId === selected.id && !selected.cached && (
+        {selected && !selected.runtimeUnavailable && download?.state === 'error' && download.modelId === selected.id && !selected.cached && (
           <button
             className="secondary-button"
             type="button"
@@ -261,21 +277,24 @@ export function FoundryLocalChatPicker(props: {
             Cancel download
           </button>
         )}
-        {selected?.cached && (
+        {selected?.cached && !selected.runtimeUnavailable && selected.id !== props.activeModel && (
           <button className="primary-button" type="button" onClick={() => props.onUse(selected.id)} disabled={props.busy}>
             {props.busy ? 'Starting…' : 'Use this model'}
           </button>
         )}
       </div>
-      {props.message && <p className="connection-test" role="status">{props.message}</p>}
+      {props.message && <p role="status">{props.message}</p>}
     </div>
   );
 }
 
-function LocalModelControls({ kind, savedModel, onUse }: {
+function LocalModelControls({ kind, savedModel, onUse, ready, test, onTest }: {
   kind: FoundryLocalModelKind;
   savedModel?: string;
   onUse: (modelId: string, endpoint: string) => void;
+  ready: boolean;
+  test: SettingsPanelProps['connectionTests']['responses'];
+  onTest: () => void;
 }) {
   const [status, setStatus] = useState<FoundryLocalChatStatusReply | null>(null);
   const [model, setModel] = useState(savedModel ?? '');
@@ -316,37 +335,52 @@ function LocalModelControls({ kind, savedModel, onUse }: {
   const refresh = () => {
     if (sdk) void run(() => sdk.chatModels(kind), 'The model catalog could not be read. Try again.');
   };
-  if (!status || !sdk) return <>
-    <button className="secondary-button" type="button" onClick={refresh} disabled={busy || !sdk}>
-      {busy ? 'Loading…' : kind === 'decision' ? 'Discover Decision models' : 'Discover local models'}
-    </button>
-    {message && <p className="connection-test" role="status">{message}</p>}
+  const saved = status?.models.find((item) => item.id === savedModel);
+  return <>
+    <div className="local-current">
+      <div>
+        <strong>{saved ? `${saved.alias || saved.displayName} · ${saved.device ?? 'Unknown hardware'}` :
+          savedModel || (ready ? 'Manual connection' : 'No model selected')}</strong>
+        {saved && <p>{saved.id}</p>}
+        {ready && !test.message && <p>No test result for this selection</p>}
+      </div>
+      <button className={`${ready || status ? 'secondary-button' : 'primary-button'} local-choose`} type="button" onClick={status ? () => { setStatus(null); setMessage(''); setModel(savedModel ?? ''); } : refresh}
+        disabled={busy || !sdk || status?.download?.state === 'downloading'} aria-expanded={Boolean(status)}>
+        {status ? 'Close list' : busy ? 'Loading…' : savedModel ? 'Change model' : 'Choose model'}
+      </button>
+      {ready && <button type="button" className="primary-button" onClick={() => onTest()} disabled={busy || test.pending}>
+        {test.pending ? 'Testing…' : kind === 'chat' ? 'Test Setup' : 'Test Decision'}
+      </button>}
+    </div>
+    {test.message && <p role="status" className={`connection-test${test.ok === false ? ' is-error' : ''}`}>{test.message}</p>}
+    {!status && message && <p className="connection-test is-error" role="status">{message}</p>}
+    {status && sdk && <FoundryLocalChatPicker
+      kind={kind}
+      activeModel={ready ? savedModel : undefined}
+      status={status}
+      selectedModel={model}
+      toolsOnly={toolsOnly}
+      busy={busy}
+      message={message}
+      onSelect={(id) => { setModel(id); setMessage(''); }}
+      onToolsOnlyChange={setToolsOnly}
+      onRefresh={refresh}
+      onUse={(id) => {
+        const runtimeSetup = status.models.find((item) => item.id === id)?.runtimeSetupRequired;
+        void run(() => sdk.startChatModel(id, kind),
+          'The model could not start. Refresh the list and try again.',
+          (result) => {
+            setModel(result.selectedModel ?? id);
+            onUse(result.selectedModel ?? id, result.endpoint);
+            setMessage('');
+          }, runtimeSetup ? 'Installing the hardware runtime.' : 'Starting the model.');
+      }}
+      onDownload={(id) => void run(() => sdk.downloadChatModel(id, kind),
+        'The download could not start. Try again.', () => setModel(id))}
+      onCancelDownload={() => void run(() => sdk.cancelChatModelDownload(), 'The download could not be stopped.')}
+      onRetryDownload={(id) => void run(() => sdk.retryChatModelDownload(id, kind), 'The download could not start. Try again.')}
+    />}
   </>;
-  return <FoundryLocalChatPicker
-    kind={kind}
-    status={status}
-    selectedModel={model}
-    toolsOnly={toolsOnly}
-    busy={busy}
-    message={message}
-    onSelect={setModel}
-    onToolsOnlyChange={setToolsOnly}
-    onRefresh={refresh}
-    onUse={(id) => {
-      const runtimeSetup = status.models.find((item) => item.id === id)?.runtimeSetupRequired;
-      void run(() => sdk.startChatModel(id, kind),
-        'The model could not start. Refresh the list and try again.',
-        (result) => {
-          setModel(result.selectedModel ?? id);
-          onUse(result.selectedModel ?? id, result.endpoint);
-          setMessage('The local model is ready.');
-        }, runtimeSetup ? 'Installing the hardware runtime.' : 'Starting the model.');
-    }}
-    onDownload={(id) => void run(() => sdk.downloadChatModel(id, kind),
-      'The download could not start. Try again.', () => setModel(id))}
-    onCancelDownload={() => void run(() => sdk.cancelChatModelDownload(), 'The download could not be stopped.')}
-    onRetryDownload={(id) => void run(() => sdk.retryChatModelDownload(id, kind), 'The download could not start. Try again.')}
-  />;
 }
 
 function RoleVoiceControl({
@@ -867,23 +901,18 @@ export function SettingsPanel({
 
             <section className="settings-section" aria-labelledby="model-provider-title">
               <div className="settings-section-heading">
-                <h2 id="model-provider-title">Model provider</h2>
-                <span>Saved for the next interview</span>
+                <h2 id="model-provider-title">Chat</h2>
+                <select aria-label="Chat provider" value={modelProvider} onChange={(event) => {
+                  onProviderSettingsChange({
+                    ...providerSettings, modelProvider: event.target.value === 'local' ? 'local' : 'azure',
+                  });
+                }}>
+                  <option value="azure">Azure Foundry</option>
+                  <option value="local">Foundry Local</option>
+                </select>
               </div>
-              <div className="connection-row">
-                <p className="connection-note">Interviewer and Coach share this provider. Active interviews keep their settings. Tests use synthetic requests.</p>
-                <label>
-                  Provider
-                  <select value={modelProvider} onChange={(event) => {
-                    onProviderSettingsChange({
-                      ...providerSettings,
-                      modelProvider: event.target.value === 'local' ? 'local' : 'azure',
-                    });
-                  }}>
-                    <option value="azure">Azure Foundry</option>
-                    <option value="local">Foundry Local</option>
-                  </select>
-                </label>
+              <div className="connection-row model-settings">
+                <p className="connection-note">Setup, Interviewer, and Coach use this model for your next interview.</p>
                 {modelProvider === 'azure' ? (
                   <ConnectionKeyControls
                     key={`foundry:${providerSettings.responsesEndpoint}`}
@@ -900,16 +929,11 @@ export function SettingsPanel({
                   </ConnectionKeyControls>
                 ) : (
                   <div className="local-chat-provider">
-                    <p className="connection-note">
-                      Run a model on this PC. No API key is required.
-                    </p>
-                    {providerSettings.localManaged && providerSettings.localDeployment && (
-                      <p className="connection-note" role="status">
-                        {localRestoreError || (localConnectionReady ? 'Active model: ' : 'Starting model: ')}
-                        {!localRestoreError && <code>{providerSettings.localDeployment}</code>}
-                      </p>
+                    {providerSettings.localManaged && !localConnectionReady && (
+                      <p role="status">{localRestoreError || 'Starting the saved model…'}</p>
                     )}
-                    <LocalModelControls kind="chat" savedModel={providerSettings.localDeployment} onUse={onUseLocalChatModel} />
+                    <LocalModelControls kind="chat" savedModel={providerSettings.localManaged ? providerSettings.localDeployment : undefined}
+                      onUse={onUseLocalChatModel} ready={localConnectionReady} test={connectionTests.responses} onTest={onTestResponses} />
                     <label className="local-chat-filter">
                       <input type="checkbox" checked={Boolean(providerSettings.localWebSearch)}
                         onChange={(event) => onProviderSettingsChange({
@@ -918,8 +942,7 @@ export function SettingsPanel({
                       Search with DuckDuckGo
                     </label>
                     <p className="connection-note">
-                      Models with tools can search for public information about the company, role, and interview.
-                      Searches go to DuckDuckGo. No key is required.
+                      Models with tools send public searches about the company, role, and interview to DuckDuckGo.
                     </p>
                     <details open={!providerSettings.localManaged && Boolean(providerSettings.localEndpoint)}>
                       <summary>Manual loopback connection</summary>
@@ -932,27 +955,27 @@ export function SettingsPanel({
                       })} /></label>
                       <p className="connection-note">Use a model service on this PC. Manual connections use plain chat.</p>
                     </details>
-                    <button className="secondary-button connection-key-test" type="button" onClick={() => onTestResponses()}
-                      disabled={!localConnectionReady || connectionTests.responses.pending}>
-                      {connectionTests.responses.pending ? 'Testing…' : 'Test'}
-                    </button>
                   </div>
                 )}
-                {statusTest('responses')}
+                {modelProvider === 'azure' && statusTest('responses')}
               </div>
             </section>
 
             <section className="settings-section" aria-labelledby="decision-provider-title">
               <div className="settings-section-heading">
-                <h2 id="decision-provider-title">Decision provider</h2>
-                <span>Saved for the next interview</span>
+                <h2 id="decision-provider-title">Decision</h2>
+                <select aria-label="Decision provider" value={decisionProvider} onChange={(event) => {
+                  onProviderSettingsChange({
+                    ...providerSettings, decisionProvider: event.target.value === 'local' ? 'local' : 'azure',
+                  });
+                }}>
+                  <option value="azure">Azure Foundry</option>
+                  <option value="local">Foundry Local</option>
+                </select>
               </div>
-              <div className="connection-row">
+              <div className="connection-row model-settings">
                 <div className="settings-row settings-row--decision-coverage">
-                  <div>
-                    <h4>Quality checks and answer coverage</h4>
-                    <p>Decision checks questions, coaching, and submitted answers.</p>
-                  </div>
+                  <p>Check questions, coaching, and answers during practice.</p>
                   <button
                     className="settings-switch"
                     type="button"
@@ -969,18 +992,6 @@ export function SettingsPanel({
                     <span className="switch-track" aria-hidden="true"><span /></span>
                   </button>
                 </div>
-                <label>
-                  Decision provider
-                  <select value={decisionProvider} onChange={(event) => {
-                    onProviderSettingsChange({
-                      ...providerSettings,
-                      decisionProvider: event.target.value === 'local' ? 'local' : 'azure',
-                    });
-                  }}>
-                    <option value="azure">Azure Foundry</option>
-                    <option value="local">Foundry Local</option>
-                  </select>
-                </label>
                 {decisionProvider === 'azure' ? (
                   <ConnectionKeyControls
                     key={`decision:${providerSettings.decisionEndpoint}`}
@@ -997,18 +1008,12 @@ export function SettingsPanel({
                   </ConnectionKeyControls>
                 ) : (
                   <div className="local-chat-provider">
-                    <p className="connection-note">Run Decision on this PC. No API key is required.</p>
-                    {providerSettings.localDecisionModel && <p className="connection-note">
-                      Selected model: <code>{providerSettings.localDecisionModel}</code>
-                    </p>}
-                    <LocalModelControls kind="decision" savedModel={providerSettings.localDecisionModel} onUse={onUseLocalDecisionModel} />
-                    <button className="secondary-button connection-key-test" type="button" onClick={() => onTestDecision()}
-                      disabled={!providerSettings.localDecisionModel || connectionTests.decision.pending}>
-                      {connectionTests.decision.pending ? 'Testing…' : 'Test'}
-                    </button>
+                    <LocalModelControls kind="decision" savedModel={providerSettings.localDecisionModel}
+                      onUse={onUseLocalDecisionModel} ready={Boolean(providerSettings.localDecisionModel)}
+                      test={connectionTests.decision} onTest={onTestDecision} />
                   </div>
                 )}
-                {statusTest('decision')}
+                {decisionProvider === 'azure' && statusTest('decision')}
               </div>
             </section>
 

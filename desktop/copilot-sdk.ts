@@ -50,6 +50,7 @@ import type { BrowserAction, EmbeddedResearchBrowser } from './browser-page-read
 import { startDecisionActivity, type DecisionConnection, type DecisionCoverageCache } from './decision-coverage';
 import {
   FoundryResponseError,
+  LOCAL_SETUP_MAX_TOKENS,
   OBSERVE_QUOTE_RULE,
   OPERATION_MIN_TOKENS,
   PREPARE_CONTRACT_RULE,
@@ -4846,13 +4847,17 @@ export class CopilotSdkRuntime {
             },
           }],
           deadlineMs: OPERATION_DEADLINES.prepare,
-          maxTokens: SETUP_MIN_TOKENS,
+          maxTokens: LOCAL_SETUP_MAX_TOKENS,
         });
         if (terminalError) throw terminalError;
         if (!submitted) {
-          const parsed: unknown = JSON.parse(unwrapJsonCodeFence(result.content));
-          assertSetupReply(parsed);
-          submitted = parsed;
+          try {
+            const parsed: unknown = JSON.parse(unwrapJsonCodeFence(result.content));
+            assertSetupReply(parsed);
+            submitted = parsed;
+          } catch {
+            throw new FoundryResponseError('invalid_output', 'Foundry returned invalid setup output.', 200, 'invalid_output');
+          }
         }
         return submitted;
       } catch (error) {

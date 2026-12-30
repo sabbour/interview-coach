@@ -303,7 +303,7 @@ function decisionConnection(settings: ActiveConnectionSecrets['decision'] | unde
 function localFoundryAdapters(
   options: LocalFoundryAdapterOptions & Parameters<typeof createFoundryAdapters>[0],
 ) {
-  if (copilotSdkRuntime && foundryLocalChat.toolCallingSupport(options.deployment, options.endpoint) === true) {
+  if (copilotSdkRuntime && chatRoute(options) === 'local_tools') {
     return copilotSdkRuntime.createLocalFoundryAdapters({
       ...options,
       onToolCallingUnavailable: () => {
@@ -312,6 +312,11 @@ function localFoundryAdapters(
     });
   }
   return createFoundryAdapters(options);
+}
+function chatRoute(request: { endpoint: string; deployment: string }) {
+  if (!isLoopbackFoundryEndpoint(request.endpoint)) return 'azure';
+  return copilotSdkRuntime && foundryLocalChat.toolCallingSupport(request.deployment, request.endpoint) === true
+    ? 'local_tools' : 'local_chat';
 }
 let agentRuntimeReady: Promise<void> = Promise.resolve();
 let secretStore: SecretStore;
@@ -793,13 +798,14 @@ function registerIpcHandlers() {
     assertSetupRequest(request);
     const setupSignal = researchBrowser?.setupSignal;
     await agentRuntimeReady;
+    const route = smokeMode ? 'fixture' : chatRoute(request);
     let activities: ReturnType<typeof createActivityRecorder> | undefined;
     recordDiagnostic({
       component: 'setup',
       stage: 'request',
       outcome: 'started',
       reason: 'setup_requested',
-      details: { userTurnCount: request.messages.filter((message) => message.role === 'user').length },
+      details: { route, userTurnCount: request.messages.filter((message) => message.role === 'user').length },
     });
     try {
       const foundryConnection = smokeMode
@@ -1023,6 +1029,7 @@ function registerIpcHandlers() {
         stage: 'reply',
         outcome: 'completed',
         reason: reply.kind,
+        details: { route },
       });
       return result;
     } catch (error) {
@@ -1031,11 +1038,12 @@ function registerIpcHandlers() {
         stage: 'request',
         outcome: 'failed',
         reason: 'setup_failed',
+        details: { route },
         error: diagnosticErrorSummary(error),
       });
       return {
         kind: 'error',
-        message: setupFailureMessage(error),
+        message: setupFailureMessage(error, isLoopbackFoundryEndpoint(request.endpoint)),
         ...(activities ? { activities: activities.snapshot() } : {}),
       };
     }
@@ -1426,7 +1434,7 @@ function registerIpcHandlers() {
   };
   ipcMain.handle('foundryLocal.chatModels', async (event, kind: unknown) => {
     requireTrustedFrame(event);
-    return foundryLocalChat.discover(localModelKind(kind));
+    return foundryLocalChat.discover(localModelKind(kind), true);
   });
 
   ipcMain.handle('foundryLocal.startChatModel', async (event, modelId: unknown, kind: unknown) => {
@@ -1505,11 +1513,13 @@ function registerIpcHandlers() {
   ipcMain.handle('connections.testResponses', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertConnectionTestRequest(request);
+    const route = chatRoute(request);
     recordDiagnostic({
       component: 'provider',
       stage: 'connection_test',
       outcome: 'started',
       reason: 'foundry_test_started',
+      details: { route },
     });
     let reply;
     try {
@@ -1517,7 +1527,10 @@ function registerIpcHandlers() {
       const apiKey = isLoopbackFoundryEndpoint(request.endpoint)
         ? connection.key ?? ''
         : requireConnectionKey(connection);
-      reply = await testResponsesConnection(request, apiKey);
+      const setup = route === 'azure' ? undefined : localFoundryAdapters({
+        endpoint: request.endpoint, deployment: request.deployment, apiKey,
+      }).setup;
+      reply = await testResponsesConnection(request, apiKey, undefined, setup);
     } catch (error) {
       reply = connectionFailureReply('foundry', error);
     }
@@ -1527,7 +1540,7 @@ function registerIpcHandlers() {
       stage: 'connection_test',
       outcome: reply.ok ? 'completed' : 'failed',
       reason: reply.ok ? 'foundry_test_completed' : reply.error ?? 'provider_unavailable',
-      details: { backend: 'foundry' },
+      details: { backend: 'foundry', route },
     });
     return reply;
   });

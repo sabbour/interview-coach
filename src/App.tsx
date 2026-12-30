@@ -518,7 +518,7 @@ function App() {
   const [providerSettingsHydrated, setProviderSettingsHydrated] = useState(!isDesktopApp);
   const [runningLocalModel, setRunningLocalModel] = useState<{ id: string; endpoint: string } | null>(null);
   const [localRestoreError, setLocalRestoreError] = useState('');
-  const responsesTestRevision = useRef(0);
+  const testRevisions = useRef({ responses: 0, decision: 0, speech: 0 });
   const [foundryKeyStatusHydrated, setFoundryKeyStatusHydrated] = useState(!isDesktopApp);
   const [connectionKeyStatuses, setConnectionKeyStatuses] = useState<ConnectionKeyStatuses>({
     foundry: { endpoint: '', configured: false },
@@ -4566,7 +4566,9 @@ function App() {
   };
 
   const changeProviderSettings = (settings: ProviderSettings) => {
-    responsesTestRevision.current++;
+    testRevisions.current.responses++;
+    testRevisions.current.decision++;
+    testRevisions.current.speech++;
     setProviderSettings(settings);
     setConnectionTests({
       responses: { pending: false, message: '', ok: null },
@@ -4576,7 +4578,7 @@ function App() {
   };
 
   const useLocalChatModel = (id: string, endpoint: string) => {
-    responsesTestRevision.current++;
+    testRevisions.current.responses++;
     setRunningLocalModel({ id, endpoint });
     setLocalRestoreError('');
     setProviderSettings((current) => ({ ...current, localDeployment: id, localManaged: true }));
@@ -4587,6 +4589,7 @@ function App() {
   };
 
   const useLocalDecisionModel = (id: string) => {
+    testRevisions.current.decision++;
     setProviderSettings((current) => ({ ...current, localDecisionModel: id }));
     setConnectionTests((current) => ({
       ...current,
@@ -4627,20 +4630,20 @@ function App() {
     key: 'responses' | 'decision' | 'speech',
     test: () => Promise<{ ok: boolean; message: string }>,
   ) => {
-    const revision = key === 'responses' ? ++responsesTestRevision.current : null;
+    const revision = ++testRevisions.current[key];
     setConnectionTests((current) => ({
       ...current,
       [key]: { pending: true, message: 'Testing…', ok: null },
     }));
     try {
       const result = await test();
-      if (revision !== null && revision !== responsesTestRevision.current) return;
+      if (revision !== testRevisions.current[key]) return;
       setConnectionTests((current) => ({
         ...current,
         [key]: { pending: false, message: result.message, ok: result.ok },
       }));
     } catch {
-      if (revision !== null && revision !== responsesTestRevision.current) return;
+      if (revision !== testRevisions.current[key]) return;
       setConnectionTests((current) => ({
         ...current,
         [key]: { pending: false, message: 'Connection test could not run.', ok: false },

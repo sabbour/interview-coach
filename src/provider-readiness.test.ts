@@ -57,5 +57,8 @@ describe('Foundry readiness', () => {
       provider: 'azure', endpoint: settings.responsesEndpoint, deployment: settings.responsesDeployment,
     });
     expect(isFoundryReady(azure, { ...savedKey, configured: false }, newEndpoint)).toBe(false);
+    expect(activeModelConnection({ ...azure, modelProvider: 'local' }, newEndpoint)).toEqual({
+      provider: 'local', endpoint: newEndpoint, deployment: local.localDeployment,
+    });
   });
 });

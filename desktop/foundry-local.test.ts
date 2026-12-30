@@ -174,7 +174,10 @@ describe('Foundry Local model lifecycle', () => {
     const status = await provider.discover();
     expect(status.models.filter((item) => item.defaultVariant).map((item) => item.id)).toEqual(['tool-ready']);
     expect((await provider.discover('decision')).models).toMatchObject([{ id: decision.id, defaultVariant: true }]);
-    expect(status.models.map(({ id, device, cached, supportsToolCalling, runtimeSetupRequired }) =>
+    expect(status.models.find((item) => item.id === 'unsupported-nvidia')).toMatchObject({
+      runtimeUnavailable: true, executionProvider: 'CUDAExecutionProvider', defaultVariant: false,
+    });
+    expect(status.models.filter((item) => !item.runtimeUnavailable).map(({ id, device, cached, supportsToolCalling, runtimeSetupRequired }) =>
       [id, device, cached, supportsToolCalling, runtimeSetupRequired])).toEqual([
       ['gpu-variant', 'GPU', true, true, true],
       ['tool-ready', 'CPU', true, true, false],

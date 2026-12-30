@@ -24,7 +24,9 @@ describe('synthetic cloud connection tests', () => {
         model: 'qwen3-vl-8b-instruct-generic-cpu:2',
         choices: [{
           finish_reason: 'stop',
-          message: { content: '{"ok":true}' },
+          message: { content: JSON.stringify({
+            kind: 'question', message: 'Which stage?', choices: [], optional: false, role: '', interviewType: '',
+          }) },
         }],
       }), { headers: { 'content-type': 'application/json' } });
     }) as unknown as typeof globalThis.fetch;
@@ -35,9 +37,47 @@ describe('synthetic cloud connection tests', () => {
     }, '', fetch)).resolves.toEqual({
       ok: true,
       backend: 'foundry',
-      message: 'Foundry connection works.',
+      message: 'This model completed a sample Setup on this PC.',
     });
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('tests the selected Setup route across local, Azure, and local again', async () => {
+    const local = { endpoint: 'http://127.0.0.1:54722/v1', deployment: 'local-model' };
+    const azure = { endpoint: 'https://example.services.ai.azure.com', deployment: 'cloud' };
+    const routes: string[] = [];
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      routes.push(`${new URL(String(url)).hostname}:${body.model}`);
+      if (body.model === 'cloud') {
+        return Response.json({ status: 'completed', output_text: body.instructions.startsWith('Return only')
+          ? '{"ok":true}' : '{"kind":"question","message":"Which stage?","choices":[],"optional":false,"role":"","interviewType":""}' });
+      }
+      return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+    });
+    for (const target of [local, azure, local]) {
+      const apiKey = target === azure ? 'test-key' : '';
+      const result = await testResponsesConnection(target, apiKey, fetch);
+      expect(result.ok).toBe(target === azure);
+      const setup = createFoundryAdapters({ ...target, apiKey, fetch }).setup([{ role: 'user', text: 'Practice' }]);
+      if (target === azure) await expect(setup).resolves.toMatchObject({ kind: 'question' });
+      else await expect(setup).rejects.toMatchObject({ reason: 'invalid_output' });
+    }
+    expect(routes).toEqual(['127.0.0.1:local-model', '127.0.0.1:local-model',
+      'example.services.ai.azure.com:cloud', 'example.services.ai.azure.com:cloud',
+      '127.0.0.1:local-model', '127.0.0.1:local-model']);
+  });
+
+  it.each([400, 500])('reports a local context rejection without the provider message (HTTP %i)', async (status) => {
+    const fetch = vi.fn(async () => Response.json({
+      error: { message: "private text exceeds the model's maximum context length of 4096 tokens" },
+    }, { status }));
+    const result = await testResponsesConnection({ endpoint: 'http://localhost:5000', deployment: 'test' }, '', fetch);
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain('context limit');
+    expect(result.message).toContain(`HTTP ${status}`);
+    expect(result.message).not.toContain('private');
+    expect(fetch).toHaveBeenCalledOnce();
   });
 
   it('uses the API key header and returns no key on failure', async () => {

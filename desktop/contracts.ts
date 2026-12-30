@@ -407,6 +407,11 @@ export type FoundryLocalChatModel = {
   device: 'CPU' | 'GPU' | 'NPU' | null;
   defaultVariant: boolean;
   runtimeSetupRequired: boolean;
+  runtimeUnavailable?: boolean;
+  executionProvider?: string;
+  downloadMb?: number;
+  cachedBytes?: number;
+  contextLength?: number;
   cached: boolean;
   supportsToolCalling: boolean | null;
 };
@@ -418,6 +423,14 @@ export type FoundryLocalChatDownloadStatus = {
   message: string;
 };
 export type FoundryLocalChatStatusReply = {
+  hardware?: {
+    cpu: string;
+    gpu?: string;
+    npu?: string;
+    freeDisk?: number;
+    freeRam: number;
+    totalRam: number;
+  };
   endpoint: string;
   models: readonly FoundryLocalChatModel[];
   selectedModel: string | null;

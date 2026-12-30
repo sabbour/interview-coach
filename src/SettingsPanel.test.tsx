@@ -109,7 +109,7 @@ describe('SettingsPanel', () => {
     expect(provider('azure')).toContain('type="password"');
     expect(provider('azure')).toContain('azure-model');
     expect(provider('azure')).not.toContain('local-model');
-    expect(provider('local')).toContain('Discover local models');
+    expect(provider('local')).toContain('Choose model');
     expect(provider('local')).toContain('local-model');
     expect(provider('local')).not.toContain('type="password"');
     expect(provider('local')).not.toContain('azure-model');
@@ -166,9 +166,30 @@ describe('SettingsPanel', () => {
     expect(markup).toContain('Tools ready');
     expect(markup).toContain('Downloading model');
     expect(markup).toContain('ready-opaque:2');
-    expect(markup).toContain('GPU variant');
-    expect(markup).toContain('installs the runtime');
+    expect(markup).toContain('installs the GPU runtime');
     expect(markup).toContain('Cancel download');
+  });
+
+  it.each(['chat', 'decision'] as const)('compares %s hardware without treating a catalog entry as a successful test', (kind) => {
+    const model = {
+      alias: 'model', id: 'model-cuda:1', displayName: 'Model', cached: false,
+      device: 'GPU' as const, runtimeSetupRequired: false, defaultVariant: true,
+      executionProvider: 'CUDAExecutionProvider', runtimeUnavailable: true, downloadMb: 500,
+      supportsToolCalling: true,
+    };
+    const markup = renderToStaticMarkup(<FoundryLocalChatPicker kind={kind}
+      status={{ models: [model], selectedModel: null, serviceRunning: false, endpoint: '', download: null,
+        hardware: { cpu: 'Test CPU', gpu: 'Test GPU', npu: 'Test NPU', freeRam: 2 ** 32, totalRam: 2 ** 33 } }}
+      selectedModel={model.id} toolsOnly={false} busy={false} message=""
+      onSelect={noOp} onToolsOnlyChange={noOp} onRefresh={noOp} onUse={noOp} onDownload={noOp}
+      onCancelDownload={noOp} onRetryDownload={noOp} />);
+    expect(markup).toContain('No CUDA runtime found');
+    expect(markup).toContain('500 MB');
+    expect(markup).toContain('Installed size unknown');
+    expect(markup).toContain('4.0 GiB free of 8.0 GiB');
+    expect(markup).toContain('Test NPU');
+    expect(markup).not.toContain('Download model');
+    expect(markup).not.toContain('Use this model');
   });
 
   it('switches Decision independently of the chat connection controls', () => {

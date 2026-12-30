@@ -142,7 +142,7 @@ export class FoundryResponseError extends AgentAdapterError {
     code: ConstructorParameters<typeof AgentAdapterError>[0],
     message: string,
     readonly status: number,
-    readonly reason?: 'max_output_tokens' | 'request_rejected' | 'not_found' | 'invalid_output' | 'incomplete_output',
+    readonly reason?: 'max_output_tokens' | 'context_length' | 'request_rejected' | 'not_found' | 'invalid_output' | 'incomplete_output',
     readonly requestId?: string,
     readonly providerCode?: string,
     readonly providerParam?: string,
@@ -505,6 +505,11 @@ export async function requestFoundryLocalChatCompletion(
     if (!response.ok) {
       const error = isRecord(parsed) && isRecord(parsed.error) ? parsed.error : {};
       diagnostic.providerError = error;
+      if ((response.status === 400 || response.status === 500)
+        && (error.code === 'context_length_exceeded'
+          || (typeof error.message === 'string' && /exceeds the model's maximum context length/i.test(error.message)))) {
+        throw new FoundryResponseError('invalid_input', 'The request exceeds the local model context.', response.status, 'context_length');
+      }
       throw adapterError(
         response.status,
         diagnostic.requestId,
@@ -544,6 +549,7 @@ export const OPERATION_MIN_TOKENS: Readonly<Record<ResponsesRequest['operation']
   proposeProbe: 4_096,
 };
 const CONNECTION_TEST_MAX_OUTPUT_TOKENS = 1_024;
+export const LOCAL_SETUP_MAX_TOKENS = 1_024;
 
 async function requestFoundryText(
   send: ReturnType<typeof createFoundryRequest>,
@@ -747,7 +753,7 @@ export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapte
           + 'Return only JSON. Do not use Markdown or code fences. Match this JSON schema: '
           + JSON.stringify(setupSchema),
         input: serializedInput,
-        max_output_tokens: 8192,
+        max_output_tokens: isLoopbackFoundryEndpoint(options.endpoint) ? LOCAL_SETUP_MAX_TOKENS : 8192,
       }, OPERATION_DEADLINES.prepare, diagnostic,
       () => { stage = 'request'; reason = 'request_failed'; },
       () => { stage = 'output'; },

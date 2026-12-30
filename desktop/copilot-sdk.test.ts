@@ -30,6 +30,7 @@ import {
   uniquePacketNames,
 } from './copilot-sdk';
 import { PublicFetchError } from './web-fetch';
+import { testResponsesConnection } from './provider-connections';
 
 const amazonCompany = 'Amazon Web Services';
 const amazonRole = 'Principal Technical Product Manager Agentic AI';
@@ -116,6 +117,26 @@ describe('Copilot SDK helpers and transport invariants', () => {
         }),
       ]),
     });
+  });
+
+  it('rejects prose in both the local Settings test and the Setup tool route', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({
+      choices: [{ message: { content: 'Private model prose' } }],
+    }));
+    const options = { endpoint: 'http://127.0.0.1:54321/v1', deployment: 'local-model', apiKey: '', fetch };
+    const runtime = new CopilotSdkRuntime({ userDataPath: path.resolve('desktop', 'test-local-tools') });
+    const { setup } = runtime.createLocalFoundryAdapters(options);
+    const reply = await testResponsesConnection(options, '', fetch, setup);
+    expect(reply.ok).toBe(false);
+    expect(reply.message).toContain('Setup format');
+    expect(reply.message).not.toContain('Private');
+    await expect(setup([{ role: 'user', text: 'Practice' }])).rejects.toMatchObject({ reason: 'invalid_output' });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetch.mock.calls) {
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        model: 'local-model', max_tokens: 1024, tools: [{ function: { name: 'submit_setup_reply' } }],
+      });
+    }
   });
 
   it('reports tool rejection and falls back to local plain chat', async () => {

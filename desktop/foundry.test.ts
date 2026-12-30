@@ -404,12 +404,15 @@ describe('Foundry Responses adapter', () => {
         stage: 'process',
         outcome: 'failed',
         reason: 'private-answer',
-        details: { platform: 'private-platform' },
-        error: diagnosticErrorSummary(new Error('private-answer')),
+        details: { platform: 'private-platform', route: 'local_tools', deployment: 'private-model' },
+        error: diagnosticErrorSummary({ name: 'FoundryResponseError', status: 500, reason: 'private-reason', message: 'private-answer' }),
       });
       const contents = readFileSync(filename, 'utf8');
       expect(contents).not.toContain('private');
       expect(contents).not.toContain('private-platform');
+      expect(JSON.parse(contents.trim().split('\n').at(-1)!)).toMatchObject({
+        details: { route: 'local_tools' }, error: { status: 500 },
+      });
       const blockedLog = createDiagnosticLog(filename);
       blockedLog.write(entry);
       blockedLog.write(entry);

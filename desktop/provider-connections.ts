@@ -1,4 +1,5 @@
 import { AgentAdapterError } from '@agent-core';
+import { isLoopbackFoundryEndpoint } from './contracts';
 import type {
   ConnectionErrorCode,
   ConnectionTestReply,
@@ -8,6 +9,7 @@ import type {
 import { createDecisionShadowClient } from './decision-shadow';
 import {
   FoundryResponseError,
+  createFoundryAdapters,
   testFoundryResponsesConnection,
 } from './foundry';
 import {
@@ -133,6 +135,12 @@ function failure(
 ): ConnectionTestReply {
   const code = safeConnectionError(error);
   if (backend === 'foundry' && error instanceof FoundryResponseError) {
+    if (error.reason === 'context_length') {
+      return {
+        ok: false, backend, error: 'provider_unavailable',
+        message: `The request exceeds the local model's context limit. Shorten the input or choose a model with a larger context.${foundryDiagnostic(error)}`,
+      };
+    }
     if (error.reason === 'max_output_tokens') {
       return {
         ok: false,
@@ -194,7 +202,10 @@ export function connectionFailureReply(
   return failure(backend, error);
 }
 
-export function setupFailureMessage(error: unknown): string {
+export function setupFailureMessage(error: unknown, local = false): string {
+  if (local && error instanceof FoundryResponseError && error.reason === 'invalid_output') {
+    return 'The local model replied, but the reply did not match the Setup format. Choose another chat model in Settings.';
+  }
   if (error instanceof SetupContractError) {
     return `Setup reply failed local contract validation: ${error.message}`;
   }
@@ -255,7 +266,19 @@ export async function testResponsesConnection(
   input: { endpoint: string; deployment: string },
   apiKey: string,
   fetch?: typeof globalThis.fetch,
+  localSetup?: ReturnType<typeof createFoundryAdapters>['setup'],
 ) {
+  if (isLoopbackFoundryEndpoint(input.endpoint)) {
+    try {
+      const setup = localSetup ?? createFoundryAdapters({ ...input, apiKey, fetch }).setup;
+      await setup([{ role: 'user', text: 'I want to practice an interview for a product manager role.' }]);
+      return reply('foundry', 'This model completed a sample Setup on this PC.');
+    } catch (error) {
+      return {
+        ok: false, backend: 'foundry', error: safeConnectionError(error), message: setupFailureMessage(error, true),
+      } satisfies ConnectionTestReply;
+    }
+  }
   try {
     await testFoundryResponsesConnection({
       endpoint: input.endpoint,

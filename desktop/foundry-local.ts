@@ -1,8 +1,10 @@
 import path from 'node:path';
-import { homedir } from 'node:os';
+import { cpus, freemem, homedir, totalmem } from 'node:os';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { existsSync, readdirSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir, stat, statfs } from 'node:fs/promises';
 import {
   AudioSession,
   DecisionSession,
@@ -56,7 +58,37 @@ const defaultAudioSdk: FoundryLocalAudioSdk = {
 const SAMPLE_RATE = 16_000;
 const FRAME_SAMPLES = 320;
 
+async function windowsAccelerators() {
+  if (process.platform !== 'win32' || !process.env.SystemRoot) return {};
+  const shell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  try {
+    const { stdout } = await promisify(execFile)(shell, ['-NoProfile', '-NonInteractive', '-Command', `
+      $ErrorActionPreference = 'Stop'
+      [Console]::OutputEncoding = [Text.Encoding]::UTF8
+      $gpu = Get-CimInstance Win32_VideoController -Filter "Status='OK'"
+      $npu = Get-CimInstance Win32_PnPEntity -Filter "Status='OK' AND (PNPClass='ComputeAccelerator' OR PNPClass='NeuralProcessor')"
+      @{ gpu = $gpu.Name -join ', '; npu = $npu.Name -join ', ' } | ConvertTo-Json -Compress
+    `], { windowsHide: true, timeout: 5000 });
+    const devices = JSON.parse(stdout);
+    return { gpu: String(devices.gpu || ''), npu: String(devices.npu || '') };
+  } catch {
+    console.warn('Windows could not report the GPU and NPU.');
+    return {};
+  }
+}
+
+async function cachedModelBytes(directory: string) {
+  const files = await readdir(directory, { recursive: true, withFileTypes: true });
+  let bytes = 0;
+  for (const file of files) {
+    if (file.isFile()) bytes += (await stat(path.join(file.parentPath, file.name))).size;
+  }
+  return bytes;
+}
+
 export class FoundryLocalChatProvider {
+  private accelerators?: ReturnType<typeof windowsAccelerators>;
+  private cacheDir = '';
   private manager: FoundryLocalManager | null = null;
   private readonly selectedModels = new Map<FoundryLocalModelKind, string>();
   private readonly starts = new Map<string, Promise<FoundryLocalChatStatusReply>>();
@@ -79,10 +111,11 @@ export class FoundryLocalChatProvider {
     if (this.manager) return this.manager;
     const createManager = this.options.createManager ?? createFoundryLocalManager;
     const dataPath = path.join(this.options.appDataPath, 'foundry-local');
+    this.cacheDir = this.options.modelCacheDir ?? modelCacheForPicker(path.join(dataPath, 'models'));
     this.manager = createManager({
       appName: 'InterviewCoach',
       appDataDir: dataPath,
-      modelCacheDir: this.options.modelCacheDir ?? modelCacheForPicker(path.join(dataPath, 'models')),
+      modelCacheDir: this.cacheDir,
       logsDir: path.join(dataPath, 'logs'),
       libraryPath: resolveFoundryLocalLibraryPath(this.options),
       useSharedHost: true,
@@ -108,7 +141,7 @@ export class FoundryLocalChatProvider {
     };
   }
 
-  async discover(kind: FoundryLocalModelKind = 'chat'): Promise<FoundryLocalChatStatusReply> {
+  async discover(kind: FoundryLocalModelKind = 'chat', includeHardware = false): Promise<FoundryLocalChatStatusReply> {
     const manager = this.getManager();
     const executionProviders = this.executionProviders(manager);
     const models = await manager.catalog.getModels();
@@ -117,21 +150,26 @@ export class FoundryLocalChatProvider {
       const choices = (modelVariants.length ? modelVariants : [model]).flatMap((choice) => {
         if (!matchesModelTask(choice, kind, model)) return [];
         const { device, ep, compatible } = this.modelRuntime(choice, executionProviders);
-        if (!compatible) return [];
+        const { fileSizeMb, executionProvider, runtime, contextLength } = choice.info;
         return [{
           alias: choice.alias || choice.info.alias || model.alias || model.info.alias,
           id: choice.id,
-          displayName: model.info.displayName || choice.info.displayName || choice.alias,
+          displayName: choice.info.displayName || model.info.displayName || choice.alias,
           device: device === 'GPU' || device === 'NPU' || device === 'CPU' ? device : null,
           runtimeSetupRequired: ep?.isRegistered === false,
+          ...(!compatible ? { runtimeUnavailable: true } : {}),
+          executionProvider: runtime?.executionProvider ?? executionProvider,
+          downloadMb: fileSizeMb && fileSizeMb > 0 ? fileSizeMb : undefined,
+          contextLength: contextLength && contextLength > 0 ? contextLength : undefined,
           cached: choice.isCached,
           supportsToolCalling: this.toolCallingOverrides.get(choice.id) ?? choice.supportsToolCalling ?? null,
         }];
       });
-      const preferred = choices.find((choice) => choice.id === model.id && choice.cached)
-        ?? choices.find((choice) => choice.cached)
-        ?? choices.find((choice) => choice.id === model.id)
-        ?? choices[0];
+      const available = choices.filter((choice) => !choice.runtimeUnavailable);
+      const preferred = available.find((choice) => choice.id === model.id && choice.cached)
+        ?? available.find((choice) => choice.cached)
+        ?? available.find((choice) => choice.id === model.id)
+        ?? available[0] ?? choices[0];
       return choices.map((choice) => ({ ...choice, defaultVariant: choice === preferred }));
     })
       .filter((model, index, all) => model.id && all.findIndex((other) => other.id === model.id) === index)
@@ -142,13 +180,35 @@ export class FoundryLocalChatProvider {
       this.toolCallingByModel.clear();
       for (const model of variants) this.toolCallingByModel.set(model.id, model.supportsToolCalling);
     }
-    return {
+    const status: FoundryLocalChatStatusReply = {
       endpoint: this.endpoint(manager.urls),
       models: variants,
       selectedModel: this.selectedModels.get(kind) ?? null,
       serviceRunning: manager.isWebServiceRunning,
       download: this.downloadKind === kind ? this.downloadStatus : null,
     };
+    if (includeHardware || this.accelerators) {
+      this.accelerators ??= windowsAccelerators();
+      const disk = await statfs(existsSync(this.cacheDir) ? this.cacheDir : path.dirname(this.cacheDir))
+        .catch(() => undefined);
+      status.hardware = {
+        ...await this.accelerators,
+        cpu: cpus()[0]?.model || process.arch,
+        freeRam: freemem(), totalRam: totalmem(),
+        freeDisk: disk ? disk.bavail * disk.bsize : undefined,
+      };
+      for (const variant of status.models) {
+        if (status.download?.state === 'downloading') break;
+        if (!variant.cached) continue;
+        try {
+          const model = await manager.catalog.getModelVariant(variant.id);
+          variant.cachedBytes = await cachedModelBytes(model.path);
+        } catch {
+          console.warn('Foundry Local could not measure the cached model files.');
+        }
+      }
+    }
+    return status;
   }
 
   private async loadModel(modelId: string, kind: FoundryLocalModelKind) {
