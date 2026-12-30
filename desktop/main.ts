@@ -867,6 +867,7 @@ function registerIpcHandlers() {
               apiKey,
               setupFailureLog,
             }).setup(request.messages, {
+              reviewPlan: request.reviewPlan,
               packetExcerpts: request.excerpts,
             }),
             sources: undefined,
@@ -888,7 +889,7 @@ function registerIpcHandlers() {
       const { reply, sources } = setupResult;
       assertSetupReply(reply);
       const company = reply.company?.trim() || request.company?.trim() || 'Not specified';
-      if (!smokeMode && !setupSignal?.aborted
+      if (!smokeMode && !request.reviewPlan && !setupSignal?.aborted
         && request.conversationId && reply.kind === 'plan' && reply.role.trim()) {
         const conversationId = request.conversationId;
         const userText = request.messages

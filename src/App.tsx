@@ -475,6 +475,9 @@ function App() {
   const [setupPending, setSetupPending] = useState(false);
   const [setupMessages, setSetupMessages] = useState<SetupTurn[]>([]);
   const [setupReply, setSetupReply] = useState<SetupReply | null>(null);
+  const [localReview, setLocalReview] = useState<{
+    turns: SetupTurn[]; role: string; company: string; interviewType: string;
+  } | null>(null);
   const [setupChatPending, setSetupChatPending] = useState(false);
   const [setupChatFailed, setSetupChatFailed] = useState(false);
   const [setupPendingPacketSources, setSetupPendingPacketSources] = useState<PacketSourceStatus[]>([]);
@@ -2838,7 +2841,7 @@ function App() {
     }
     stopAudio();
     stopRecognition(true);
-    const normalizedRole = titleCase(role);
+    const normalizedRole = !sample && modelConnection.provider === 'local' ? role.trim() : titleCase(role);
     try {
       let nextSession = createSession(
         brief,
@@ -2943,6 +2946,7 @@ function App() {
       setupCompanyRef.current = null;
       setSetupResearch(null);
       setSetupMessages([]);
+      setLocalReview(null);
       setSetupReply(null);
       setSetupChatFailed(false);
       setSetupChoice('');
@@ -2967,7 +2971,7 @@ function App() {
     }
   };
 
-  const requestSetupReply = async (turns: SetupTurn[], activePackets: Packet[] = packet) => {
+  const requestSetupReply = async (turns: SetupTurn[], activePackets: Packet[] = packet, reviewPlan = false) => {
     if (setupChatPendingRef.current) return;
     setupChatPendingRef.current = true;
     setSetupChatPending(true);
@@ -3002,12 +3006,21 @@ function App() {
         messages: wireMessages,
         endpoint: modelConnection.endpoint,
         deployment: modelConnection.deployment,
+        ...(reviewPlan ? { reviewPlan: true as const } : {}),
         ...(modelConnection.provider === 'local' && providerSettings.localManaged && providerSettings.localWebSearch
           ? { localWebSearch: true } : {}),
         ...(excerpts.length > 0 ? { excerpts } : {}),
       });
       if (generation !== setupChatGeneration.current) return;
       mergeActivities(reply.activities);
+      if (reviewPlan) {
+        setSetupActivityTarget(null);
+        setLocalReview({ turns, role: reply.kind === 'error' ? '' : reply.role,
+          company: reply.kind === 'error' ? '' : reply.company ?? '',
+          interviewType: reply.kind === 'error' ? '' : reply.interviewType });
+        if (reply.kind === 'error') setSetupMessage(`${reply.message} Enter the practice details below.`);
+        return;
+      }
       if (reply.kind === 'error') {
         setSetupChatFailed(true);
         setSetupMessage(reply.message);
@@ -3035,6 +3048,11 @@ function App() {
       );
     } catch {
       if (generation !== setupChatGeneration.current) return;
+      if (reviewPlan) {
+        setLocalReview({ turns, role: '', company: '', interviewType: '' });
+        setSetupMessage('Could not read the plan. Enter the practice details below.');
+        return;
+      }
       setSetupChatFailed(true);
       setSetupMessage('Setup stopped before a reply arrived. Select Retry.');
     } finally {
@@ -3074,6 +3092,7 @@ function App() {
     setPacket([]);
     setSentPacketIds([]);
     setSetupMessages([]);
+    setLocalReview(null);
     setSetupReply(null);
     setSetupChoice('');
     setSetupMessage('');
@@ -3117,6 +3136,26 @@ function App() {
     .map((message) => message.text)
     .join('\n');
 
+  const startFromSetup = () => {
+    if (modelConnection.provider === 'local' && setupMessages.length && setupReply) {
+      if (localReview?.turns !== setupMessages) {
+        void requestSetupReply(setupMessages, packet, true);
+      } else if (localReview.role.trim() && localReview.interviewType.trim()) {
+        void startInterview(setupPlanBrief(), localReview.role.trim(), localReview.interviewType.trim(),
+          packet, undefined, false, practiceMode, localReview.company.trim() || 'Not specified');
+      } else {
+        setSetupMessage('Enter the role and interview stage before starting practice.');
+      }
+      return;
+    }
+    if (setupReply?.kind !== 'plan') {
+      setSetupMessage('Add a role and interview stage before you start practice.');
+      return;
+    }
+    void startInterview(setupPlanBrief() || `${setupReply.role}\n${setupReply.interviewType}`,
+      setupReply.role, setupReply.interviewType, packet);
+  };
+
   const runSetupCommand = (command: SetupCommand) => {
     if (command.name === '/interview' || command.name === '/case' || command.name === '/writing') {
       clearSetupDraft();
@@ -3151,12 +3190,7 @@ function App() {
       return;
     }
     clearSetupDraft();
-    if (setupReply?.kind !== 'plan' || !setupReply.role.trim() || !setupReply.interviewType.trim()) {
-      setSetupMessage('Add a role and interview stage before you start practice.');
-      return;
-    }
-    const brief = setupPlanBrief() || `${setupReply.role}\n${setupReply.interviewType}`;
-    void startInterview(brief, setupReply.role, setupReply.interviewType, packet);
+    startFromSetup();
   };
 
   const handleSetupCommandText = (value: string) => {
@@ -3272,6 +3306,7 @@ function App() {
     }
     setPrepareInterviewId(null);
     setSetupMessages(nextTurns);
+    setLocalReview(null);
     setSetupReply(null);
     setSetupChoice('');
     draftRef.current = '';
@@ -4474,6 +4509,7 @@ function App() {
     setupChatPendingRef.current = false;
     setSetupChatPending(false);
     setSetupMessages([]);
+    setLocalReview(null);
     setSetupReply(null);
     setSetupChatFailed(false);
     setSetupChoice('');
@@ -4751,7 +4787,9 @@ function App() {
   };
 
   const renderSetupActions = () => {
-    if (setupReply?.kind === 'question' && !setupChatPending) {
+    const local = modelConnection.provider === 'local';
+    const review = local && localReview?.turns === setupMessages ? localReview : null;
+    if (!local && setupReply?.kind === 'question' && !setupChatPending) {
       return (
         <div className="setup-picker" aria-label="Suggested answers">
           {setupReply.choices.map((choice) => (
@@ -4788,9 +4826,17 @@ function App() {
         </div>
       );
     }
-    if (setupReply?.kind === 'plan' && setupResearch?.status !== 'running') {
+    if (setupReply && (local || setupReply.kind === 'plan') && setupResearch?.status !== 'running') {
       return (
         <div className="setup-plan">
+          {review && <fieldset className="setup-review">
+            <legend>Review practice details</legend>
+            {(['role', 'company', 'interviewType'] as const).map(key => <label key={key}>
+              {key === 'interviewType' ? 'Interview stage' : key === 'company' ? 'Company (optional)' : 'Role'}
+              <input value={review[key]} maxLength={key === 'interviewType' ? 80 : 200}
+                onChange={event => setLocalReview({ ...review, [key]: event.target.value })} />
+            </label>)}
+          </fieldset>}
           <div className="mode-picker" role="group" aria-label="Practice mode">
             {(['interview', 'case', 'writing'] as const).map((mode) => (
               <button
@@ -4807,16 +4853,9 @@ function App() {
           <button
             type="button"
             className="primary-button setup-action setup-start-button"
-            disabled={setupPending || setupChatPending || packetExtracting || Boolean(draft.trim()) || unsentPackets.length > 0 || setupDictationListening || setupDictationPending || speechCapturePending}
-            onClick={() => {
-              const userText = setupMessages
-                .filter((message) => message.role === 'user' && !message.syntheticOnly)
-                .map((message) => message.text)
-                .join('\n');
-              const brief = userText || `${setupReply.role}\n${setupReply.interviewType}`;
-              void startInterview(brief, setupReply.role, setupReply.interviewType, packet);
-            }}
-          >{setupPending ? 'Preparing practice…' : 'Start practice'}</button>
+            disabled={setupPending || setupChatPending || packetExtracting || Boolean(draft.trim()) || unsentPackets.length > 0 || setupDictationListening || setupDictationPending || speechCapturePending || Boolean(review && (!review.role.trim() || !review.interviewType.trim()))}
+            onClick={startFromSetup}
+          >{setupPending ? 'Preparing practice…' : review ? 'Confirm and start practice' : 'Start practice'}</button>
           <span className="setup-plan-hint">Send a message below to change the plan.</span>
         </div>
       );

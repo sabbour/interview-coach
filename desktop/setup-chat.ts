@@ -31,7 +31,7 @@ export type SetupSourceSummary = {
   }[];
 };
 export type SetupReply = {
-  kind: 'question' | 'plan';
+  kind: 'question' | 'plan' | 'draft';
   message: string;
   choices: string[];
   optional: boolean;
@@ -41,6 +41,7 @@ export type SetupReply = {
 };
 export type SetupRequest = {
   requestId: string;
+  reviewPlan?: true;
   localWebSearch?: true;
   conversationId?: string;
   company?: string;
@@ -186,11 +187,12 @@ function validSetupSources(value: unknown): value is SetupSourceSummary {
 
 export function assertSetupRequest(value: unknown): asserts value is SetupRequest {
   const requiredKeys = ['requestId', 'messages', 'endpoint', 'deployment'];
-  const allowedKeys = [...requiredKeys, 'excerpts', 'conversationId', 'company', 'localWebSearch'];
+  const allowedKeys = [...requiredKeys, 'excerpts', 'conversationId', 'company', 'localWebSearch', 'reviewPlan'];
   if (!record(value)
     || !requiredKeys.every((key) => Object.hasOwn(value, key))
     || !Object.keys(value).every((key) => allowedKeys.includes(key))
     || (value.localWebSearch !== undefined && value.localWebSearch !== true)
+    || (value.reviewPlan !== undefined && value.reviewPlan !== true)
     || !text(value.requestId, 128)
     || (value.conversationId !== undefined
       && (!text(value.conversationId, 128) || !/^[A-Za-z0-9:_-]+$/.test(value.conversationId)))
@@ -203,7 +205,8 @@ export function assertSetupRequest(value: unknown): asserts value is SetupReques
       && (message.role === 'user' || message.role === 'assistant')
       && text(message.text, 4000))
     || value.messages.reduce((total: number, message: SetupMessage) => total + message.text.length, 0) > 10_000
-    || value.messages[value.messages.length - 1].role !== 'user'
+    || (!value.reviewPlan && value.messages[value.messages.length - 1].role !== 'user')
+    || !value.messages.some((message: SetupMessage) => message.role === 'user')
     || !validSetupExcerpts(value.excerpts)) {
     throw new Error('Invalid setup request.');
   }
@@ -217,11 +220,11 @@ export function assertSetupReply(value: unknown): asserts value is SetupReply {
   if (value.company !== undefined && (typeof value.company !== 'string' || value.company.length > 200)) {
     throw new SetupContractError('The setup reply company must be 200 characters or fewer.');
   }
-  if (value.kind !== 'question' && value.kind !== 'plan') {
-    throw new SetupContractError('The setup reply kind must be question or plan.');
+  if (value.kind !== 'question' && value.kind !== 'plan' && value.kind !== 'draft') {
+    throw new SetupContractError('Invalid setup reply kind.');
   }
-  if (!text(value.message, 1000)) {
-    throw new SetupContractError('The setup reply message must contain 1 to 1000 characters.');
+  if (!text(value.message, value.kind === 'question' ? 4000 : 1000)) {
+    throw new SetupContractError('Invalid setup reply message length.');
   }
   if (!Array.isArray(value.choices) || value.choices.length > 6
     || !value.choices.every((choice: unknown) => text(choice, 100))

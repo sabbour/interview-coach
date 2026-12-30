@@ -119,7 +119,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
     });
   });
 
-  it('rejects prose in both Settings and Setup for a tool-capable local model', async () => {
+  it('preserves a local conversational reply but rejects it as a structured plan', async () => {
     const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({
       choices: [{ message: { content: 'Private model prose' } }],
     }));
@@ -130,13 +130,10 @@ describe('Copilot SDK helpers and transport invariants', () => {
     expect(reply.ok).toBe(false);
     expect(reply.message).toContain('Setup format');
     expect(reply.message).not.toContain('Private');
-    await expect(setup([{ role: 'user', text: 'Practice' }])).rejects.toMatchObject({ reason: 'invalid_output' });
+    await expect(setup([{ role: 'user', text: 'Practice' }])).resolves.toMatchObject({ message: 'Private model prose' });
     expect(fetch).toHaveBeenCalledTimes(2);
-    for (const [, init] of fetch.mock.calls) {
-      expect(JSON.parse(String(init?.body))).toMatchObject({
-        model: 'local-model', response_format: { type: 'json_object' },
-      });
-    }
+    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body)).response_format).toEqual({ type: 'json_object' });
+    expect(JSON.parse(String(fetch.mock.calls[1][1]?.body))).not.toHaveProperty('response_format');
   });
 
   it('reports tool rejection and falls back to local plain chat', async () => {

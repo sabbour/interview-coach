@@ -69,7 +69,7 @@ describe('synthetic cloud connection tests', () => {
       expect(result.ok).toBe(target === azure);
       const setup = createFoundryAdapters({ ...target, apiKey, fetch }).setup([{ role: 'user', text: 'Practice' }]);
       if (target === azure) await expect(setup).resolves.toMatchObject({ kind: 'question' });
-      else await expect(setup).rejects.toMatchObject({ reason: 'invalid_output' });
+      else await expect(setup).resolves.toMatchObject({ kind: 'question', message: '{"ok":true}' });
     }
     expect(routes).toEqual(['127.0.0.1:local-model', '127.0.0.1:local-model',
       'example.services.ai.azure.com:cloud', 'example.services.ai.azure.com:cloud',

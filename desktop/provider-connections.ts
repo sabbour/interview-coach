@@ -271,7 +271,7 @@ export async function testResponsesConnection(
   if (isLoopbackFoundryEndpoint(input.endpoint)) {
     try {
       const setup = localSetup ?? createFoundryAdapters({ ...input, apiKey, fetch }).setup;
-      const plan = await setup([{ role: 'user', text: 'Practice a phone screen for a product manager role at Alpine.' }]);
+      const plan = await setup([{ role: 'user', text: 'Practice a phone screen for a product manager role at Alpine.' }], { reviewPlan: true });
       if (plan.kind !== 'plan' || !/product manager/i.test(plan.role)
         || !/phone/i.test(plan.interviewType) || plan.company?.toLowerCase() !== 'alpine') {
         return { ok: false, backend: 'foundry', error: 'provider_unavailable',

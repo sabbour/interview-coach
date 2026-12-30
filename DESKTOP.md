@@ -146,7 +146,7 @@ Open **Requirements and this PC** before you download a variant. The catalog est
 
 The download button shows the catalog size for chat, Decision, and transcription models. During a download, Settings shows progress, estimated megabytes transferred, and estimated speed in MB/s. When the catalog has no size, Settings shows the percentage without a speed estimate.
 
-Download a variant, then select **Use this model**. Select **Test Setup** to check that the model identifies the sample role, employer, and stage. Local Setup requests these three fields in JSON mode. The app uses details from the conversation or reference material to build the plan or ask for missing information. Tool-capable models still use tools for research and practice. If you run your own local service, use **Manual loopback connection**.
+Download a variant, then select **Use this model**. Local Setup sends the conversation to the model and displays its reply. Select **Start practice** to review the role, employer, and interview stage. You can edit the fields before you confirm. If the model cannot fill them in, enter the details yourself. **Test Setup** checks whether the model can fill in a sample plan. Tool-capable models use tools for research and practice. If you run your own local service, use **Manual loopback connection**.
 
 The model picker uses the standard Foundry cache. If Interview Coach already has chat models in its own cache, it continues to use that cache. When a compatible variant is in the cache, Foundry prefers it as the default target.
 

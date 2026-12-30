@@ -175,6 +175,47 @@ type SetupBrowserTestControls = {
   container: Element;
 };
 
+it('keeps local Setup conversational until the candidate reviews and confirms the practice fields', async () => {
+  localStorage.setItem('interview-coach-provider-settings', JSON.stringify({
+    modelProvider: 'local', localEndpoint: 'http://localhost:5000', localDeployment: 'test',
+  }));
+  const setup = vi.fn<InterviewCoachAPI['interview']['setup']>(async request => request.reviewPlan
+    ? { kind: 'draft', role: 'Security engineer', company: '', interviewType: '', message: 'Review details.', choices: [], optional: false }
+    : { kind: 'question', role: '', interviewType: '', message: 'We can practice that role.', choices: [], optional: false });
+  const prepare = vi.fn<InterviewCoachAPI['interview']['prepare']>(() => new Promise(() => {}));
+  window.interviewCoach = {
+    connections: { defaults: async () => { throw new Error('No defaults'); } },
+    foundryLocal: { status: async () => { throw new Error('No speech'); } },
+    speech: { captureStatus: async () => ({ ready: false }), status: async () => ({ ready: false }) },
+    interview: { setup, prepare },
+  } as unknown as InterviewCoachAPI;
+  const { default: App } = await import('./App');
+  const container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () => root!.render(createElement(App)));
+  const input = container.querySelector<HTMLTextAreaElement>('#setup-draft')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'Security engineer');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => { container.querySelector('.setup-form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+  expect(container.textContent).toContain('We can practice that role.');
+  expect(setup.mock.calls[0][0].reviewPlan).toBeUndefined();
+  await act(async () => buttonNamed(container, 'Start practice').click());
+  expect(setup.mock.calls[1][0].reviewPlan).toBe(true);
+  expect(prepare).not.toHaveBeenCalled();
+  const confirm = buttonNamed(container, 'Confirm and start practice');
+  expect(confirm.disabled).toBe(true);
+  const stage = container.querySelectorAll<HTMLInputElement>('.setup-review input')[2];
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(stage, 'Portfolio review');
+    stage.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => confirm.click());
+  expect(prepare.mock.calls[0][0]).toMatchObject({ interviewType: 'Portfolio review', brief: 'Security engineer' });
+});
+
 async function startCall({
   feedback = null as string | null, holdTurn = false, rejectTurns = 0, failFirstProbe = false,
   feedbackOnce = false, noFollowUp = false, singleFollowUp = false, rejectReplacement = false,

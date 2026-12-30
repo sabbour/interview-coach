@@ -548,7 +548,7 @@ describe('Foundry Responses adapter', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
-  it('grounds local Setup details in the packet and candidate replies, not interviewer suggestions', async () => {
+  it('sends conversation turns directly and requests editable model fields only on review', async () => {
     let body: Record<string, unknown> | undefined;
     const details = { role: 'Engineer', company: 'Alpine', interviewType: 'Technical' };
     const adapters = createFoundryAdapters({
@@ -558,7 +558,8 @@ describe('Foundry Responses adapter', () => {
       fetch: vi.fn(async (_input, init?: RequestInit) => {
         body = JSON.parse(String(init?.body)) as Record<string, unknown>;
         return new Response(JSON.stringify({
-          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(details) } }],
+          choices: [{ finish_reason: 'stop', message: { content: body.response_format
+            ? JSON.stringify(details) : 'What part of the interview would you like to practice?' } }],
         }), { headers: { 'content-type': 'application/json' } });
       }) as unknown as typeof globalThis.fetch,
     });
@@ -568,11 +569,16 @@ describe('Foundry Responses adapter', () => {
       { role: 'assistant' as const, text: 'Technical interview at Alpine?' },
     ];
     const references = { packetExcerpts: [{ id: '1', name: 'job.txt', text: 'Engineer opening.' }] };
-    await expect(adapters.setup(messages, references)).resolves.toMatchObject({
-      kind: 'question', message: expect.stringContaining('stage'),
+    const turns = [...messages, { role: 'user' as const, text: 'Technical please.' }];
+    await expect(adapters.setup(turns, references)).resolves.toMatchObject({
+      kind: 'question', message: 'What part of the interview would you like to practice?', choices: [],
     });
-    await expect(adapters.setup([...messages, { role: 'user', text: 'Technical please.' }], references))
-      .resolves.toMatchObject({ kind: 'plan', role: 'Engineer', company: '', interviewType: 'Technical' });
+    expect(body?.response_format).toBeUndefined();
+    expect(body?.messages).toEqual([expect.objectContaining({ role: 'system' }),
+      { role: 'user', content: expect.stringContaining('Engineer opening.') },
+      { role: 'assistant', content: messages[1].text }, { role: 'user', content: 'Technical please.' }]);
+    await expect(adapters.setup(turns, { ...references, reviewPlan: true }))
+      .resolves.toMatchObject({ kind: 'plan', ...details });
     expect(body).not.toHaveProperty('tools');
     expect(body?.response_format).toEqual({ type: 'json_object' });
   });

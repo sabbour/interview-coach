@@ -4044,3 +4044,23 @@ button:disabled {
     width: 100%;
   }
 }
+.setup-review {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  width: 100%;
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+}
+
+.setup-review label {
+  display: grid;
+  flex: 1 1 160px;
+  gap: 4px;
+  min-width: 0;
+}
+
+.setup-review input {
+  min-width: 0;
+  width: 100%;
+}
