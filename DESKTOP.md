@@ -2,6 +2,8 @@
 
 ## Run and package
 
+Setup and Coach chat display Markdown in sent messages and replies. Lists, emphasis, code, and HTTPS links render in the conversation. Raw HTML stays text.
+
 Install dependencies with `npm ci`. Start the development app with `npm run desktop:dev`.
 
 For live Foundry sessions on Windows, stage the Copilot CLI with `npm run desktop:copilot-runtime`.

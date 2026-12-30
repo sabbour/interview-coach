@@ -3,6 +3,14 @@ import { describe, expect, it } from 'vitest';
 import { MarkdownText, normalizeCollapsedNumberedLists, stripMarkdownForSpeech } from './markdown';
 
 describe('MarkdownText', () => {
+  it('links only credential-free HTTPS destinations and keeps code literal', () => {
+    const markup = renderToStaticMarkup(<MarkdownText text={
+      '[Job](https://example.com/job) [Private](https://user:pass@example.com) [Local](file:///note) `[Code](https://example.com)`'
+    } />);
+    expect(markup.match(/<a /g)).toHaveLength(1);
+    expect(markup).toContain('<a href="https://example.com/job">Job</a>');
+    expect(markup).toContain('<code>[Code](https://example.com)</code>');
+  });
   it('renders supported blocks and inline styles without creating raw HTML', () => {
     const markup = renderToStaticMarkup(
       <MarkdownText text={[

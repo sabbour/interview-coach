@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { validateExternalUrl } from './external-url';
 
 type InlineMarker = {
   index: number;
@@ -89,7 +90,7 @@ export function normalizeCollapsedNumberedLists(markdown: string): string {
 
 function parseInline(text: string): ReactNode[] {
   const nodes: ReactNode[] = [];
-  const pattern = /(`+)([\s\S]*?)\1|\*\*([^*]+?)\*\*|__([^_]+?)__|\*([^*\n]+?)\*|_([^_\n]+?)_/g;
+  const pattern = /(`+)([\s\S]*?)\1|\*\*([^*]+?)\*\*|__([^_]+?)__|\*([^*\n]+?)\*|_([^_\n]+?)_|(?<!!)\[([^\]\n]+)\]\(([^()\s]+)\)/g;
   let lastIndex = 0;
   let key = 0;
   for (const match of text.matchAll(pattern)) {
@@ -99,6 +100,9 @@ function parseInline(text: string): ReactNode[] {
       nodes.push(<code key={key++}>{match[2]}</code>);
     } else if (match[3] || match[4]) {
       nodes.push(<strong key={key++}>{parseInline(match[3] ?? match[4])}</strong>);
+    } else if (match[7]) {
+      const href = validateExternalUrl(match[8]);
+      nodes.push(href ? <a key={key++} href={href}>{parseInline(match[7])}</a> : match[0]);
     } else {
       nodes.push(<em key={key++}>{parseInline(match[5] ?? match[6])}</em>);
     }

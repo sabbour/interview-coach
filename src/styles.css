@@ -2137,6 +2137,10 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 
+.markdown-body a {
+  color: var(--accent);
+}
+
 .markdown-body > :first-child {
   margin-top: 0;
 }

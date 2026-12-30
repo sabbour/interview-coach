@@ -200,7 +200,7 @@ it('shows live Foundry Local words in the Setup composer before Stop, then adds 
   expect(draft().value).toBe('Staff engineer. Platform team. This sample voice recording');
   expect(container.querySelector('.capture-interim')).toBeNull();
 
-  await type('Product manager for an AI team');
+  await type('Product manager for an **AI team**');
   await act(async () => container.querySelector<HTMLButtonElement>('.send-button')!.click());
   await waitFor(
     () => Boolean(container.querySelector('.setup-chat-message--assistant .setup-chat-wait')),
@@ -211,7 +211,7 @@ it('shows live Foundry Local words in the Setup composer before Stop, then adds 
 
   await act(async () => finishSetup({
     kind: 'question',
-    message: 'Which interview stage do you want to practice?',
+    message: 'Which interview stage do you want to practice?\n\n- *Technical*\n- `Behavioral`\n\n[Job posting](https://example.com/jobs/1)',
     choices: [],
     optional: false,
     role: '',
@@ -226,6 +226,12 @@ it('shows live Foundry Local words in the Setup composer before Stop, then adds 
     [...container.querySelectorAll('.setup-chat-message--assistant')]
       .every((element) => element.classList.contains('setup-chat-message--assistant')),
   ).toBe(true);
+  expect(container.querySelector('.setup-chat-message--user .markdown-body strong')?.textContent).toBe('AI team');
+  const reply = container.querySelector('.setup-chat-message--assistant .markdown-body')!;
+  expect(reply.querySelector('p')?.textContent).toBe('Which interview stage do you want to practice?');
+  expect(reply.querySelector('li em')?.textContent).toBe('Technical');
+  expect(reply.querySelector('li code')?.textContent).toBe('Behavioral');
+  expect(reply.querySelector('a')?.href).toBe('https://example.com/jobs/1');
 });
 
 it('shows live Setup research status and sources under the Setup plan', async () => {

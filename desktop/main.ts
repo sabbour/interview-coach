@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { validateExternalUrl } from '../src/external-url';
 import {
   DESKTOP_APP_NAME,
   isDesktopSmokeRun,
@@ -2061,21 +2062,6 @@ async function runFoundryCaptureSmoke(window: BrowserWindow) {
   assert.equal(report.capture.expectedWordsMatched, true);
 }
 
-function validateExternalUrl(value: string) {
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'https:'
-      || !url.hostname
-      || url.username
-      || url.password
-      || /[\u0000-\u001f\u007f]/.test(value)) {
-      return null;
-    }
-    return url.href;
-  } catch {
-    return null;
-  }
-}
 
 function isTrustedContents(contents: WebContents) {
   return mainWindow !== null

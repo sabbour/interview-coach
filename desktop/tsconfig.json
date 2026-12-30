@@ -13,5 +13,5 @@
     "paths": { "@agent-core": ["./agent-core.d.ts"] },
     "noEmit": true
   },
-  "include": ["./**/*.ts", "../src/data.ts", "../src/agent/types.ts"]
+  "include": ["./**/*.ts", "../src/data.ts", "../src/external-url.ts", "../src/agent/types.ts"]
 }

@@ -4985,7 +4985,7 @@ function App() {
                           ))}
                         </div>
                       )}
-                      {!message.syntheticOnly && <p>{message.text}</p>}
+                      {!message.syntheticOnly && <MarkdownText text={message.text} />}
                       {message.planRole && message.planInterviewType && (
                         <div className="setup-plan-tags">
                           <span className="setup-plan-tag">Role: {message.planRole}</span>
