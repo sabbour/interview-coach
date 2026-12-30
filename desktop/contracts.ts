@@ -390,6 +390,7 @@ export type FoundryLocalModelStatusReply = {
   backend: 'foundry-local' | 'fixture' | 'unavailable';
   state: 'initializing' | 'not-downloaded' | 'downloading' | 'loading' | 'ready' | 'error';
   model: string;
+  downloadMb?: number;
   progress: number | null;
   cached: boolean;
   ready: boolean;
@@ -943,7 +944,8 @@ function isConnectionTestReply(value: unknown): value is ConnectionTestReply {
 
 function isFoundryLocalModelStatusReply(value: unknown): value is FoundryLocalModelStatusReply {
   return isRecord(value)
-    && exact(value, ['backend', 'state', 'model', 'progress', 'cached', 'ready', 'message'])
+    && exactOptional(value, ['backend', 'state', 'model', 'progress', 'cached', 'ready', 'message'], ['downloadMb'])
+    && (value.downloadMb === undefined || (typeof value.downloadMb === 'number' && Number.isFinite(value.downloadMb) && value.downloadMb > 0))
     && ['foundry-local', 'fixture', 'unavailable'].includes(String(value.backend))
     && ['initializing', 'not-downloaded', 'downloading', 'loading', 'ready', 'error'].includes(String(value.state))
     && value.model === 'nemotron-speech-streaming-en-0.6b'

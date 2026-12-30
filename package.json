@@ -82,6 +82,7 @@
     "appId": "com.interviewcoach.app",
     "productName": "Interview Coach",
     "directories": {
+      "buildResources": "assets",
       "output": "release"
     },
     "artifactName": "Interview-Coach-${version}-${arch}.${ext}",

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode, type RefObject } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
 import type { Character, InterviewSettings, SavedAttempt } from './attempts';
 import { answeredCount } from './attempts';
 import { BrandMark, Icon } from './ui';
@@ -109,6 +109,40 @@ export function localChatCapabilityLabel(supportsToolCalling: boolean | null) {
 function storage(bytes?: number) {
   if (bytes == null) return 'Unknown';
   return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GiB` : `${Math.ceil(bytes / 1024 ** 2)} MiB`;
+}
+
+function downloadSize(mb: number) {
+  return mb >= 1000 ? `${(mb / 1000).toLocaleString(undefined, { maximumFractionDigits: 2 })} GB`
+    : `${mb.toLocaleString(undefined, { maximumFractionDigits: 1 })} MB`;
+}
+
+function DownloadProgress({ totalMb, percent }: { totalMb?: number; percent: number | null }) {
+  const latest = useRef(percent);
+  const [rate, setRate] = useState<number | null>(null);
+  useEffect(() => { latest.current = percent; }, [percent]);
+  useEffect(() => {
+    if (!totalMb) return;
+    let previous = latest.current;
+    let start = performance.now();
+    const timer = window.setInterval(() => {
+      const current = latest.current;
+      const now = performance.now();
+      setRate(current !== null && previous !== null && current >= previous && now > start
+        ? (current - previous) / 100 * totalMb * 1000 / (now - start) : null);
+      previous = current;
+      start = now;
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [totalMb]);
+  const amount = totalMb ? `${percent === null ? '' : `${downloadSize(totalMb * percent / 100)} of `}${downloadSize(totalMb)}`
+    : 'Size unavailable';
+  return <>
+    <progress max={100} value={percent ?? undefined} aria-label="Model download progress" />
+    <span>{percent !== null && `${Math.floor(percent)}% · `}{amount} · {
+      !totalMb ? 'Speed unavailable' : rate === null ? 'Measuring speed…'
+        : `${rate > 0 && rate < 0.1 ? '<0.1' : rate.toFixed(1)} MB/s (estimated)`
+    }</span>
+  </>;
 }
 
 function ModelRequirements({ model, hardware }: {
@@ -243,9 +277,8 @@ export function FoundryLocalChatPicker(props: {
             <span>{download.modelId}</span>
           </div>
           {download.state === 'downloading' && (
-            <progress max={100} value={download.progress ?? undefined}>
-              {download.progress == null ? 'Downloading' : `${Math.round(download.progress)}%`}
-            </progress>
+            <DownloadProgress key={download.modelId} percent={download.progress}
+              totalMb={props.status.models.find(({ id }) => id === download.modelId)?.downloadMb} />
           )}
         </div>
       )}
@@ -259,7 +292,7 @@ export function FoundryLocalChatPicker(props: {
             onClick={() => props.onDownload(selected.id)}
             disabled={props.busy}
           >
-            Download model
+            Download model · {selected.downloadMb ? downloadSize(selected.downloadMb) : 'Size unavailable'}
           </button>
         )}
         {selected && !selected.runtimeUnavailable && download?.state === 'error' && download.modelId === selected.id && !selected.cached && (
@@ -269,7 +302,7 @@ export function FoundryLocalChatPicker(props: {
             onClick={() => props.onRetryDownload(selected.id)}
             disabled={props.busy}
           >
-            Retry download
+            Retry download · {selected.downloadMb ? downloadSize(selected.downloadMb) : 'Size unavailable'}
           </button>
         )}
         {download?.state === 'downloading' && (
@@ -829,10 +862,9 @@ export function SettingsPanel({
                     {localModelStatus?.message ?? 'Checking local model…'}
                   </p>
                 </div>
-                {localModelStatus?.state === 'downloading' && localModelStatus.progress !== null && (
+                {localModelStatus?.state === 'downloading' && (
                   <div className="local-model-progress">
-                    <progress max={100} value={localModelStatus.progress} aria-label="Model download progress" />
-                    <span>{Math.floor(localModelStatus.progress)}%</span>
+                    <DownloadProgress percent={localModelStatus.progress} totalMb={localModelStatus.downloadMb} />
                   </div>
                 )}
                 <div className="local-model-actions">
@@ -842,7 +874,7 @@ export function SettingsPanel({
                     </button>
                   ) : localModelStatus?.state === 'not-downloaded' ? (
                     <button className="secondary-button" type="button" onClick={onDownloadModel}>
-                      Download model
+                      Download model · {localModelStatus.downloadMb ? downloadSize(localModelStatus.downloadMb) : 'Size unavailable'}
                     </button>
                   ) : localModelStatus?.state === 'error' ? (
                     <button className="secondary-button" type="button" onClick={onRetryModel}>

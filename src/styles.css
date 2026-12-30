@@ -2973,6 +2973,7 @@ button:disabled {
 
 .local-model-progress {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   margin-top: 15px;

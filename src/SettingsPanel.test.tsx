@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
 
-import type { ComponentProps } from 'react';
+import { act, type ComponentProps } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import packageJson from '../package.json';
 import {
   FoundryLocalChatPicker,
@@ -127,6 +128,36 @@ describe('SettingsPanel', () => {
     expect(localChatCapabilityLabel(false)).toBe('Plain chat');
   });
 
+  it('shows size before download and estimates speed from observed progress', async () => {
+    vi.useFakeTimers();
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const target = document.createElement('div');
+    const root = createRoot(target);
+    const model = { alias: 'model', id: 'model:1', displayName: 'Model', device: 'CPU' as const,
+      cached: false, defaultVariant: true, runtimeSetupRequired: false, supportsToolCalling: false, downloadMb: 2000 };
+    const render = (progress: number | null) => act(async () => root.render(<FoundryLocalChatPicker
+      status={{ models: [model], selectedModel: null, serviceRunning: false, endpoint: '',
+        download: progress == null ? null : { modelId: model.id, state: 'downloading', progress, message: 'Downloading' } }}
+      selectedModel={model.id} toolsOnly={false} busy={false} message=""
+      onSelect={noOp} onToolsOnlyChange={noOp} onRefresh={noOp} onUse={noOp} onDownload={noOp}
+      onCancelDownload={noOp} onRetryDownload={noOp} />));
+    try {
+      await render(null);
+      expect(target.textContent).toContain('Download model · 2 GB');
+      await render(20);
+      expect(target.textContent).toContain('Measuring speed');
+      await render(22);
+      await act(async () => { vi.advanceTimersByTime(4000); });
+      expect(target.textContent).toContain('440 MB of 2 GB · 10.0 MB/s');
+      await act(async () => { vi.advanceTimersByTime(4000); });
+      expect(target.textContent).toContain('0.0 MB/s');
+    } finally {
+      await act(async () => root.unmount());
+      vi.useRealTimers();
+      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
+    }
+  });
+
   it('shows local model download and tool states in the Settings picker', () => {
     const markup = renderToStaticMarkup(<FoundryLocalChatPicker
       status={{
@@ -168,6 +199,7 @@ describe('SettingsPanel', () => {
     expect(markup).toContain('ready-opaque:2');
     expect(markup).toContain('installs the GPU runtime');
     expect(markup).toContain('Cancel download');
+    expect(markup).toContain('Size unavailable · Speed unavailable');
   });
 
   it.each(['chat', 'decision'] as const)('compares %s hardware without treating a catalog entry as a successful test', (kind) => {

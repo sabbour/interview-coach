@@ -25,6 +25,7 @@ export type FoundryLocalModelStatus = {
   backend: 'foundry-local' | 'fixture' | 'unavailable';
   state: 'initializing' | 'not-downloaded' | 'downloading' | 'loading' | 'ready' | 'error';
   model: string;
+  downloadMb?: number;
   progress: number | null;
   cached: boolean;
   ready: boolean;
@@ -626,10 +627,12 @@ export class FoundryLocalSpeech {
       : this.state === 'ready'
         ? 'foundry-local'
         : 'unavailable';
+    const size = this.model?.info?.fileSizeMb;
     return {
       backend,
       state: this.state,
       model: FOUNDRY_LOCAL_MODEL_ALIAS,
+      ...(size && Number.isFinite(size) && size > 0 ? { downloadMb: size } : {}),
       progress: this.progress,
       cached: this.options.forceFixture ? false : Boolean(this.model?.isCached),
       ready: this.state === 'ready',

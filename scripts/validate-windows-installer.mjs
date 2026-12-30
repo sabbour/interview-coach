@@ -51,6 +51,12 @@ const entries = new Map(zip.getEntries().map((entry) => [
   decodeURIComponent(entry.entryName.replaceAll('\\', '/')),
   entry,
 ]));
+for (const name of ['StoreLogo.png', 'Square44x44Logo.png', 'Square150x150Logo.png', 'Wide310x150Logo.png']) {
+  const expected = await readFile(path.join(root, 'assets', 'appx', name));
+  if (!entries.get(`assets/${name}`)?.getData().equals(expected)) {
+    throw new Error(`${artifactPath} does not contain the Interview Coach ${name}.`);
+  }
+}
 const suffixes = [
   'AppxManifest.xml',
   'app/Interview Coach.exe',

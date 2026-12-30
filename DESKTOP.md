@@ -27,6 +27,8 @@ pwsh -NoProfile -File .\scripts\Build-WindowsInstallers.ps1 -Architecture all
 ```
 
 Each installer contains the app icon, agent assets, Windows credential-store helper, and the matching Copilot and Foundry local native runtimes. Files for the other architecture are removed before the package is created.
+
+Windows uses the tile images in `assets/appx` for the installed app. These images use the same artwork as `assets/app.ico`.
 Package validation also compares the executable's primary embedded icon resources byte-for-byte with `assets\app.ico`.
 
 The Windows packaging scripts download Copilot CLI `v1.0.125-5` from GitHub Releases. They verify the archive against the published SHA-256 checksum.
@@ -141,6 +143,8 @@ A tailored desktop interview uses the **Chat provider** in **Settings**. **Azure
 Select **Choose model** or **Change model**. The list shows the default hardware target for each model. Select **Show all variants** to compare other targets. **Tool-ready only** hides chat models that do not report tool support.
 
 Open **Requirements and this PC** before you download a variant. The catalog estimates download size. The app measures cached model files and available disk space and RAM. The SDK does not specify required RAM or GPU memory. A matching runtime does not prove that a model can complete a task.
+
+The download button shows the catalog size for chat, Decision, and transcription models. During a download, Settings shows progress, estimated megabytes transferred, and estimated speed in MB/s. When the catalog has no size, Settings shows the percentage without a speed estimate.
 
 Download a variant, then select **Use this model**. Select **Test Setup** to check that the model identifies the sample role, employer, and stage. Local Setup requests these three fields in JSON mode. The app uses details from the conversation or reference material to build the plan or ask for missing information. Tool-capable models still use tools for research and practice. If you run your own local service, use **Manual loopback connection**.
 
