@@ -108,7 +108,7 @@ export class FoundryLocalChatProvider {
     modelCacheDir?: string;
   }) {}
 
-  private getManager() {
+  getManager() {
     if (this.manager) return this.manager;
     const createManager = this.options.createManager ?? createFoundryLocalManager;
     const dataPath = path.join(this.options.appDataPath, 'foundry-local');
@@ -181,13 +181,7 @@ export class FoundryLocalChatProvider {
       this.toolCallingByModel.clear();
       for (const model of variants) this.toolCallingByModel.set(model.id, model.supportsToolCalling);
     }
-    const status: FoundryLocalChatStatusReply = {
-      endpoint: this.endpoint(manager.urls),
-      models: variants,
-      selectedModel: this.selectedModels.get(kind) ?? null,
-      serviceRunning: manager.isWebServiceRunning,
-      download: this.downloadKind === kind ? this.downloadStatus : null,
-    };
+    const status = this.status(kind, variants);
     if (includeHardware || this.accelerators) {
       this.accelerators ??= windowsAccelerators();
       const disk = await statfs(existsSync(this.cacheDir) ? this.cacheDir : path.dirname(this.cacheDir))
@@ -210,6 +204,15 @@ export class FoundryLocalChatProvider {
       }
     }
     return status;
+  }
+
+  private status(kind: FoundryLocalModelKind, models: FoundryLocalChatStatusReply['models'] = []): FoundryLocalChatStatusReply {
+    const manager = this.getManager();
+    return {
+      endpoint: this.endpoint(manager.urls), models, selectedModel: this.selectedModels.get(kind) ?? null,
+      serviceRunning: manager.isWebServiceRunning,
+      download: this.downloadKind === kind ? this.downloadStatus : null,
+    };
   }
 
   private async loadModel(modelId: string, kind: FoundryLocalModelKind) {
@@ -240,7 +243,15 @@ export class FoundryLocalChatProvider {
         if (!this.endpoint(manager.urls)) throw new TypeError('Foundry Local did not expose a loopback endpoint.');
       }
       this.selectedModels.set(kind, model.id);
-      return this.discover(kind);
+      if (kind === 'chat') this.toolCallingByModel.set(model.id, this.toolCallingOverrides.get(model.id)
+        ?? model.supportsToolCalling ?? null);
+      const device = model.info.runtime?.deviceType ?? model.info.deviceType;
+      return this.status(kind, [{
+        alias: model.alias || model.info.alias, id: model.id, displayName: model.info.displayName || model.info.name || model.alias,
+        device: device === 'GPU' || device === 'NPU' || device === 'CPU' ? device : null,
+        defaultVariant: true, runtimeSetupRequired: false, cached: true,
+        supportsToolCalling: this.toolCallingOverrides.get(model.id) ?? model.supportsToolCalling ?? null,
+      }]);
     }).finally(() => { this.starts.delete(key); });
     this.starts.set(key, operation);
     return operation;
@@ -613,6 +624,7 @@ export class FoundryLocalSpeech {
       resourcesPath: string;
       forceFixture?: boolean;
       createManager?: (config: Parameters<typeof FoundryLocalManager.create>[0]) => FoundryLocalManager;
+      manager?: () => FoundryLocalManager;
       audioSdk?: FoundryLocalAudioSdk;
       samplePcmPath?: string;
     },
@@ -650,18 +662,22 @@ export class FoundryLocalSpeech {
   private async getModel() {
     if (this.model) return this.model;
     if (!this.manager) {
-      const createManager = this.options.createManager ?? createFoundryLocalManager;
-      const dataPath = path.join(this.options.appDataPath, 'foundry-local');
-      this.manager = createManager({
-        appName: 'InterviewCoach',
-        appDataDir: dataPath,
-        modelCacheDir: path.join(dataPath, 'models'),
-        logsDir: path.join(dataPath, 'logs'),
-        libraryPath: resolveFoundryLocalLibraryPath(this.options),
-        useSharedHost: true,
-        disableNonessentialTelemetry: true,
-        logLevel: 'error',
-      });
+      if (this.options.manager) {
+        this.manager = this.options.manager();
+      } else {
+        const createManager = this.options.createManager ?? createFoundryLocalManager;
+        const dataPath = path.join(this.options.appDataPath, 'foundry-local');
+        this.manager = createManager({
+          appName: 'InterviewCoach',
+          appDataDir: dataPath,
+          modelCacheDir: path.join(dataPath, 'models'),
+          logsDir: path.join(dataPath, 'logs'),
+          libraryPath: resolveFoundryLocalLibraryPath(this.options),
+          useSharedHost: true,
+          disableNonessentialTelemetry: true,
+          logLevel: 'error',
+        });
+      }
     }
     this.model = await this.manager.catalog.getModel(FOUNDRY_LOCAL_MODEL_ALIAS);
     return this.model;
@@ -814,7 +830,7 @@ export class FoundryLocalSpeech {
     this.downloadController?.abort();
     await this.operation?.catch(() => {});
     await this.model?.unload().catch(() => {});
-    this.manager?.dispose();
+    if (!this.options.manager) this.manager?.dispose();
     this.manager = null;
     this.model = null;
   }

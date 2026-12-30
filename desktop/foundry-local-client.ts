@@ -3,11 +3,19 @@ import type {
   LocalRecognitionEvents,
   LocalRecognitionStream,
 } from './foundry-local';
+import type { DecisionRequest } from 'foundry-local-sdk';
+import type { FoundryLocalChatStatusReply, FoundryLocalModelKind } from './contracts';
 
 export type FoundryLocalWorkerRequest =
   | { id: number; method: 'initialize' | 'status' | 'download' | 'cancelDownload' | 'retry' | 'testTranscription' | 'close' }
   | { id: number; method: 'streamCreate' | 'streamStart' | 'streamFinish' | 'streamCancel'; streamId: number }
-  | { id: number; method: 'streamWrite'; streamId: number; pcm: ArrayBuffer };
+  | { id: number; method: 'streamWrite'; streamId: number; pcm: ArrayBuffer }
+  | { id: number; method: 'chatDiscover'; kind: FoundryLocalModelKind }
+  | { id: number; method: 'chatStart' | 'chatDownload' | 'chatRetryDownload'; modelId: string; kind: FoundryLocalModelKind }
+  | { id: number; method: 'chatCancelDownload' }
+  | { id: number; method: 'chatMarkToolCallingUnsupported'; modelId: string }
+  | { id: number; method: 'chatDecide'; modelId: string; request: DecisionRequest }
+  | { id: number; method: 'chatCancelDecision'; operationId: number };
 
 export type FoundryLocalWorkerMessage =
   | { type: 'reply'; id: number; result?: unknown; error?: string }
@@ -33,9 +41,12 @@ export class FoundryLocalSpeechClient {
   private readonly ready: Promise<void>;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly streams = new Map<number, LocalRecognitionEvents>();
+  private readonly toolCallingByModel = new Map<string, boolean | null>();
   private nextRequestId = 0;
   private nextStreamId = 0;
   private closed = false;
+  private closePromise: Promise<void> | null = null;
+  private currentChatStatus: FoundryLocalChatStatusReply | null = null;
   private currentStatus: FoundryLocalModelStatus = {
     backend: 'unavailable',
     state: 'initializing',
@@ -95,6 +106,62 @@ export class FoundryLocalSpeechClient {
     return this.request<{ ok: true; transcript: string; finalSegments: number }>({ method: 'testTranscription' });
   }
 
+  async discover(kind: FoundryLocalModelKind = 'chat') {
+    return this.chatRequest({ method: 'chatDiscover', kind });
+  }
+
+  async start(modelId: string, kind: FoundryLocalModelKind = 'chat') {
+    return this.chatRequest({ method: 'chatStart', modelId, kind });
+  }
+
+  async download(modelId: string, kind: FoundryLocalModelKind = 'chat') {
+    return this.chatRequest({ method: 'chatDownload', modelId, kind });
+  }
+
+  async cancelChatDownload() {
+    return this.chatRequest({ method: 'chatCancelDownload' });
+  }
+
+  async retryDownload(modelId: string, kind: FoundryLocalModelKind = 'chat') {
+    return this.chatRequest({ method: 'chatRetryDownload', modelId, kind });
+  }
+
+  async decide(modelId: string, request: DecisionRequest, signal: AbortSignal) {
+    signal.throwIfAborted();
+    await this.ready;
+    const operationId = ++this.nextRequestId;
+    const abort = () => this.worker.postMessage({
+      id: -operationId,
+      method: 'chatCancelDecision',
+      operationId,
+    });
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      return await new Promise<Awaited<ReturnType<import('./foundry-local').FoundryLocalChatProvider['decide']>>>(
+        (resolve, reject) => {
+          this.pending.set(operationId, {
+            resolve: (result) => resolve(result as never),
+            reject,
+          });
+          this.worker.postMessage({ id: operationId, method: 'chatDecide', modelId, request });
+        },
+      );
+    } finally {
+      signal.removeEventListener('abort', abort);
+    }
+  }
+
+  toolCallingSupport(modelId: string, endpoint?: string) {
+    if (endpoint !== undefined && (!this.currentChatStatus?.serviceRunning
+      || (endpoint !== this.currentChatStatus.endpoint && endpoint !== `${this.currentChatStatus.endpoint}/chat/completions`))) return null;
+    return this.toolCallingByModel.get(modelId) ?? null;
+  }
+
+  markToolCallingUnsupported(modelId: string) {
+    this.toolCallingByModel.set(modelId, false);
+    void this.request({ method: 'chatMarkToolCallingUnsupported', modelId }).catch(() => {});
+  }
+
   async createRecognitionStream(): Promise<LocalRecognitionStream> {
     const streamId = ++this.nextStreamId;
     await this.request<void>({ method: 'streamCreate', streamId });
@@ -121,16 +188,33 @@ export class FoundryLocalSpeechClient {
   }
 
   async close() {
-    if (this.closed) return;
-    try {
-      await Promise.race([
-        this.request<void>({ method: 'close' }),
-        new Promise<void>((resolve) => setImmediate(resolve)),
-      ]);
-    } finally {
-      this.closed = true;
-      this.worker.kill();
+    if (this.closePromise) return this.closePromise;
+    this.closePromise = (async () => {
+      if (this.closed) return;
+      try {
+        await Promise.race([
+          this.request<void>({ method: 'close' }),
+          new Promise<void>((resolve) => setImmediate(resolve)),
+        ]);
+      } finally {
+        this.closed = true;
+        this.worker.kill();
+      }
+    })();
+    return this.closePromise;
+  }
+
+  private async chatRequest(request: FoundryLocalRequestWithoutId) {
+    const result = await this.request<FoundryLocalChatStatusReply>(request);
+    this.currentChatStatus = result;
+    if (request.method === 'chatDiscover' && request.kind === 'chat') {
+      this.toolCallingByModel.clear();
+      for (const model of result.models) this.toolCallingByModel.set(model.id, model.supportsToolCalling);
     }
+    if (request.method === 'chatStart' && request.kind === 'chat') {
+      for (const model of result.models) this.toolCallingByModel.set(model.id, model.supportsToolCalling);
+    }
+    return result;
   }
 
   private async request<T>(

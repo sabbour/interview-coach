@@ -349,8 +349,17 @@ function LocalModelControls({ kind, savedModel, onUse, ready, test, onTest }: {
     setMessage(pending);
     try {
       const result = await action();
-      setStatus(result);
-      onResult?.(result);
+      const merged = status && result.models.length <= 1
+        ? {
+          ...result,
+          models: result.models.length === 0 ? status.models
+            : status.models.some(({ id }) => id === result.models[0].id)
+              ? status.models.map((model) => result.models.find(({ id }) => id === model.id) ?? model)
+              : [...status.models, ...result.models],
+        }
+        : result;
+      setStatus(merged);
+      onResult?.(merged);
     } catch {
       setMessage(failure);
     } finally {

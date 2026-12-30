@@ -290,7 +290,7 @@ let copilotSdkRuntime: CopilotSdkRuntime | undefined;
 let copilotQuitDone = false;
 let speechCaptureManager: SpeechCaptureManager;
 let foundryLocalSpeech: FoundryLocalSpeech | FoundryLocalSpeechClient;
-let foundryLocalChat: FoundryLocalChatProvider;
+let foundryLocalChat: FoundryLocalChatProvider | FoundryLocalSpeechClient;
 
 function localDecisionConnection(model: string): DecisionConnection {
   return { endpoint: '', model, apiKey: '',
@@ -1454,7 +1454,9 @@ function registerIpcHandlers() {
   };
   ipcMain.handle('foundryLocal.chatModels', async (event, kind: unknown) => {
     requireTrustedFrame(event);
-    return foundryLocalChat.discover(localModelKind(kind), true);
+    return foundryLocalChat instanceof FoundryLocalSpeechClient
+      ? foundryLocalChat.discover(localModelKind(kind))
+      : foundryLocalChat.discover(localModelKind(kind), true);
   });
 
   ipcMain.handle('foundryLocal.startChatModel', async (event, modelId: unknown, kind: unknown) => {
@@ -1469,7 +1471,9 @@ function registerIpcHandlers() {
 
   ipcMain.handle('foundryLocal.cancelChatModelDownload', async (event) => {
     requireTrustedFrame(event);
-    return foundryLocalChat.cancelDownload();
+    return foundryLocalChat instanceof FoundryLocalSpeechClient
+      ? foundryLocalChat.cancelChatDownload()
+      : foundryLocalChat.cancelDownload();
   });
 
   ipcMain.handle('foundryLocal.retryChatModelDownload', async (event, modelId: unknown, kind: unknown) => {
@@ -3238,12 +3242,12 @@ function initializeLocalServices() {
   });
   initializeConnectionKeys();
   defaultProviderSettings = readProviderSettings(process.env);
-  foundryLocalChat = new FoundryLocalChatProvider({
-    appDataPath: app.getPath('userData'),
-    packaged: app.isPackaged,
-    resourcesPath: process.resourcesPath,
-  });
   if (smokeMode) {
+    foundryLocalChat = new FoundryLocalChatProvider({
+      appDataPath: app.getPath('userData'),
+      packaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+    });
     foundryLocalSpeech = new FoundryLocalSpeech({
       appDataPath: app.getPath('userData'),
       packaged: app.isPackaged,
@@ -3266,7 +3270,9 @@ function initializeLocalServices() {
       })}`],
       { serviceName: 'Foundry Local Speech' },
     );
-    foundryLocalSpeech = new FoundryLocalSpeechClient(worker as FoundryLocalWorkerProcess);
+    const foundryLocalClient = new FoundryLocalSpeechClient(worker as FoundryLocalWorkerProcess);
+    foundryLocalSpeech = foundryLocalClient;
+    foundryLocalChat = foundryLocalClient;
     recordDiagnostic({
       component: 'provider',
       stage: 'initialize',

@@ -86,4 +86,52 @@ describe('Foundry Local utility process client', () => {
       'streamFinish',
     ]);
   });
+
+  it('keeps synchronous SDK catalog and model work in the utility process', async () => {
+    const worker = new WorkerFixture();
+    const client = new FoundryLocalSpeechClient(worker as unknown as FoundryLocalWorkerProcess);
+    worker.spawn();
+    const status = {
+      endpoint: 'http://127.0.0.1:54321/v1',
+      models: [{
+        alias: 'model', id: 'model:1', displayName: 'Model', device: 'CPU' as const,
+        defaultVariant: true, runtimeSetupRequired: false, cached: true,
+        supportsToolCalling: true,
+      }],
+      selectedModel: null,
+      serviceRunning: true,
+      download: null,
+    };
+
+    const discovering = client.discover();
+    await vi.waitFor(() => expect(worker.messages).toHaveLength(1));
+    worker.reply(worker.messages[0].id, status);
+    await expect(discovering).resolves.toEqual(status);
+
+    expect(client.toolCallingSupport('model:1')).toBe(true);
+    expect(client.toolCallingSupport('model:1', status.endpoint)).toBe(true);
+    expect(worker.messages[0]).toMatchObject({ method: 'chatDiscover', kind: 'chat' });
+  });
+
+  it('cancels a utility-process Decision request with its operation ID', async () => {
+    const worker = new WorkerFixture();
+    const client = new FoundryLocalSpeechClient(worker as unknown as FoundryLocalWorkerProcess);
+    worker.spawn();
+    const controller = new AbortController();
+    const pending = client.decide('decision:1', {} as never, controller.signal);
+    await vi.waitFor(() => expect(worker.messages).toHaveLength(1));
+    const operation = worker.messages[0];
+    controller.abort();
+
+    expect(worker.messages[1]).toMatchObject({
+      method: 'chatCancelDecision',
+      operationId: operation.id,
+    });
+    worker.emit('message', {
+      type: 'reply',
+      id: operation.id,
+      error: 'The operation was aborted.',
+    } satisfies FoundryLocalWorkerMessage);
+    await expect(pending).rejects.toThrow('aborted');
+  });
 });

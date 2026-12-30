@@ -1,4 +1,5 @@
 import {
+  FoundryLocalChatProvider,
   FoundryLocalSpeech,
   type LocalRecognitionStream,
 } from './foundry-local';
@@ -16,8 +17,10 @@ for (const argument of process.argv.slice(2)) {
   if (argument.startsWith('--options=')) rawOptions = argument.slice('--options='.length);
 }
 const options = JSON.parse(rawOptions) as WorkerOptions;
-const service = new FoundryLocalSpeech(options);
+const chat = new FoundryLocalChatProvider(options);
+const service = new FoundryLocalSpeech({ ...options, manager: () => chat.getManager() });
 const streams = new Map<number, LocalRecognitionStream>();
+const decisions = new Map<number, AbortController>();
 let lastStatus = '';
 let statusTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -93,17 +96,45 @@ async function handle(request: FoundryLocalWorkerRequest): Promise<unknown> {
       streams.delete(request.streamId);
       return;
     }
+    case 'chatDiscover':
+      return chat.discover(request.kind, true);
+    case 'chatStart':
+      return chat.start(request.modelId, request.kind);
+    case 'chatDownload':
+      return chat.download(request.modelId, request.kind);
+    case 'chatCancelDownload':
+      return chat.cancelDownload();
+    case 'chatRetryDownload':
+      return chat.retryDownload(request.modelId, request.kind);
+    case 'chatMarkToolCallingUnsupported':
+      chat.markToolCallingUnsupported(request.modelId);
+      return;
+    case 'chatDecide': {
+      const controller = new AbortController();
+      decisions.set(request.id, controller);
+      try {
+        return await chat.decide(request.modelId, request.request, controller.signal);
+      } finally {
+        decisions.delete(request.id);
+      }
+    }
     case 'close':
       if (statusTimer) clearInterval(statusTimer);
       for (const stream of streams.values()) await stream.cancel().catch(() => {});
       streams.clear();
+      for (const controller of decisions.values()) controller.abort();
       await service.close();
+      chat.close();
       return;
   }
 }
 
 port.on('message', (event) => {
   const request = event.data as FoundryLocalWorkerRequest;
+  if (request.method === 'chatCancelDecision') {
+    decisions.get(request.operationId)?.abort();
+    return;
+  }
   void handle(request).then(
     (result) => send({ type: 'reply', id: request.id, result }),
     (error) => send({

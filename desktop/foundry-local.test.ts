@@ -52,6 +52,19 @@ function fakeService(model: IModel) {
   });
 }
 
+describe('Foundry Local shared manager', () => {
+  it('uses one manager for speech and chat and leaves disposal to its owner', async () => {
+    const model = fakeModel(true);
+    const manager = { catalog: { getModel: vi.fn(async () => model) }, dispose: vi.fn() };
+    const getManager = vi.fn(() => manager as never);
+    const speech = new FoundryLocalSpeech({ appDataPath: 'C:\\fixture', packaged: false, resourcesPath: 'C:\\resources', manager: getManager });
+    await speech.initialize();
+    await speech.close();
+    expect(getManager).toHaveBeenCalledOnce();
+    expect(manager.dispose).not.toHaveBeenCalled();
+  });
+});
+
 async function waitForState(service: FoundryLocalSpeech, state: string) {
   for (let attempt = 0; attempt < 50; attempt += 1) {
     if (service.status().state === state) return;
@@ -120,6 +133,9 @@ describe('Foundry Local model lifecycle', () => {
     });
     expect(load).toHaveBeenCalledOnce();
     expect(manager.startWebService).toHaveBeenCalledOnce();
+    expect(manager.catalog.getModels).toHaveBeenCalledOnce();
+    await expect(provider.start(model.id, 'chat')).resolves.toMatchObject({ endpoint: 'http://127.0.0.1:54722/v1', models: [expect.objectContaining({ id: model.id })] });
+    expect(manager.catalog.getModels).toHaveBeenCalledOnce();
   });
 
   it('keeps true, false, and missing tool capability metadata distinct', async () => {
