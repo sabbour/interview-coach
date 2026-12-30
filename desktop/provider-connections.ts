@@ -272,7 +272,7 @@ export function prepareFailureMessage(error: unknown): string {
 }
 
 export async function testResponsesConnection(
-  input: ConnectionTestRequest,
+  input: ConnectionTestRequest & { headers?: Record<string, string> },
   apiKey: string,
   fetch?: typeof globalThis.fetch,
   localSetup?: ReturnType<typeof createFoundryAdapters>['setup'],
@@ -308,14 +308,14 @@ export async function testResponsesConnection(
 }
 
 export async function testDecisionConnection(
-  input: ConnectionTestRequest,
+  input: ConnectionTestRequest & { headers?: Record<string, string> },
   apiKey: string,
   fetch?: typeof globalThis.fetch,
 ) {
   try {
     if (input.provider === 'custom') {
       await createDecisionCoverageClient(createCustomDecisionConnection({
-        endpoint: input.endpoint, model: input.deployment, apiKey, fetch,
+        endpoint: input.endpoint, model: input.deployment, apiKey, fetch, wireApi: input.wireApi, headers: input.headers,
       })).classify('I measured a ten percent reduction in wait time.', [{
         id: 'impact', label: 'Impact', coveredWhen: 'The answer gives a measured outcome.',
         partialWhen: 'The answer gives an outcome without a measurement.',

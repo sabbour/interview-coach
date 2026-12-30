@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import packageJson from '../package.json';
 import {
+  CustomEndpointForm,
   FoundryLocalChatPicker,
   localChatCapabilityLabel,
   localChatModelsForToolMode,
@@ -61,6 +62,8 @@ describe('SettingsPanel', () => {
         decision: { configured: false, endpoint: '' },
         'custom-inference': { configured: false, endpoint: '' },
         'custom-decision': { configured: false, endpoint: '' },
+        'custom-inference-headers': { configured: false, endpoint: '' },
+        'custom-decision-headers': { configured: false, endpoint: '' },
         speech: { configured: false, endpoint: '' },
       },
       onSaveConnectionKey: async () => ({ ok: true }),
@@ -247,36 +250,70 @@ describe('SettingsPanel', () => {
     expect(decision).not.toContain('type="password"');
   });
 
-  it('keeps each custom token draft with its endpoint and role', async () => {
+  it('renders the screenshot-reference custom endpoint form', () => {
+    const base = props();
+    const markup = renderToStaticMarkup(<CustomEndpointForm
+      kind="inference"
+      settings={base.providerSettings}
+      statuses={base.connectionKeyStatuses}
+      onChange={noOp}
+      onSave={async () => ({ ok: true })}
+      onCancel={noOp}
+      onAdded={noOp}
+    />);
+
+    expect(markup).toContain('Add Custom endpoint');
+    expect(markup).toContain('Display name');
+    expect(markup).toContain('Base URL');
+    expect(markup).toContain('Wire API');
+    expect(markup).toContain('Custom headers (JSON)');
+    expect(markup).toContain('Add provider');
+    expect(markup).not.toContain('>Model name<');
+    expect(markup).toContain('value="Custom endpoint"');
+  });
+
+  it('saves custom credentials and headers securely when adding a provider', async () => {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
     const base = props();
-    const target = document.createElement('div');
-    const root = createRoot(target);
     const save = vi.fn(async () => ({ ok: true }));
-    const render = (endpoint: string) => act(async () => root.render(<SettingsPanel {...base} desktopApp
-      onSaveConnectionKey={save}
-      providerSettings={{ ...base.providerSettings, modelProvider: 'custom', decisionProvider: 'custom',
-        customEndpoint: endpoint, customDeployment: 'chat', customDecisionEndpoint: 'https://decision.example/v1',
-        customDecisionDeployment: 'judge' }} />));
-    try {
-      await render('https://model.example/v1');
-      const sections = ['model-provider-title', 'decision-provider-title'].map(id =>
-        target.querySelector<HTMLElement>(`section[aria-labelledby="${id}"]`)!);
-      const token = (i: number) => sections[i].querySelector<HTMLInputElement>('input[type=password]')!;
-      const enter = (i: number, value: string) => act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(token(i), value);
-        token(i).dispatchEvent(new Event('input', { bubbles: true }));
-      });
-      await enter(0, 'synthetic-inference-token');
-      await enter(1, 'synthetic-decision-token');
-      await render('https://other.example/v1');
-      expect(token(0).value).toBe('');
-      expect(token(1).value).toBe('synthetic-decision-token');
-      await act(async () => [...sections[1].querySelectorAll('button')].find(b => b.textContent === 'Save')!.click());
-      expect(save).toHaveBeenCalledWith('custom-decision', 'https://decision.example/v1', 'synthetic-decision-token');
-    } finally {
-      await act(async () => root.unmount());
-      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
-    }
+    const change = vi.fn();
+    const added = vi.fn();
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    await act(async () => root.render(<CustomEndpointForm
+      kind="decision"
+      settings={base.providerSettings}
+      statuses={base.connectionKeyStatuses}
+      onChange={change}
+      onSave={save}
+      onCancel={noOp}
+      onAdded={added}
+    />));
+    const inputs = Array.from(container.querySelectorAll('input'));
+    const enter = async (index: number, value: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(inputs[index], value);
+      inputs[index].dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await enter(0, 'Review gateway');
+    await enter(1, 'https://review.example/v1');
+    await enter(2, 'secret');
+    await enter(3, '{"X-Org":"acme"}');
+    await act(async () => {
+      (container.querySelector('.custom-endpoint-add') as HTMLButtonElement).click();
+    });
+
+    expect(save).toHaveBeenNthCalledWith(1, 'custom-decision', 'https://review.example/v1', 'secret');
+    expect(save).toHaveBeenNthCalledWith(
+      2, 'custom-decision-headers', 'https://review.example/v1', '{"X-Org":"acme"}',
+    );
+    expect(change).toHaveBeenCalledWith(expect.objectContaining({
+      decisionProvider: 'custom',
+      customDecisionEndpoint: 'https://review.example/v1',
+      customDecisionDisplayName: 'Review gateway',
+      customDecisionWireApi: 'completions',
+    }));
+    expect(added).toHaveBeenCalledWith('https://review.example/v1');
+    await act(async () => root.unmount());
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
   });
 });

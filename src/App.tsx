@@ -533,6 +533,8 @@ function App() {
     decision: { endpoint: '', configured: false },
     'custom-inference': { endpoint: '', configured: false },
     'custom-decision': { endpoint: '', configured: false },
+    'custom-inference-headers': { endpoint: '', configured: false },
+    'custom-decision-headers': { endpoint: '', configured: false },
     speech: { endpoint: '', configured: false },
   });
   const [localModelStatus, setLocalModelStatus] = useState<FoundryLocalModelStatusReply | null>(null);
@@ -1100,6 +1102,8 @@ function App() {
       decision: providerSettings.decisionEndpoint,
       'custom-inference': providerSettings.customEndpoint ?? '',
       'custom-decision': providerSettings.customDecisionEndpoint ?? '',
+      'custom-inference-headers': providerSettings.customEndpoint ?? '',
+      'custom-decision-headers': providerSettings.customDecisionEndpoint ?? '',
       speech: providerSettings.speechEndpoint,
     };
     const foundryEndpoint = endpoints.foundry;
@@ -3025,7 +3029,7 @@ function App() {
         messages: wireMessages,
         endpoint: modelConnection.endpoint,
         deployment: modelConnection.deployment,
-        ...(modelConnection.provider === 'custom' ? { provider: 'custom' as const } : {}),
+        ...(modelConnection.provider === 'custom' ? { provider: 'custom' as const, wireApi: providerSettings.customWireApi } : {}),
         ...(modelConnection.provider === 'azure' && providerSettings.foundrySearch ? { foundrySearch: providerSettings.foundrySearch } : {}),
         ...(reviewPlan ? { reviewPlan: true as const } : {}),
         ...(modelConnection.provider === 'local' && providerSettings.localManaged && providerSettings.localWebSearch
@@ -4725,7 +4729,7 @@ function App() {
     void runConnectionTest('responses', () => window.interviewCoach!.connections.testResponses({
       endpoint: modelConnection.endpoint,
       deployment: modelConnection.deployment,
-      ...(modelConnection.provider === 'custom' ? { provider: 'custom' as const } : {}),
+      ...(modelConnection.provider === 'custom' ? { provider: 'custom' as const, wireApi: providerSettings.customWireApi } : {}),
       ...(draftKey ? { draftKey } : {}),
     }));
   };
@@ -4741,6 +4745,7 @@ function App() {
       ...(providerSettings.decisionProvider === 'custom' ? {
         provider: 'custom' as const, endpoint: providerSettings.customDecisionEndpoint ?? '',
         deployment: providerSettings.customDecisionDeployment ?? '',
+        wireApi: providerSettings.customDecisionWireApi,
       } : { endpoint: providerSettings.decisionEndpoint, deployment: providerSettings.decisionDeployment }),
       ...(draftKey ? { draftKey } : {}),
     }));

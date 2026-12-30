@@ -4,6 +4,7 @@ import {
   interviewInference,
   migrateDecisionEnabledDefault,
   normalizeCustomEndpoint,
+  parseCustomHeaders,
   type ConnectionErrorCode,
   type ConnectionKeyRequest,
   type ConnectionKeyResult,
@@ -33,11 +34,13 @@ export type ResolvedConnectionKey = {
 };
 
 export type ActiveConnectionSecrets = {
-  foundry: (ResolvedConnectionKey & { deployment: string }) | null;
+  foundry: (ResolvedConnectionKey & { deployment: string; wireApi?: 'completions' | 'responses'; headers?: Record<string, string> }) | null;
   decision: (ResolvedConnectionKey & {
     deployment: string;
     coverageEnabled: boolean;
     local?: true;
+    wireApi?: 'completions' | 'responses';
+    headers?: Record<string, string>;
   }) | null;
   speech: (ResolvedConnectionKey & { settings: SpeechSettings; coachVoice: string }) | null;
 };
@@ -49,7 +52,9 @@ export function canonicalConnectionEndpoint(service: ConnectionService, endpoint
       case 'decision': return normalizeDecisionEndpoint(endpoint).href;
       case 'speech': return normalizeSpeechEndpoint(endpoint);
       case 'custom-inference':
-      case 'custom-decision': return normalizeCustomEndpoint(endpoint).href;
+      case 'custom-decision':
+      case 'custom-inference-headers':
+      case 'custom-decision-headers': return normalizeCustomEndpoint(endpoint).href;
     }
   } catch {
     throw new ConnectionKeyError('endpoint_invalid');
@@ -66,7 +71,12 @@ export function validateConnectionKeyDraft(draftKey: string): string {
     || !draftKey.trim() || /[\u0000-\u001f\u007f]/.test(draftKey)) {
     throw new ConnectionKeyError('key_required');
   }
+
   return draftKey;
+}
+
+export function storedCustomHeaders(key: string | null) {
+  return key ? parseCustomHeaders(key) : undefined;
 }
 
 function storeErrorCode(error: unknown): ConnectionErrorCode {
@@ -100,6 +110,9 @@ export class ConnectionKeyManager {
         return { ok: true };
       }
       const key = validateConnectionKeyDraft(request.draftKey);
+      if (request.service.endsWith('-headers')) {
+        try { parseCustomHeaders(key); } catch { throw new ConnectionKeyError('key_required'); }
+      }
       const endpoint = canonicalConnectionEndpoint(request.service, request.endpoint);
       const target = connectionSecretTarget(request.service, endpoint);
       await this.store.set(target, key);
@@ -135,6 +148,9 @@ export class ConnectionKeyManager {
     let key: string | null;
     if (draftKey !== undefined) {
       key = validateConnectionKeyDraft(draftKey);
+      if (service.endsWith('-headers')) {
+        try { parseCustomHeaders(key); } catch { throw new ConnectionKeyError('key_required'); }
+      }
     } else {
       try {
         key = await this.store.get(target);
@@ -169,6 +185,7 @@ export async function captureInterviewSecrets(
       ...resolved,
       key: custom || isLoopbackFoundryEndpoint(foundryEndpoint) ? resolved.key : requireConnectionKey(resolved),
       deployment: foundryDeployment,
+      ...(custom ? { wireApi: settings.customWireApi, headers: storedCustomHeaders((await keys.resolve('custom-inference-headers', foundryEndpoint)).key) } : {}),
     };
   }
 
@@ -185,7 +202,9 @@ export async function captureInterviewSecrets(
     if (settings.decisionCoverageEnabled) {
       if (!settings.customDecisionDeployment?.trim()) throw new ConnectionKeyError('endpoint_invalid');
       const resolved = await keys.resolve('custom-decision', settings.customDecisionEndpoint?.trim() ?? '');
-      decision = { ...resolved, deployment: settings.customDecisionDeployment.trim(), coverageEnabled: true };
+      const endpoint = settings.customDecisionEndpoint?.trim() ?? '';
+      decision = { ...resolved, deployment: settings.customDecisionDeployment.trim(), coverageEnabled: true,
+        wireApi: settings.customDecisionWireApi, headers: storedCustomHeaders((await keys.resolve('custom-decision-headers', endpoint)).key) };
     }
   } else if (settings.decisionEndpoint.trim()) {
     try {

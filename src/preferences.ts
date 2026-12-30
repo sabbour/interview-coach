@@ -61,6 +61,10 @@ export function normalizeProviderSettings(
     ...(provider ? { modelProvider: provider } : {}),
     ...(saved.localWebSearch === true ? { localWebSearch: true } : {}),
     ...(saved.foundrySearch === 'duckduckgo' ? { foundrySearch: 'duckduckgo' } : {}),
+    ...Object.fromEntries((['customDisplayName', 'customDecisionDisplayName'] as const)
+      .filter(key => typeof customFields[key] === 'string').map(key => [key, customFields[key]!.slice(0, 100)])),
+    ...Object.fromEntries((['customWireApi', 'customDecisionWireApi'] as const)
+      .filter(key => customFields[key] === 'completions' || customFields[key] === 'responses').map(key => [key, customFields[key]])),
     ...(typeof localEndpoint === 'string' && !legacyManaged ? { localEndpoint: localEndpoint.slice(0, 500) } : {}),
     ...(typeof localDeployment === 'string' ? { localDeployment: localDeployment.slice(0, 128) } : {}),
     ...(saved.localManaged === true || legacyManaged

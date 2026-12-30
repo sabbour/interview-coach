@@ -142,7 +142,7 @@ The Responses client accepts a Foundry resource origin, project endpoint, `/open
 
 A tailored desktop interview uses the chat provider in **Settings**. Azure Foundry requires an endpoint, deployment, and saved API key. Foundry Local runs on this PC without a key. You can also select a custom endpoint for chat, Decision, or both. Switching providers keeps their separate settings. Sample interviews do not need a provider.
 
-For a custom endpoint, enter the HTTPS base URL and the provider's model ID. The app appends `/chat/completions`. If the service requires a bearer token, save it in Settings. Windows Credential Manager stores each token separately by base URL and service. Test each model with the sample request before practice.
+In Settings, select **Add custom endpoint** under Inference or Decision. Enter a display name and HTTPS base URL. Select **completions** or **responses** under **Wire API**. The app appends `/chat/completions` or `/responses` to the base URL. The optional **API key** and **Custom headers (JSON)** stay in Windows Credential Manager, separately by role and endpoint. Select **Add provider** to save the endpoint. Enter the model ID outside the form, then select **Test** before practice.
 
 | Service | Base URL | Bearer credential |
 | --- | --- | --- |

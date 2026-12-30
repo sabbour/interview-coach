@@ -43,6 +43,7 @@ export type SetupRequest = {
   requestId: string;
   reviewPlan?: true;
   provider?: 'custom';
+  wireApi?: 'completions' | 'responses';
   localWebSearch?: true;
   foundrySearch?: 'duckduckgo';
   conversationId?: string;
@@ -189,9 +190,10 @@ function validSetupSources(value: unknown): value is SetupSourceSummary {
 
 export function assertSetupRequest(value: unknown): asserts value is SetupRequest {
   const requiredKeys = ['requestId', 'messages', 'endpoint', 'deployment'];
-  const allowedKeys = [...requiredKeys, 'excerpts', 'conversationId', 'company', 'localWebSearch', 'reviewPlan', 'provider', 'foundrySearch'];
+  const allowedKeys = [...requiredKeys, 'excerpts', 'conversationId', 'company', 'localWebSearch', 'reviewPlan', 'provider', 'foundrySearch', 'wireApi'];
   if (!record(value)
     || (value.provider !== undefined && value.provider !== 'custom')
+    || (value.wireApi !== undefined && value.wireApi !== 'completions' && value.wireApi !== 'responses')
     || !requiredKeys.every((key) => Object.hasOwn(value, key))
     || !Object.keys(value).every((key) => allowedKeys.includes(key))
     || (value.localWebSearch !== undefined && value.localWebSearch !== true)

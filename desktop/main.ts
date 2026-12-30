@@ -85,6 +85,7 @@ import {
   ConnectionKeyError,
   ConnectionKeyManager,
   connectionSecretTarget,
+  storedCustomHeaders,
   requireConnectionKey,
   type ActiveConnectionSecrets,
 } from './connection-keys';
@@ -301,7 +302,8 @@ function decisionConnection(settings: ActiveConnectionSecrets['decision'] | unde
   const model = settings.deployment;
   if (settings.local) return localDecisionConnection(model);
   if (settings.service === 'custom-decision') {
-    return createCustomDecisionConnection({ endpoint: settings.endpoint, model, apiKey: settings.key ?? '' });
+    return createCustomDecisionConnection({ endpoint: settings.endpoint, model, apiKey: settings.key ?? '',
+      wireApi: settings.wireApi, headers: settings.headers });
   }
   if (settings.key && settings.endpoint) return { endpoint: settings.endpoint, model, apiKey: settings.key };
 }
@@ -871,6 +873,8 @@ function registerIpcHandlers() {
         ? {
             reply: await directChatAdapters({
               provider: request.provider,
+              wireApi: request.wireApi,
+              headers: request.provider === 'custom' ? storedCustomHeaders((await connectionKeys.resolve('custom-inference-headers', request.endpoint)).key) : undefined,
               endpoint: request.endpoint,
               deployment: request.deployment,
               apiKey,
@@ -932,7 +936,7 @@ function registerIpcHandlers() {
             ...defaultProviderSettings,
             responsesEndpoint: request.endpoint,
             responsesDeployment: request.deployment,
-            ...(request.provider === 'custom' ? { modelProvider: 'custom', customEndpoint: request.endpoint, customDeployment: request.deployment } : {}),
+            ...(request.provider === 'custom' ? { modelProvider: 'custom', customEndpoint: request.endpoint, customDeployment: request.deployment, customWireApi: request.wireApi } : {}),
             localWebSearch: route === 'local_chat' ? request.localWebSearch : undefined,
             foundrySearch: route === 'azure' ? request.foundrySearch : undefined,
           },
@@ -945,6 +949,8 @@ function registerIpcHandlers() {
         const researchAdapters: AgentAdapters = directChat
           ? directChatAdapters({
               provider: request.provider,
+              wireApi: request.wireApi,
+              headers: request.provider === 'custom' ? storedCustomHeaders((await connectionKeys.resolve('custom-inference-headers', request.endpoint)).key) : undefined,
               endpoint: request.endpoint,
               deployment: request.deployment,
               apiKey,
@@ -1543,6 +1549,8 @@ function registerIpcHandlers() {
         : requireConnectionKey(connection);
       const setup = route === 'azure' ? undefined : directChatAdapters({
         provider: request.provider,
+        wireApi: request.wireApi,
+        headers: route === 'custom_chat' ? storedCustomHeaders((await connectionKeys.resolve('custom-inference-headers', request.endpoint)).key) : undefined,
         endpoint: request.endpoint, deployment: request.deployment, apiKey,
       }).setup;
       reply = await testResponsesConnection(request, apiKey, undefined, setup);
@@ -1573,7 +1581,8 @@ function registerIpcHandlers() {
     try {
       const connection = await connectionKeys.resolve(request.provider === 'custom' ? 'custom-decision' : 'decision', request.endpoint, request.draftKey);
       const apiKey = request.provider === 'custom' ? connection.key ?? '' : requireConnectionKey(connection);
-      reply = await testDecisionConnection(request, apiKey);
+      reply = await testDecisionConnection({ ...request, headers: request.provider === 'custom'
+        ? storedCustomHeaders((await connectionKeys.resolve('custom-decision-headers', request.endpoint)).key) : undefined }, apiKey);
     } catch (error) {
       reply = request.provider === 'custom' ? customConnectionFailure('decision', error) : connectionFailureReply('decision', error);
     }
@@ -3154,6 +3163,8 @@ async function initializeAgentRuntime() {
         adapters: settings.modelProvider === 'custom' || isLoopbackFoundryEndpoint(endpoint)
           ? directChatAdapters({
               provider: settings.modelProvider === 'custom' ? 'custom' : undefined,
+              wireApi: captured?.wireApi,
+              headers: captured?.headers,
               endpoint: captured?.endpoint ?? endpoint,
               deployment: captured?.deployment ?? deployment,
               apiKey: captured?.key ?? '',

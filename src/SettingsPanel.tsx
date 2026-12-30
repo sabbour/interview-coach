@@ -28,7 +28,7 @@ import type {
   SpeechStatusReply,
 } from '../desktop/contracts';
 import { activeModelConnection } from './provider-readiness';
-import { isCustomEndpoint } from '../desktop/contracts';
+import { isCustomEndpoint, parseCustomHeaders } from '../desktop/contracts';
 import type { EndpointConsent } from './preferences';
 import { MAX_FOLLOW_UPS_PER_QUESTION } from './agent/types';
 import packageJson from '../package.json';
@@ -642,6 +642,185 @@ function ConnectionKeyControls({
   );
 }
 
+export function CustomEndpointForm({
+  kind,
+  settings,
+  statuses,
+  onChange,
+  onSave,
+  onRemove,
+  onCancel,
+  onAdded,
+}: {
+  kind: 'inference' | 'decision';
+  settings: ProviderSettings;
+  statuses: Record<ConnectionService, ConnectionKeyStatusReply & { endpoint: string }>;
+  onChange: (settings: ProviderSettings) => void;
+  onSave: (service: ConnectionService, endpoint: string, draftKey: string) => Promise<ConnectionKeyResult>;
+  onRemove?: (service: ConnectionService, endpoint: string) => Promise<ConnectionKeyResult>;
+  onCancel: () => void;
+  onAdded: (endpoint: string) => void;
+}) {
+  const decision = kind === 'decision';
+  const endpointField = decision ? 'customDecisionEndpoint' : 'customEndpoint';
+  const displayField = decision ? 'customDecisionDisplayName' : 'customDisplayName';
+  const wireField = decision ? 'customDecisionWireApi' : 'customWireApi';
+  const keyService: ConnectionService = decision ? 'custom-decision' : 'custom-inference';
+  const headersService: ConnectionService = decision ? 'custom-decision-headers' : 'custom-inference-headers';
+  const [displayName, setDisplayName] = useState(settings[displayField] ?? 'Custom endpoint');
+  const [endpoint, setEndpoint] = useState(settings[endpointField] ?? '');
+  const [wireApi, setWireApi] = useState<'completions' | 'responses'>(settings[wireField] ?? 'completions');
+  const [apiKey, setApiKey] = useState('');
+  const [headers, setHeaders] = useState('');
+  const [headersTouched, setHeadersTouched] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const storedHeaders = statuses[headersService];
+  const headersConfigured = storedHeaders.endpoint === endpoint.trim() && storedHeaders.configured;
+
+  const add = async () => {
+    const name = displayName.trim();
+    const url = endpoint.trim();
+    if (!name) {
+      setError('Enter a display name.');
+      return;
+    }
+    if (!isCustomEndpoint(url)) {
+      setError('Enter a remote HTTPS base URL without credentials, a query, or a fragment.');
+      return;
+    }
+    const headerDraft = headers.trim();
+    if (headerDraft) {
+      try {
+        parseCustomHeaders(headerDraft);
+      } catch {
+        setError('Enter a JSON object with valid HTTP header names and values.');
+        return;
+      }
+    }
+    setBusy(true);
+    setError('');
+    try {
+      if (apiKey.trim()) {
+        const result = await onSave(keyService, url, apiKey.trim());
+        if (!result.ok) {
+          setError(connectionErrorCopy(result.error ?? 'store_unavailable'));
+          return;
+        }
+      }
+      if (headerDraft) {
+        if (Object.keys(parseCustomHeaders(headerDraft)).length) {
+          const result = await onSave(headersService, url, headerDraft);
+          if (!result.ok) {
+            setError(connectionErrorCopy(result.error ?? 'store_unavailable'));
+            return;
+          }
+        } else if (headersTouched && onRemove) {
+          const result = await onRemove(headersService, url);
+          if (!result.ok) { setError(connectionErrorCopy(result.error ?? 'store_unavailable')); return; }
+        }
+      }
+      onChange(decision ? {
+        ...settings,
+        decisionProvider: 'custom',
+        customDecisionEndpoint: url,
+        customDecisionDisplayName: name,
+        customDecisionWireApi: wireApi,
+      } : {
+        ...settings,
+        modelProvider: 'custom',
+        customEndpoint: url,
+        customDisplayName: name,
+        customWireApi: wireApi,
+      });
+      onAdded(url);
+    } catch {
+      setError(connectionErrorCopy('store_unavailable'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="custom-endpoint-backdrop">
+      <section className="custom-endpoint-dialog" role="dialog" aria-modal="true" aria-labelledby="custom-endpoint-title">
+        <h2 id="custom-endpoint-title">Add Custom endpoint</h2>
+        <div className="custom-endpoint-fields">
+          <label>
+            Display name
+            <input
+              autoFocus
+              value={displayName}
+              placeholder="Custom endpoint"
+              maxLength={100}
+              onChange={(event) => { setDisplayName(event.target.value); setError(''); }}
+            />
+          </label>
+          <label>
+            Base URL
+            <input
+              value={endpoint}
+              type="url"
+              placeholder="https://api.example.com/v1"
+              autoComplete="url"
+              onChange={(event) => { setEndpoint(event.target.value); setError(''); }}
+            />
+            <span className="custom-endpoint-help">
+              Include the OpenAI-compatible root, e.g. "https://api.openai.com/v1" or "https://api.together.xyz/v1".
+            </span>
+          </label>
+          <label>
+            Wire API
+            <select value={wireApi} onChange={(event) => setWireApi(event.target.value as 'completions' | 'responses')}>
+              <option value="completions">completions</option>
+              <option value="responses">responses</option>
+            </select>
+            <span className="custom-endpoint-help">
+              Pick the wire format this endpoint speaks. Most OpenAI-compatible gateways are Chat Completions.
+              OpenAI's own GPT-5 series uses Responses. Per-model overrides can refine this.
+            </span>
+          </label>
+          <label>
+            <span>API key <span className="custom-endpoint-optional">(optional)</span></span>
+            <input
+              type="password"
+              value={apiKey}
+              placeholder="sk-..."
+              maxLength={4096}
+              autoComplete="new-password"
+              spellCheck={false}
+              onChange={(event) => setApiKey(event.target.value)}
+            />
+            <span className="custom-endpoint-help">Leave blank if your endpoint doesn't require auth. Stored in your OS keychain.</span>
+          </label>
+          <label>
+            <span>Custom headers (JSON) <span className="custom-endpoint-optional">(optional)</span></span>
+            <input
+              value={headers}
+              placeholder="{}"
+              maxLength={4096}
+              spellCheck={false}
+              onChange={(event) => { setHeaders(event.target.value); setHeadersTouched(true); setError(''); }}
+            />
+            <span className="custom-endpoint-help">
+              {headersConfigured
+                ? 'Custom headers are stored securely for this endpoint.'
+                : 'Object of additional HTTP headers, e.g. {"X-Org": "acme"}.'}
+            </span>
+          </label>
+        </div>
+        {error && <p className="custom-endpoint-error" role="alert">{error}</p>}
+        <footer className="custom-endpoint-footer">
+          <button className="custom-endpoint-cancel" type="button" onClick={onCancel} disabled={busy}>Cancel</button>
+          <button className="custom-endpoint-add" type="button" onClick={add} disabled={busy}>
+            {busy ? 'Adding…' : 'Add provider'}
+          </button>
+        </footer>
+      </section>
+    </div>
+  );
+}
+
 export function SettingsPanel({
   closeRef,
   onClose,
@@ -660,7 +839,7 @@ export function SettingsPanel({
   microphoneDeviceMissing,
   onMicrophoneDeviceChange,
   providerSettings,
-  endpointConsent,
+  endpointConsent: _endpointConsent,
   onEndpointConsentChange,
   connectionTests,
   speechPreviewMessage,
@@ -695,6 +874,7 @@ export function SettingsPanel({
 }: SettingsPanelProps) {
   const [diagnosticStatus, setDiagnosticStatus] = useState<DiagnosticLogStatusReply | null>(null);
   const [diagnosticMessage, setDiagnosticMessage] = useState('');
+  const [customEndpointForm, setCustomEndpointForm] = useState<'inference' | 'decision' | null>(null);
   useEffect(() => {
     const diagnostics = window.interviewCoach?.diagnostics;
     if (!desktopApp || !diagnostics) return;
@@ -738,33 +918,33 @@ export function SettingsPanel({
   const decisionProvider = providerSettings.decisionProvider ?? 'azure';
   const customFields = (role: keyof EndpointConsent) => {
     const decision = role === 'decision';
-    const endpointField = decision ? 'customDecisionEndpoint' : 'customEndpoint';
     const modelField = decision ? 'customDecisionDeployment' : 'customDeployment';
-    const endpoint = providerSettings[endpointField] ?? '';
     const model = providerSettings[modelField] ?? '';
-    const valid = isCustomEndpoint(endpoint);
-    const service = decision ? 'custom-decision' : 'custom-inference';
-    return <>
-      <p className="connection-note">Use the base URL for an OpenAI-compatible Chat Completions API.</p>
-      <label>Base URL<input type="url" value={endpoint} maxLength={500} autoComplete="off"
-        placeholder="https://api.example.com/v1" spellCheck={false} aria-invalid={!!endpoint && !valid}
-        onChange={event => updateProvider(endpointField, event.target.value)} /></label>
-      {endpoint && !valid && <p className="connection-test is-error">Enter a remote HTTPS base URL without credentials, a query, or a fragment.</p>}
-      <label>Model name<input value={model} maxLength={128} spellCheck={false}
-        onChange={event => updateProvider(modelField, event.target.value)} /></label>
-      <p className="connection-note">{decision
-        ? 'Quality checks send question text, answer excerpts, and coaching content to this provider.'
-        : 'Setup, Interviewer, and Coach send your messages, interview packet excerpts, and answers to this provider.'}</p>
-      <label className="local-chat-filter">
-        <input type="checkbox" disabled={!valid} checked={valid && endpointConsent[role] === endpoint}
-          onChange={event => onEndpointConsentChange(role, event.target.checked ? endpoint : undefined)} />
-        <span className="endpoint-consent-label">Allow {decision ? 'Decision' : 'Inference'} to send interview data{valid ? ` to ${new URL(endpoint).host}` : ' to this endpoint'}</span>
+    const endpoint = providerSettings[decision ? 'customDecisionEndpoint' : 'customEndpoint'] ?? '';
+    const displayName = providerSettings[decision ? 'customDecisionDisplayName' : 'customDisplayName']
+      || 'Custom endpoint';
+    return <div className="custom-endpoint-selection">
+      <p className="connection-note">
+        <strong>{displayName}</strong> · <code>{endpoint}</code>
+      </p>
+      <label>Model name
+        <input value={model} maxLength={128} spellCheck={false}
+          onChange={event => updateProvider(modelField, event.target.value)} />
       </label>
-      <ConnectionKeyControls key={`${service}:${endpoint}`} service={service} endpoint={endpoint}
-        status={connectionKeyStatuses[service]} pending={connectionTests[decision ? 'decision' : 'responses'].pending}
-        testDisabled={!model.trim()} onTest={decision ? onTestDecision : onTestResponses}
-        onSave={onSaveConnectionKey} onRemove={onRemoveConnectionKey} />
-    </>;
+      <div className="custom-endpoint-selection-actions">
+        <button className="secondary-button" type="button" onClick={() => setCustomEndpointForm(role)}>
+          Edit provider
+        </button>
+        <button
+          className="secondary-button"
+          type="button"
+          onClick={() => (decision ? onTestDecision() : onTestResponses())}
+          disabled={!model.trim() || connectionTests[decision ? 'decision' : 'responses'].pending}
+        >
+          Test
+        </button>
+      </div>
+    </div>;
   };
   return (
     <main className="settings-screen" aria-labelledby="settings-title">
@@ -975,13 +1155,20 @@ export function SettingsPanel({
               <div className="settings-section-heading">
                 <h2 id="model-provider-title">Inference</h2>
                 <select aria-label="Inference provider" value={modelProvider} onChange={(event) => {
+                  if (event.target.value === 'add-custom') {
+                    setCustomEndpointForm('inference');
+                    return;
+                  }
                   onProviderSettingsChange({
                     ...providerSettings, modelProvider: event.target.value as typeof modelProvider,
                   });
                 }}>
                   <option value="azure">Azure Foundry</option>
                   <option value="local">Foundry Local</option>
-                  <option value="custom">Custom endpoint</option>
+                  {providerSettings.customEndpoint && (
+                    <option value="custom">{providerSettings.customDisplayName || 'Custom endpoint'}</option>
+                  )}
+                  <option value="add-custom">Add custom endpoint…</option>
                 </select>
               </div>
               <div className="connection-row model-settings">
@@ -1046,13 +1233,20 @@ export function SettingsPanel({
               <div className="settings-section-heading">
                 <h2 id="decision-provider-title">Decision</h2>
                 <select aria-label="Decision provider" value={decisionProvider} onChange={(event) => {
+                  if (event.target.value === 'add-custom') {
+                    setCustomEndpointForm('decision');
+                    return;
+                  }
                   onProviderSettingsChange({
                     ...providerSettings, decisionProvider: event.target.value as typeof decisionProvider,
                   });
                 }}>
                   <option value="azure">Azure Foundry</option>
                   <option value="local">Foundry Local</option>
-                  <option value="custom">Custom endpoint</option>
+                  {providerSettings.customDecisionEndpoint && (
+                    <option value="custom">{providerSettings.customDecisionDisplayName || 'Custom endpoint'}</option>
+                  )}
+                  <option value="add-custom">Add custom endpoint…</option>
                 </select>
               </div>
               <div className="connection-row model-settings">
@@ -1251,6 +1445,22 @@ export function SettingsPanel({
           )}
         </section>
       </div>
+      {customEndpointForm && (
+        <CustomEndpointForm
+          key={customEndpointForm}
+          kind={customEndpointForm}
+          settings={providerSettings}
+          statuses={connectionKeyStatuses}
+          onChange={onProviderSettingsChange}
+          onSave={onSaveConnectionKey}
+          onRemove={onRemoveConnectionKey}
+          onCancel={() => setCustomEndpointForm(null)}
+          onAdded={(endpoint) => {
+            onEndpointConsentChange(customEndpointForm, endpoint);
+            setCustomEndpointForm(null);
+          }}
+        />
+      )}
     </main>
   );
 }

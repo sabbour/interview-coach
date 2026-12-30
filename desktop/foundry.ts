@@ -1,7 +1,12 @@
 import { AgentAdapterError, validateJsonValue, type AgentAdapters, type ResponsesRequest } from '@agent-core';
 import OpenAI, { APIConnectionTimeoutError, APIError } from 'openai';
 import { OPERATION_DEADLINES } from './agent-assets';
-import { isLoopbackFoundryEndpoint, normalizeCustomEndpoint } from './contracts';
+import {
+  isLoopbackFoundryEndpoint,
+  normalizeCustomEndpoint,
+  parseCustomHeaders,
+  type WireApi,
+} from './contracts';
 import {
   assertSetupReply,
   setupMessagesForProvider,
@@ -289,6 +294,8 @@ export type FoundryOptions = {
   endpoint: string;
   deployment: string;
   apiKey: string;
+  wireApi?: WireApi;
+  headers?: Record<string, string>;
   fetch?: Fetch;
   setupFailureLog?: (entry: FoundrySetupFailure) => void;
 };
@@ -323,20 +330,42 @@ export type FoundryChatCompletion = {
 };
 
 export async function requestCustomChat(
-  connection: { endpoint: string; model: string; apiKey: string; fetch?: Fetch },
+  connection: {
+    endpoint: string;
+    model: string;
+    apiKey: string;
+    wireApi?: WireApi;
+    headers?: Record<string, string>;
+    fetch?: Fetch;
+  },
   instructions: string, input: string, maxTokens: number, signal: AbortSignal, maxBytes = 512 * 1024,
+  responseFormat?: JsonRecord,
 ): Promise<string> {
-  const url = new URL('chat/completions', normalizeCustomEndpoint(connection.endpoint));
+  const wireApi = connection.wireApi ?? 'completions';
+  const url = new URL(wireApi === 'responses' ? 'responses' : 'chat/completions',
+    normalizeCustomEndpoint(connection.endpoint));
   const invalid = () => new FoundryResponseError('invalid_output', 'Custom endpoint returned invalid chat output.', 200, 'invalid_output');
   try {
+    const headers = new Headers(parseCustomHeaders(JSON.stringify(connection.headers ?? {})));
+    if (connection.apiKey) headers.set('authorization', `Bearer ${connection.apiKey}`);
+    headers.set('content-type', 'application/json');
     const response = await (connection.fetch ?? globalThis.fetch)(url, {
       method: 'POST', redirect: 'error', credentials: 'omit', signal,
-      headers: { ...(connection.apiKey ? { authorization: `Bearer ${connection.apiKey}` } : {}), 'content-type': 'application/json' },
-      body: JSON.stringify({
-        model: connection.model, stream: false, max_tokens: maxTokens,
-        response_format: { type: 'json_object' },
-        messages: [{ role: 'system', content: instructions }, { role: 'user', content: input }],
-      }),
+      headers,
+      body: JSON.stringify(wireApi === 'responses'
+        ? {
+            model: connection.model,
+            instructions,
+            input,
+            max_output_tokens: maxTokens,
+            store: false,
+            ...(responseFormat ? { text: { format: responseFormat } } : {}),
+          }
+        : {
+            model: connection.model, stream: false, max_tokens: maxTokens,
+            response_format: { type: 'json_object' },
+            messages: [{ role: 'system', content: instructions }, { role: 'user', content: input }],
+          }),
     });
     if (!response.ok) {
       await response.body?.cancel();
@@ -353,6 +382,11 @@ export async function requestCustomChat(
       },
     }));
     const reply: unknown = await new Response(bounded).json();
+    if (wireApi === 'responses') {
+      const text = completedOutputText(reply);
+      if (text === null) throw invalid();
+      return text;
+    }
     const choice = isRecord(reply) && Array.isArray(reply.choices) && reply.choices.length === 1 ? reply.choices[0] : null;
     if (!isRecord(choice) || choice.finish_reason !== 'stop' || !isRecord(choice.message)
       || choice.message.role !== 'assistant' || choice.message.tool_calls != null || choice.message.function_call != null
@@ -375,10 +409,11 @@ function createFoundryRequest(options: FoundryOptions) {
   }
   if (options.provider === 'custom') {
     const connection = { endpoint: normalizeCustomEndpoint(options.endpoint).href, model: options.deployment,
-      apiKey: options.apiKey, fetch: options.fetch };
+      apiKey: options.apiKey, wireApi: options.wireApi, headers: options.headers, fetch: options.fetch };
     return async <T>(body: JsonRecord, deadlineMs: number) => ({
       status: 'completed', output_text: await requestCustomChat(connection, String(body.instructions),
-        String(body.input), Number(body.max_output_tokens), AbortSignal.timeout(deadlineMs)),
+        String(body.input), Number(body.max_output_tokens), AbortSignal.timeout(deadlineMs), 512 * 1024,
+        isRecord(body.text) && isRecord(body.text.format) ? body.text.format : undefined),
     }) as T;
   }
   const url = normalizeFoundryEndpoint(options.endpoint);
@@ -760,6 +795,7 @@ export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapte
           instructions,
           input: input.input,
           max_output_tokens: Math.max(input.maxOutputTokens, OPERATION_MIN_TOKENS[input.operation]),
+          ...(options.provider === 'custom' ? { text: input.text } : {}),
         }, OPERATION_DEADLINES[input.operation], diagnostic,
         () => { stage = 'request'; reason = 'request_failed'; },
         () => { stage = 'output'; },
@@ -880,6 +916,9 @@ export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapte
           + JSON.stringify(setupSchema),
         input: serializedInput,
         max_output_tokens: 8192,
+        ...(options.provider === 'custom'
+          ? { text: { format: { type: 'json_schema', name: 'setup_output', strict: true, schema: setupSchema } } }
+          : {}),
       }, OPERATION_DEADLINES.prepare, diagnostic,
       () => { stage = 'request'; reason = 'request_failed'; },
       () => { stage = 'output'; },

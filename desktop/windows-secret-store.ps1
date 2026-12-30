@@ -103,7 +103,7 @@ public static class InterviewCoachCredentialStore
 
 $target = $args[1]
 $operation = $args[0]
-if ($target -notmatch '^InterviewCoach/v1/(foundry|decision|speech|custom-inference|custom-decision)/[a-f0-9]{64}$') {
+if ($target -notmatch '^InterviewCoach/v1/(foundry|decision|speech|custom-inference|custom-decision|custom-inference-headers|custom-decision-headers)/[a-f0-9]{64}$') {
     [Console]::Out.WriteLine('{"ok":false,"error":"store_unavailable"}')
     exit 0
 }

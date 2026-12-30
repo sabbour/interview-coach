@@ -57,6 +57,19 @@ describe('connection key storage', () => {
     expect(switched.decision?.key).toBe('test-decision');
   });
 
+  it('stores custom headers by role and endpoint and rejects reserved headers', async () => {
+    const keys = new ConnectionKeyManager(new FakeSecretStore());
+    const endpoint = 'https://provider.example/v1';
+    expect(await keys.save({ service: 'custom-inference-headers', endpoint, draftKey: '{"X-Org":"tenant"}' })).toEqual({ ok: true });
+    expect(await keys.save({ service: 'custom-decision-headers', endpoint, draftKey: '{"X-Org":"judge"}' })).toEqual({ ok: true });
+    expect(await keys.save({ service: 'custom-decision-headers', endpoint, draftKey: '{"Authorization":"override"}' })).toMatchObject({ ok: false });
+    const captured = await captureInterviewSecrets({ ...settings, modelProvider: 'custom', customEndpoint: endpoint, customDeployment: 'chat',
+      customWireApi: 'responses', decisionProvider: 'custom', customDecisionEndpoint: endpoint,
+      customDecisionDeployment: 'judge', customDecisionWireApi: 'completions', decisionCoverageEnabled: true }, keys);
+    expect(captured.foundry).toMatchObject({ wireApi: 'responses', headers: { 'X-Org': 'tenant' } });
+    expect(captured.decision).toMatchObject({ wireApi: 'completions', headers: { 'X-Org': 'judge' } });
+  });
+
   it.each(['http://provider.example/v1', 'https://user:secret@provider.example', 'https://x.example/?key=test',
     'https://x.example/#fragment', 'https://127.1/v1', 'https://local.localhost'])('rejects unsafe custom base %s before credential lookup', async (endpoint) => {
     const store = new FakeSecretStore();

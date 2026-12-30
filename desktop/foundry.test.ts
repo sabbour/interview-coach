@@ -47,6 +47,88 @@ const request: ResponsesRequest = {
 };
 
 describe('Foundry Responses adapter', () => {
+  it('selects custom wire APIs and sends only custom transport headers', async () => {
+    const seen: { url: string; init: RequestInit }[] = [];
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      seen.push({ url: String(input), init: init! });
+      return seen.length === 1
+        ? Response.json({ choices: [{
+            finish_reason: 'stop',
+            message: { role: 'assistant', content: '{"questions":[]}' },
+          }] })
+        : Response.json({
+            status: 'completed',
+            output: [{ type: 'message', content: [{ type: 'output_text', text: '{"questions":[]}' }] }],
+          });
+    });
+    const common = {
+      provider: 'custom' as const,
+      endpoint: 'https://api.example/v1',
+      deployment: 'model-1',
+      apiKey: 'secret-key',
+      headers: { 'X-Tenant': 'tenant-1' },
+      fetch,
+    };
+
+    await createFoundryAdapters({ ...common, wireApi: 'completions' }).responses.create(request);
+    await createFoundryAdapters({ ...common, wireApi: 'responses' }).responses.create(request);
+
+    expect(seen.map(({ url }) => url)).toEqual([
+      'https://api.example/v1/chat/completions',
+      'https://api.example/v1/responses',
+    ]);
+    for (const { init } of seen) {
+      expect(init.method).toBe('POST');
+      const headers = new Headers(init.headers);
+      expect(headers.get('x-tenant')).toBe('tenant-1');
+      expect(headers.get('authorization')).toBe('Bearer secret-key');
+      expect(headers.get('content-type')).toBe('application/json');
+      expect(JSON.stringify(init.body)).not.toContain('secret-key');
+    }
+    expect(JSON.parse(String(seen[0].init.body))).toMatchObject({
+      model: 'model-1',
+      stream: false,
+      max_tokens: 8192,
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'system' }, { role: 'user', content: request.input }],
+    });
+    expect(JSON.parse(String(seen[1].init.body))).toMatchObject({
+      model: 'model-1',
+      input: request.input,
+      max_output_tokens: 8192,
+      store: false,
+      text: request.text,
+    });
+    expect(JSON.parse(String(seen[1].init.body))).not.toHaveProperty('messages');
+  });
+
+  it('rejects custom Responses output that does not satisfy the current schema', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json({
+      status: 'completed',
+      output_text: '{"questions":3}',
+    }));
+    await expect(createFoundryAdapters({
+      provider: 'custom', wireApi: 'responses', endpoint: 'https://api.example/v1',
+      deployment: 'model-1', apiKey: 'secret-key', fetch,
+    }).responses.create(request)).rejects.toMatchObject({
+      code: 'invalid_output',
+      message: 'Custom endpoint returned invalid structured output.',
+    });
+  });
+
+  it('rejects unsafe custom Inference headers before sending', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    await expect(createFoundryAdapters({
+      provider: 'custom', endpoint: 'https://api.example/v1',
+      deployment: 'model-1', apiKey: 'secret-key',
+      headers: { 'X-Forwarded-For': '127.0.0.1' }, fetch,
+    }).responses.create(request)).rejects.toMatchObject({
+      code: 'provider_unavailable',
+      message: 'Custom endpoint is unavailable.',
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('requires custom practice replies to match the active operation schema and never accepts tool calls', async () => {
     const complete = (content: unknown, extra = {}) => Response.json({ choices: [{
       finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(content), ...extra },

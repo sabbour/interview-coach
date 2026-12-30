@@ -78,7 +78,7 @@ export class WindowsCredentialSecretStore implements SecretStore {
   }
 
   private invoke(operation: StoreOperation, target: string, secret?: string): Promise<StoreReply & { ok: true }> {
-    if (this.platform !== 'win32' || !/^InterviewCoach\/v1\/(?:foundry|decision|speech|custom-inference|custom-decision)\/[a-f0-9]{64}$/.test(target)) {
+    if (this.platform !== 'win32' || !/^InterviewCoach\/v1\/(?:foundry|decision|speech|custom-inference|custom-decision|custom-inference-headers|custom-decision-headers)\/[a-f0-9]{64}$/.test(target)) {
       return Promise.reject(new SecretStoreError('store_unavailable'));
     }
 

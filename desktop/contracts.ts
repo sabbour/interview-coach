@@ -325,6 +325,8 @@ export type ProviderSettings = {
   modelProvider?: 'azure' | 'local' | 'custom';
   customEndpoint?: string;
   customDeployment?: string;
+  customDisplayName?: string;
+  customWireApi?: WireApi;
   localEndpoint?: string;
   localDeployment?: string;
   localManaged?: true;
@@ -333,6 +335,8 @@ export type ProviderSettings = {
   decisionProvider?: 'azure' | 'local' | 'custom';
   customDecisionEndpoint?: string;
   customDecisionDeployment?: string;
+  customDecisionDisplayName?: string;
+  customDecisionWireApi?: WireApi;
   localDecisionModel?: string;
   decisionEndpoint: string;
   decisionDeployment: string;
@@ -388,7 +392,27 @@ export function migrateDecisionEnabledDefault(settings: ProviderSettings, hasSav
   return { ...settings, decisionCoverageEnabled: true, decisionEnabledDefaultV2: true };
 }
 
-export type ConnectionService = 'foundry' | 'decision' | 'speech' | 'custom-inference' | 'custom-decision';
+export type WireApi = 'completions' | 'responses';
+export type ConnectionService = 'foundry' | 'decision' | 'speech' | 'custom-inference' | 'custom-decision' | 'custom-inference-headers' | 'custom-decision-headers';
+
+const RESERVED_CUSTOM_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'host', 'content-length', 'content-type', 'transfer-encoding', 'connection', 'upgrade', 'expect', 'te', 'trailer', 'x-forwarded-for', 'x-forwarded-host', 'forwarded']);
+export function parseCustomHeaders(raw: string): Record<string, string> {
+  if (!raw.trim()) return {};
+  if (new TextEncoder().encode(raw).byteLength > 4096) throw new TypeError('Custom headers are too large.');
+  const value: unknown = JSON.parse(raw);
+  if (!isRecord(value) || Array.isArray(value) || Object.keys(value).length > 32) throw new TypeError('Enter a JSON object for custom headers.');
+  const headers: Record<string, string> = {};
+  for (const [key, item] of Object.entries(value)) {
+    const name = key.toLowerCase();
+    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name) || name.length > 128 || RESERVED_CUSTOM_HEADERS.has(name)
+      || name.startsWith('sec-') || name.startsWith('proxy-') || name.startsWith('x-forwarded-')
+      || typeof item !== 'string' || !item.trim() || item.length > 1024 || /[\u0000-\u001f\u007f]/.test(item)) {
+      throw new TypeError('Custom headers contain an invalid name or value.');
+    }
+    headers[key] = item.trim();
+  }
+  return headers;
+}
 export type ConnectionErrorCode =
   | 'endpoint_invalid'
   | 'key_required'
@@ -403,7 +427,7 @@ export type ConnectionKeyRequest = { service: ConnectionService; endpoint: strin
 export type ConnectionKeySaveRequest = ConnectionKeyRequest & { draftKey: ConnectionKeyDraft };
 export type ConnectionKeyStatusReply = { configured: boolean; error?: ConnectionErrorCode };
 export type ConnectionKeyResult = { ok: boolean; error?: ConnectionErrorCode };
-export type ConnectionTestRequest = { endpoint: string; deployment: string; draftKey?: ConnectionKeyDraft; provider?: 'custom' };
+export type ConnectionTestRequest = { endpoint: string; deployment: string; draftKey?: ConnectionKeyDraft; provider?: 'custom'; wireApi?: WireApi };
 export type SpeechConnectionTestRequest = {
   endpoint: string;
   region: string;
@@ -857,12 +881,15 @@ function isProviderSettings(value: unknown): value is ProviderSettings {
       'decisionCoverageEnabled',
       'speechEndpoint', 'speechRegion', 'speechLocale', 'speechVoice', 'speechCoachVoice',
     ], ['decisionEnabledDefaultV2', 'modelProvider', 'localEndpoint', 'localDeployment', 'localManaged', 'localWebSearch', 'decisionProvider', 'localDecisionModel',
-      'customEndpoint', 'customDeployment', 'customDecisionEndpoint', 'customDecisionDeployment', 'foundrySearch'])
+      'customEndpoint', 'customDeployment', 'customDecisionEndpoint', 'customDecisionDeployment', 'foundrySearch',
+      'customDisplayName', 'customDecisionDisplayName', 'customWireApi', 'customDecisionWireApi'])
     && validEndpointField(value.responsesEndpoint)
     && string(value.responsesDeployment, 0, 128)
     && (value.modelProvider === undefined || value.modelProvider === 'azure' || value.modelProvider === 'local' || value.modelProvider === 'custom')
     && (value.customEndpoint === undefined || validEndpointField(value.customEndpoint))
     && (value.customDeployment === undefined || string(value.customDeployment, 0, 128))
+    && (value.customDisplayName === undefined || string(value.customDisplayName, 0, 100))
+    && (value.customWireApi === undefined || value.customWireApi === 'completions' || value.customWireApi === 'responses')
     && (value.localEndpoint === undefined || validEndpointField(value.localEndpoint))
     && (value.localDeployment === undefined || string(value.localDeployment, 0, 128))
     && (value.localManaged === undefined || value.localManaged === true)
@@ -871,6 +898,8 @@ function isProviderSettings(value: unknown): value is ProviderSettings {
     && (value.decisionProvider === undefined || value.decisionProvider === 'azure' || value.decisionProvider === 'local' || value.decisionProvider === 'custom')
     && (value.customDecisionEndpoint === undefined || validEndpointField(value.customDecisionEndpoint))
     && (value.customDecisionDeployment === undefined || string(value.customDecisionDeployment, 0, 128))
+    && (value.customDecisionDisplayName === undefined || string(value.customDecisionDisplayName, 0, 100))
+    && (value.customDecisionWireApi === undefined || value.customDecisionWireApi === 'completions' || value.customDecisionWireApi === 'responses')
     && (value.localDecisionModel === undefined || string(value.localDecisionModel, 0, 128))
     && validEndpointField(value.decisionEndpoint)
     && string(value.decisionDeployment, 0, 128)
@@ -887,7 +916,8 @@ function isProviderSettings(value: unknown): value is ProviderSettings {
 }
 
 function isConnectionService(value: unknown): value is ConnectionService {
-  return value === 'foundry' || value === 'decision' || value === 'speech' || value === 'custom-inference' || value === 'custom-decision';
+  return value === 'foundry' || value === 'decision' || value === 'speech' || value === 'custom-inference' || value === 'custom-decision'
+    || value === 'custom-inference-headers' || value === 'custom-decision-headers';
 }
 
 function isConnectionErrorCode(value: unknown): value is ConnectionErrorCode {
@@ -948,8 +978,9 @@ function validTestDraft(value: Record<string, unknown>) {
 
 function isConnectionTestRequest(value: unknown): value is ConnectionTestRequest {
   return isRecord(value)
-    && exactOptional(value, ['endpoint', 'deployment'], ['draftKey', 'provider'])
+    && exactOptional(value, ['endpoint', 'deployment'], ['draftKey', 'provider', 'wireApi'])
     && (value.provider === undefined || value.provider === 'custom')
+    && (value.wireApi === undefined || value.wireApi === 'completions' || value.wireApi === 'responses')
     && string(value.endpoint, 1, 500)
     && !/[\u0000-\u001f\u007f]/.test(value.endpoint)
     && string(value.deployment, 1, 128)

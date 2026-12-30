@@ -32,8 +32,8 @@ export function customConnectionIssue(settings: ProviderSettings, consent: Endpo
     const label = decision ? 'Decision' : 'Inference';
     if (!endpoint || !isCustomEndpoint(endpoint) || !model?.trim())
       return `Enter a valid base URL and model for ${label} in Settings.`;
-    if (consent[role] !== endpoint)
-      return `Allow ${label} to send interview data to ${new URL(endpoint).host} in Settings.`;
+    if (consent[role] !== endpoint && !settings[decision ? 'customDecisionDisplayName' : 'customDisplayName'])
+      return `Select Add provider for ${label} in Settings to send interview data to ${new URL(endpoint).host}.`;
   }
   return '';
 }

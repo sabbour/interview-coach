@@ -3,6 +3,7 @@ import { createActivityRecorder } from './activity';
 import {
   buildCoveragePayload,
   checkDecisionQuality,
+  createCustomDecisionConnection,
   createDecisionCoverageCache,
   createDecisionCoverageClient,
   type DecisionTrace,
@@ -44,6 +45,78 @@ const covered = (choice: 'covered' | 'missing') => ({
 });
 
 describe('Decision coverage', () => {
+  it.each(['completions', 'responses'] as const)(
+    'uses the custom Decision %s wire and forwards safe headers',
+    async (wireApi) => {
+      let sentUrl = '';
+      let sent: RequestInit | undefined;
+      const answers = {
+        criterion_0: covered('covered'),
+        criterion_1: covered('missing'),
+      };
+      const connection = createCustomDecisionConnection({
+        endpoint: 'https://decision.example/v1',
+        model: 'decision-model',
+        apiKey: 'decision-secret',
+        wireApi,
+        headers: { 'X-Tenant': 'tenant-1' },
+        fetch: async (url, init) => {
+          sentUrl = String(url);
+          sent = init;
+          return wireApi === 'completions'
+            ? Response.json({
+                choices: [{
+                  finish_reason: 'stop',
+                  message: { role: 'assistant', content: JSON.stringify(answers) },
+                }],
+              })
+            : Response.json({
+                status: 'completed',
+                output: [{ type: 'message', content: [
+                  { type: 'output_text', text: JSON.stringify(answers) },
+                ] }],
+              });
+        },
+      });
+
+      await expect(createDecisionCoverageClient(connection).classify('Submitted answer', anchors))
+        .resolves.toEqual({ model: 'decision-model', coveredAnchorIds: ['context'] });
+      expect(sentUrl).toBe(`https://decision.example/v1/${wireApi === 'responses' ? 'responses' : 'chat/completions'}`);
+      expect(sent?.method).toBe('POST');
+      const headers = new Headers(sent?.headers);
+      expect(headers.get('x-tenant')).toBe('tenant-1');
+      expect(headers.get('authorization')).toBe('Bearer decision-secret');
+      expect(headers.get('content-type')).toBe('application/json');
+      const payload = JSON.parse(String(sent?.body));
+      expect(JSON.stringify(payload)).not.toContain('decision-secret');
+      if (wireApi === 'responses') {
+        expect(payload).toMatchObject({ model: 'decision-model', store: false, max_output_tokens: 2048 });
+        expect(payload.input).toContain('criterion_0');
+        expect(payload).not.toHaveProperty('messages');
+      } else {
+        expect(payload).toMatchObject({
+          model: 'decision-model', stream: false, max_tokens: 2048,
+          response_format: { type: 'json_object' },
+        });
+        expect(payload.messages[1].content).toContain('criterion_0');
+      }
+    },
+  );
+
+  it('rejects unsafe custom Decision headers before sending', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const connection = createCustomDecisionConnection({
+      endpoint: 'https://decision.example/v1',
+      model: 'decision-model',
+      apiKey: 'decision-secret',
+      headers: { Cookie: 'secret=session' },
+      fetch,
+    });
+    await expect(createDecisionCoverageClient(connection).classify('Submitted answer', anchors))
+      .rejects.toMatchObject({ code: 'provider_unavailable' });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('batches frozen criteria with only the committed answer as state', () => {
     const payload = buildCoveragePayload('Decision-1', 'I led the launch and raised activation by 8%.', anchors);
     expect(payload.state).toBe('I led the launch and raised activation by 8%.');

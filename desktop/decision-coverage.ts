@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { DecisionRequest } from 'foundry-local-sdk';
 import type { CoachingContext, RoleBrief } from '@agent-core';
 import type { ActivityRecorder } from './activity';
-import { normalizeCustomEndpoint, type RubricAnchor } from './contracts';
+import { normalizeCustomEndpoint, type RubricAnchor, type WireApi } from './contracts';
 import { requestCustomChat } from './foundry';
 import {
   DecisionShadowError,
@@ -267,6 +267,8 @@ export type DecisionConnection = {
   endpoint: string;
   model: string;
   apiKey: string;
+  wireApi?: WireApi;
+  headers?: Record<string, string>;
   fetch?: Fetch;
   decide?: (request: DecisionRequest, signal: AbortSignal) => Promise<unknown>;
 };
@@ -545,6 +547,8 @@ function buildCoverageCacheKey(input: DecisionCoverageCacheRequest) {
       input.scopeId,
       normalizedUrl,
       input.model.trim().toLowerCase(),
+      input.wireApi ?? 'completions',
+      Object.entries(input.headers ?? {}).sort(),
       input.question,
       input.answer,
       input.anchors.map((anchor) => [anchor.id, anchor.label, anchor.coveredWhen]),
@@ -575,6 +579,8 @@ export function createDecisionCoverageCache() {
       endpoint: input.endpoint,
       model: input.model,
       apiKey: input.apiKey,
+      wireApi: input.wireApi,
+      headers: input.headers,
       fetch: input.fetch,
       decide: input.decide,
       onRequestStart: () => { requestStartedAtMs = Date.now(); },

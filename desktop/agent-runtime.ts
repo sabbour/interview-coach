@@ -295,6 +295,7 @@ function normalizedResearchInput(request: PrepareRequest) {
     role: normalize(request.publicContext.role),
     interviewType: normalize(request.interviewType),
     customProvider: request.providerSettings.modelProvider === 'custom' || undefined,
+    customWireApi: request.providerSettings.modelProvider === 'custom' ? request.providerSettings.customWireApi : undefined,
     responsesEndpoint: endpoint.replace(/\/+$/, ''),
     responsesDeployment: deployment,
     localWebSearch: request.providerSettings.localWebSearch,
