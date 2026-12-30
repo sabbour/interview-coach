@@ -230,12 +230,13 @@ describe('Copilot SDK helpers and transport invariants', () => {
     });
     const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
       const url = String(input);
-      if (url === 'https://html.duckduckgo.com/html/') {
+      if (url.startsWith('https://html.duckduckgo.com/html/?')) {
         searchCalls++;
-        expect(init).toMatchObject({ method: 'POST', redirect: 'error', credentials: 'omit' });
+        expect(url).toBe('https://html.duckduckgo.com/html/?q=Company+product+manager+interview&b=&l=us-en');
+        expect(init).toMatchObject({ method: 'GET', redirect: 'error', credentials: 'omit' });
         expect(new Headers(init?.headers).has('Authorization')).toBe(false);
         expect(new Headers(init?.headers).has('api-key')).toBe(false);
-        expect(String(init?.body)).toBe(String(new URLSearchParams({ q: query })));
+        expect(init?.body).toBeUndefined();
         if (mode === 'blocked') return new Response('Challenge', { status: 202 });
         return new Response(`<a class="result__a" href="${publicUrl}">Careers</a>
           <a class="result__a" href="https://glassdoor.com/reviews">Blocked</a>

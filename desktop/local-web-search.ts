@@ -71,9 +71,9 @@ export async function searchDuckDuckGo(
   fetcher: typeof fetch,
   signal: AbortSignal,
 ) {
-  const response = await fetcher(searchUrl, {
-    method: 'POST',
-    body: new URLSearchParams({ q: query }),
+  const params = new URLSearchParams({ q: query, b: '', l: 'us-en' });
+  const response = await fetcher(`${searchUrl}?${params}`, {
+    method: 'GET',
     headers: { Accept: 'text/html', 'User-Agent': 'InterviewCoachResearch/1.0' },
     signal,
     redirect: 'error',
