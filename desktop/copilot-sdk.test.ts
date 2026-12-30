@@ -451,10 +451,21 @@ describe('Copilot SDK helpers and transport invariants', () => {
     }
   });
 
-  it('lets web_search use public packet metadata without sending private prose', async () => {
+  it.each([undefined, 'duckduckgo'] as const)('routes Foundry Setup search (%s) without sending private prose', async (foundrySearch) => {
     const userDataPath = path.resolve('desktop', `.test-public-packet-search-${randomUUID()}`);
     const runtime = new CopilotSdkRuntime({ userDataPath });
-    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response('{"output":[]}'));
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+      if (foundrySearch === 'duckduckgo') {
+        expect(new URL(String(url)).hostname).toBe('html.duckduckgo.com');
+        expect(new URL(String(url)).searchParams.get('q')).toBe(amazonQuery);
+        expect(new Headers(init?.headers).has('authorization')).toBe(false);
+        expect(new Headers(init?.headers).has('api-key')).toBe(false);
+        return new Response('<div class="no-results__message">No matches</div>', { headers: { 'content-type': 'text/html' } });
+      }
+      expect(new URL(String(url)).hostname).toBe('resource.services.ai.azure.com');
+      expect(init?.body).toContain(amazonQuery);
+      return new Response('{"output":[]}');
+    });
     const searchResults: unknown[] = [];
     const client = {
       createSession: async (config: SessionConfig) => ({
@@ -491,6 +502,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
     (runtime as unknown as { ensureClient: () => Promise<unknown> }).ensureClient = async () => client;
     try {
       const { sources } = await runtime.runSetupTurn({
+        foundrySearch,
         messages: [{ role: 'user', text: 'Help me prepare.' }],
         excerpts: [{ id: 'amazon-role', name: 'Role.txt', text: `${amazonQuery}\n${privateProse}` }],
         endpoint: 'https://resource.services.ai.azure.com/openai/v1', deployment: 'model', apiKey: 'key', fetch,
@@ -501,7 +513,6 @@ describe('Copilot SDK helpers and transport invariants', () => {
         { resultType: 'failure', error: 'private_data_query' },
       ]);
       expect(fetch).toHaveBeenCalledOnce();
-      expect(fetch.mock.calls[0]?.[1]?.body).toContain(amazonQuery);
     } finally {
       await fs.rm(userDataPath, { recursive: true, force: true });
     }

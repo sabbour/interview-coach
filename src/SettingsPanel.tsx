@@ -999,6 +999,14 @@ export function SettingsPanel({
                   >
                     <label>Endpoint<input value={providerSettings.responsesEndpoint} onChange={(event) => updateProvider('responsesEndpoint', event.target.value)} autoComplete="url" /></label>
                     <label>Deployment<input value={providerSettings.responsesDeployment} onChange={(event) => updateProvider('responsesDeployment', event.target.value)} /></label>
+                    <label>Web search<select value={providerSettings.foundrySearch ?? 'foundry'}
+                      onChange={(event) => onProviderSettingsChange({ ...providerSettings,
+                        foundrySearch: event.target.value === 'duckduckgo' ? 'duckduckgo' : undefined,
+                      })}>
+                      <option value="foundry">Microsoft Foundry</option>
+                      <option value="duckduckgo">DuckDuckGo</option>
+                    </select></label>
+                    <p className="connection-note">Public search queries go to the selected service. DuckDuckGo does not need a key.</p>
                   </ConnectionKeyControls>
                 ) : (
                   <div className="local-chat-provider">

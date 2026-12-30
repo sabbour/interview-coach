@@ -329,6 +329,7 @@ export type ProviderSettings = {
   localDeployment?: string;
   localManaged?: true;
   localWebSearch?: true;
+  foundrySearch?: 'duckduckgo';
   decisionProvider?: 'azure' | 'local' | 'custom';
   customDecisionEndpoint?: string;
   customDecisionDeployment?: string;
@@ -856,7 +857,7 @@ function isProviderSettings(value: unknown): value is ProviderSettings {
       'decisionCoverageEnabled',
       'speechEndpoint', 'speechRegion', 'speechLocale', 'speechVoice', 'speechCoachVoice',
     ], ['decisionEnabledDefaultV2', 'modelProvider', 'localEndpoint', 'localDeployment', 'localManaged', 'localWebSearch', 'decisionProvider', 'localDecisionModel',
-      'customEndpoint', 'customDeployment', 'customDecisionEndpoint', 'customDecisionDeployment'])
+      'customEndpoint', 'customDeployment', 'customDecisionEndpoint', 'customDecisionDeployment', 'foundrySearch'])
     && validEndpointField(value.responsesEndpoint)
     && string(value.responsesDeployment, 0, 128)
     && (value.modelProvider === undefined || value.modelProvider === 'azure' || value.modelProvider === 'local' || value.modelProvider === 'custom')
@@ -866,6 +867,7 @@ function isProviderSettings(value: unknown): value is ProviderSettings {
     && (value.localDeployment === undefined || string(value.localDeployment, 0, 128))
     && (value.localManaged === undefined || value.localManaged === true)
     && (value.localWebSearch === undefined || value.localWebSearch === true)
+    && (value.foundrySearch === undefined || value.foundrySearch === 'duckduckgo')
     && (value.decisionProvider === undefined || value.decisionProvider === 'azure' || value.decisionProvider === 'local' || value.decisionProvider === 'custom')
     && (value.customDecisionEndpoint === undefined || validEndpointField(value.customDecisionEndpoint))
     && (value.customDecisionDeployment === undefined || string(value.customDecisionDeployment, 0, 128))

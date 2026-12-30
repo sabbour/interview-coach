@@ -883,6 +883,7 @@ function registerIpcHandlers() {
           }
         : copilotSdkRuntime
           ? await copilotSdkRuntime.runSetupTurn({
+              foundrySearch: request.foundrySearch,
               conversationId: request.conversationId,
               company: request.company,
               messages: request.messages,
@@ -933,6 +934,7 @@ function registerIpcHandlers() {
             responsesDeployment: request.deployment,
             ...(request.provider === 'custom' ? { modelProvider: 'custom', customEndpoint: request.endpoint, customDeployment: request.deployment } : {}),
             localWebSearch: route === 'local_chat' ? request.localWebSearch : undefined,
+            foundrySearch: route === 'azure' ? request.foundrySearch : undefined,
           },
         };
         const prefetchActivities = createActivities({
@@ -969,6 +971,7 @@ function registerIpcHandlers() {
               },
             })
           : copilotSdkRuntime!.createAgentAdapters({
+              foundrySearch: request.foundrySearch,
               endpoint: request.endpoint,
               deployment: request.deployment,
               apiKey,
@@ -3176,6 +3179,7 @@ async function initializeAgentRuntime() {
                 : {}),
             })
           : copilotSdkRuntime!.createAgentAdapters({
+              foundrySearch: settings.foundrySearch,
               endpoint: captured?.endpoint ?? settings.responsesEndpoint,
               deployment: captured?.deployment ?? settings.responsesDeployment,
               apiKey: captured?.key ?? (foundrySmokeMode ? process.env.INTERVIEW_COACH_FOUNDRY_API_KEY ?? '' : ''),

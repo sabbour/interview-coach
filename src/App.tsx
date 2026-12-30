@@ -3026,6 +3026,7 @@ function App() {
         endpoint: modelConnection.endpoint,
         deployment: modelConnection.deployment,
         ...(modelConnection.provider === 'custom' ? { provider: 'custom' as const } : {}),
+        ...(modelConnection.provider === 'azure' && providerSettings.foundrySearch ? { foundrySearch: providerSettings.foundrySearch } : {}),
         ...(reviewPlan ? { reviewPlan: true as const } : {}),
         ...(modelConnection.provider === 'local' && providerSettings.localManaged && providerSettings.localWebSearch
           ? { localWebSearch: true } : {}),

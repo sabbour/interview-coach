@@ -1039,7 +1039,7 @@ function packetAnalysisKey(
 }
 
 type WebSearchTracker = {
-  localWebSearch?: boolean;
+  duckDuckGo?: boolean;
   endpoint: string;
   deployment: string;
   apiKey: string;
@@ -1355,7 +1355,7 @@ async function executeFoundryWebSearch(
   const timeoutSignal = AbortSignal.timeout(25_000);
   const combinedSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
   const fetcher = tracker.fetch ?? globalThis.fetch;
-  if (tracker.localWebSearch) {
+  if (tracker.duckDuckGo) {
     const results = await searchDuckDuckGo(query, fetcher, combinedSignal);
     return mapSearchOutput([{ type: 'web_search_call', action: { sources: results } }]);
   }
@@ -1483,7 +1483,7 @@ function webSearchDefinition(tracker: WebSearchTracker) {
         return fail(
           query,
           tracker.haltedCause,
-          tracker.localWebSearch
+          tracker.duckDuckGo
             ? 'DuckDuckGo search stopped. Use supplied sources and report any remaining gaps.'
             : 'Public web search stopped because Foundry configuration rejected it. Report the remaining gaps.',
         );
@@ -1546,7 +1546,7 @@ function webSearchDefinition(tracker: WebSearchTracker) {
           }),
         };
       } catch (error) {
-        if (tracker.localWebSearch) {
+        if (tracker.duckDuckGo) {
           const code = error instanceof LocalSearchError ? error.code : 'search_unavailable';
           tracker.haltedCause = { kind: 'provider', code, retryable: false };
           return fail(query, tracker.haltedCause,
@@ -2493,6 +2493,7 @@ export type CopilotSdkRuntimeOptions = {
 };
 
 export type CopilotSetupTurnInput = {
+  foundrySearch?: 'duckduckgo';
   conversationId?: string;
   company?: string;
   messages: SetupMessage[];
@@ -2510,6 +2511,7 @@ export type CopilotSetupTurnOutput = {
 };
 
 export type CopilotAdapterOptions = {
+  foundrySearch?: 'duckduckgo';
   endpoint: string;
   deployment: string;
   apiKey: string;
@@ -2551,7 +2553,7 @@ function createLocalWebSearch(
 ): LocalChatTool | undefined {
   if (!options.localWebSearch) return undefined;
   const tracker: WebSearchTracker = {
-    localWebSearch: true,
+    duckDuckGo: true,
     endpoint: options.endpoint,
     deployment: options.deployment,
     apiKey: '',
@@ -3727,6 +3729,7 @@ export class CopilotSdkRuntime {
     const turnState: SetupTurnHookState = {
       packets,
       searchTracker: {
+        duckDuckGo: input.foundrySearch === 'duckduckgo',
         endpoint: input.endpoint,
         deployment: input.deployment,
         apiKey: input.apiKey,
@@ -4015,6 +4018,7 @@ export class CopilotSdkRuntime {
     const browserFor = () => browser ??= this.options.getBrowser?.('research', options.conversationId) ?? null;
     const fallbackRead = this.options.readBrowserPage;
     const searchTracker: WebSearchTracker = {
+      duckDuckGo: options.foundrySearch === 'duckduckgo',
       endpoint: options.endpoint,
       deployment: options.deployment,
       apiKey: options.apiKey,

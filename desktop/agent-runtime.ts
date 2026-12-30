@@ -298,6 +298,7 @@ function normalizedResearchInput(request: PrepareRequest) {
     responsesEndpoint: endpoint.replace(/\/+$/, ''),
     responsesDeployment: deployment,
     localWebSearch: request.providerSettings.localWebSearch,
+    foundrySearch: request.providerSettings.foundrySearch,
     publicLinks,
     privateExcerpts: request.privateExcerpts.map(({
       id, label, locator, text, extractionStatus, extractionReason,

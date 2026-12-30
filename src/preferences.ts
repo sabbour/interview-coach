@@ -60,6 +60,7 @@ export function normalizeProviderSettings(
   return {
     ...(provider ? { modelProvider: provider } : {}),
     ...(saved.localWebSearch === true ? { localWebSearch: true } : {}),
+    ...(saved.foundrySearch === 'duckduckgo' ? { foundrySearch: 'duckduckgo' } : {}),
     ...(typeof localEndpoint === 'string' && !legacyManaged ? { localEndpoint: localEndpoint.slice(0, 500) } : {}),
     ...(typeof localDeployment === 'string' ? { localDeployment: localDeployment.slice(0, 128) } : {}),
     ...(saved.localManaged === true || legacyManaged
