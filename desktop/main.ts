@@ -2566,11 +2566,10 @@ async function runSmoke(window: BrowserWindow) {
       'https://resource.cognitiveservices.azure.com/',
     );
     decisionEndpoint.dispatchEvent(new Event('input', { bubbles: true }));
-    const decisionSwitch = document.querySelector('[aria-label="Use Decision-1 during practice"]');
+    const decisionSwitch = document.querySelector('[aria-label="Use Decision during practice"]');
     if (decisionSwitch?.getAttribute('aria-checked') === 'false') decisionSwitch.click();
     await waitFor(
-      () => document.querySelector('[aria-label="Use Decision-1 during practice"]')
-        ?.getAttribute('aria-checked') === 'true',
+      () => decisionSwitch?.getAttribute('aria-checked') === 'true',
       'Decision coverage setting',
     );
     await new Promise((resolve) => setTimeout(resolve, 50));
