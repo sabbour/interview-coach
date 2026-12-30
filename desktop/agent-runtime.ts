@@ -40,6 +40,7 @@ import {
   type CoachFeedbackReply,
   type CoachFeedbackText,
   type ProviderSettings,
+  interviewInference,
   type SkipQuestionRequest,
 } from './contracts';
 
@@ -278,6 +279,7 @@ function mirrorActivities(from: ActivityRecorder, to: ActivityRecorder, until: P
 }
 
 function normalizedResearchInput(request: PrepareRequest) {
+  const { endpoint, deployment } = interviewInference(request.providerSettings);
   const normalize = (value: string) => value.trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US');
   const publicLinks = request.publicLinks.map(({ url }) => {
     try {
@@ -292,8 +294,9 @@ function normalizedResearchInput(request: PrepareRequest) {
     company: normalize(request.publicContext.company),
     role: normalize(request.publicContext.role),
     interviewType: normalize(request.interviewType),
-    responsesEndpoint: request.providerSettings.responsesEndpoint.trim().replace(/\/+$/, ''),
-    responsesDeployment: request.providerSettings.responsesDeployment.trim(),
+    customProvider: request.providerSettings.modelProvider === 'custom' || undefined,
+    responsesEndpoint: endpoint.replace(/\/+$/, ''),
+    responsesDeployment: deployment,
     localWebSearch: request.providerSettings.localWebSearch,
     publicLinks,
     privateExcerpts: request.privateExcerpts.map(({

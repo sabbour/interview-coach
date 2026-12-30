@@ -28,6 +28,8 @@ import type {
   SpeechStatusReply,
 } from '../desktop/contracts';
 import { activeModelConnection } from './provider-readiness';
+import { isCustomEndpoint } from '../desktop/contracts';
+import type { EndpointConsent } from './preferences';
 import { MAX_FOLLOW_UPS_PER_QUESTION } from './agent/types';
 import packageJson from '../package.json';
 
@@ -49,6 +51,8 @@ type SettingsPanelProps = {
   microphoneDeviceMissing: boolean;
   onMicrophoneDeviceChange: (deviceId: string) => void;
   providerSettings: ProviderSettings;
+  endpointConsent: EndpointConsent;
+  onEndpointConsentChange: (role: keyof EndpointConsent, endpoint?: string) => void;
   connectionTests: Record<'responses' | 'decision' | 'speech', { pending: boolean; message: string; ok: boolean | null }>;
   speechPreviewMessage: Partial<Record<VoiceRole, string>>;
   onSettingsChange: (settings: InterviewSettings) => void;
@@ -523,6 +527,7 @@ function ConnectionKeyControls({
   endpoint,
   status,
   pending,
+  testDisabled = false,
   onTest,
   onSave,
   onRemove,
@@ -532,16 +537,19 @@ function ConnectionKeyControls({
   endpoint: string;
   status: ConnectionKeyStatusReply & { endpoint: string };
   pending: boolean;
+  testDisabled?: boolean;
   onTest: (draftKey?: string) => void;
   onSave: (service: ConnectionService, endpoint: string, draftKey: string) => Promise<ConnectionKeyResult>;
   onRemove: (service: ConnectionService, endpoint: string) => Promise<ConnectionKeyResult>;
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   const [draftKey, setDraftKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const presentation = keyFieldPresentation(endpoint, status, draftKey);
   const configured = presentation.configured;
+  const custom = service === 'custom-inference' || service === 'custom-decision';
+  const invalidEndpoint = custom && !isCustomEndpoint(endpoint);
   const statusId = useId();
   const statusError = status.endpoint === endpoint ? status.error : undefined;
 
@@ -581,7 +589,7 @@ function ConnectionKeyControls({
     <>
       {children}
       <label>
-        API key
+        {custom ? 'Bearer token (optional)' : 'API key'}
         <input
           type="password"
           value={draftKey}
@@ -598,10 +606,10 @@ function ConnectionKeyControls({
       </label>
       <div className="connection-key-actions">
         <span id={statusId} className="connection-key-status" role="status">
-          {presentation.statusText}
+          {custom && !configured && !statusError ? 'No token saved' : presentation.statusText}
         </span>
         <div>
-          <button className="secondary-button" type="button" onClick={save} disabled={busy || !presentation.canSave}>
+          <button className="secondary-button" type="button" onClick={save} disabled={busy || invalidEndpoint || !presentation.canSave}>
             {busy ? 'Saving…' : 'Save'}
           </button>
           <button
@@ -626,7 +634,7 @@ function ConnectionKeyControls({
         className="secondary-button connection-key-test"
         type="button"
         onClick={() => onTest(presentation.testDraft)}
-        disabled={pending}
+        disabled={pending || invalidEndpoint || testDisabled}
       >
         {pending ? 'Testing…' : 'Test'}
       </button>
@@ -652,6 +660,8 @@ export function SettingsPanel({
   microphoneDeviceMissing,
   onMicrophoneDeviceChange,
   providerSettings,
+  endpointConsent,
+  onEndpointConsentChange,
   connectionTests,
   speechPreviewMessage,
   onSettingsChange,
@@ -726,6 +736,36 @@ export function SettingsPanel({
   };
   const modelProvider = activeModelConnection(providerSettings).provider;
   const decisionProvider = providerSettings.decisionProvider ?? 'azure';
+  const customFields = (role: keyof EndpointConsent) => {
+    const decision = role === 'decision';
+    const endpointField = decision ? 'customDecisionEndpoint' : 'customEndpoint';
+    const modelField = decision ? 'customDecisionDeployment' : 'customDeployment';
+    const endpoint = providerSettings[endpointField] ?? '';
+    const model = providerSettings[modelField] ?? '';
+    const valid = isCustomEndpoint(endpoint);
+    const service = decision ? 'custom-decision' : 'custom-inference';
+    return <>
+      <p className="connection-note">Use the base URL for an OpenAI-compatible Chat Completions API.</p>
+      <label>Base URL<input type="url" value={endpoint} maxLength={500} autoComplete="off"
+        placeholder="https://api.example.com/v1" spellCheck={false} aria-invalid={!!endpoint && !valid}
+        onChange={event => updateProvider(endpointField, event.target.value)} /></label>
+      {endpoint && !valid && <p className="connection-test is-error">Enter a remote HTTPS base URL without credentials, a query, or a fragment.</p>}
+      <label>Model name<input value={model} maxLength={128} spellCheck={false}
+        onChange={event => updateProvider(modelField, event.target.value)} /></label>
+      <p className="connection-note">{decision
+        ? 'Quality checks send question text, answer excerpts, and coaching content to this provider.'
+        : 'Setup, Interviewer, and Coach send your messages, interview packet excerpts, and answers to this provider.'}</p>
+      <label className="local-chat-filter">
+        <input type="checkbox" disabled={!valid} checked={valid && endpointConsent[role] === endpoint}
+          onChange={event => onEndpointConsentChange(role, event.target.checked ? endpoint : undefined)} />
+        <span className="endpoint-consent-label">Allow {decision ? 'Decision' : 'Inference'} to send interview data{valid ? ` to ${new URL(endpoint).host}` : ' to this endpoint'}</span>
+      </label>
+      <ConnectionKeyControls key={`${service}:${endpoint}`} service={service} endpoint={endpoint}
+        status={connectionKeyStatuses[service]} pending={connectionTests[decision ? 'decision' : 'responses'].pending}
+        testDisabled={!model.trim()} onTest={decision ? onTestDecision : onTestResponses}
+        onSave={onSaveConnectionKey} onRemove={onRemoveConnectionKey} />
+    </>;
+  };
   return (
     <main className="settings-screen" aria-labelledby="settings-title">
       <header className="settings-brand-bar">
@@ -933,19 +973,20 @@ export function SettingsPanel({
 
             <section className="settings-section" aria-labelledby="model-provider-title">
               <div className="settings-section-heading">
-                <h2 id="model-provider-title">Chat</h2>
-                <select aria-label="Chat provider" value={modelProvider} onChange={(event) => {
+                <h2 id="model-provider-title">Inference</h2>
+                <select aria-label="Inference provider" value={modelProvider} onChange={(event) => {
                   onProviderSettingsChange({
-                    ...providerSettings, modelProvider: event.target.value === 'local' ? 'local' : 'azure',
+                    ...providerSettings, modelProvider: event.target.value as typeof modelProvider,
                   });
                 }}>
                   <option value="azure">Azure Foundry</option>
                   <option value="local">Foundry Local</option>
+                  <option value="custom">Custom endpoint</option>
                 </select>
               </div>
               <div className="connection-row model-settings">
                 <p className="connection-note">Setup, Interviewer, and Coach use this model for your next interview.</p>
-                {modelProvider === 'azure' ? (
+                {modelProvider === 'custom' ? customFields('inference') : modelProvider === 'azure' ? (
                   <ConnectionKeyControls
                     key={`foundry:${providerSettings.responsesEndpoint}`}
                     service="foundry"
@@ -989,7 +1030,7 @@ export function SettingsPanel({
                     </details>
                   </div>
                 )}
-                {modelProvider === 'azure' && statusTest('responses')}
+                {modelProvider !== 'local' && statusTest('responses')}
               </div>
             </section>
 
@@ -998,11 +1039,12 @@ export function SettingsPanel({
                 <h2 id="decision-provider-title">Decision</h2>
                 <select aria-label="Decision provider" value={decisionProvider} onChange={(event) => {
                   onProviderSettingsChange({
-                    ...providerSettings, decisionProvider: event.target.value === 'local' ? 'local' : 'azure',
+                    ...providerSettings, decisionProvider: event.target.value as typeof decisionProvider,
                   });
                 }}>
                   <option value="azure">Azure Foundry</option>
                   <option value="local">Foundry Local</option>
+                  <option value="custom">Custom endpoint</option>
                 </select>
               </div>
               <div className="connection-row model-settings">
@@ -1024,7 +1066,7 @@ export function SettingsPanel({
                     <span className="switch-track" aria-hidden="true"><span /></span>
                   </button>
                 </div>
-                {decisionProvider === 'azure' ? (
+                {decisionProvider === 'custom' ? customFields('decision') : decisionProvider === 'azure' ? (
                   <ConnectionKeyControls
                     key={`decision:${providerSettings.decisionEndpoint}`}
                     service="decision"
@@ -1045,7 +1087,7 @@ export function SettingsPanel({
                       test={connectionTests.decision} onTest={onTestDecision} />
                   </div>
                 )}
-                {decisionProvider === 'azure' && statusTest('decision')}
+                {decisionProvider !== 'local' && statusTest('decision')}
               </div>
             </section>
 

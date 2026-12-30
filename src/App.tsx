@@ -36,6 +36,9 @@ import {
   type SavedAttempt,
 } from './attempts';
 import {
+  loadEndpointConsent,
+  saveEndpointConsent,
+  type EndpointConsent,
   loadLoopsOpen,
   loadMicrophoneDeviceId,
   loadProviderSettings,
@@ -83,7 +86,7 @@ import { WindowControls } from './WindowControls';
 import { ResearchBrowserPanel } from './research-browser';
 import { InterviewExportActions } from './InterviewExportActions';
 import type { ResearchBrowserStatus } from '../desktop/browser-page-reader';
-import { activeModelConnection, isFoundryReady } from './provider-readiness';
+import { activeModelConnection, customConnectionIssue, isFoundryReady } from './provider-readiness';
 import { composerEnterAction, insertComposerNewline } from './composer-keyboard';
 import { serializeAsync } from './async-control';
 import {
@@ -126,6 +129,7 @@ import {
 import {
   COACH_APPROACH_MESSAGE,
   MAX_PACKET_FILE_BYTES,
+  isCustomEndpoint,
   SUBMIT_TURN_REJECTED_MESSAGE,
   migrateDecisionEnabledDefault,
   type CoachAskReply,
@@ -518,6 +522,7 @@ function App() {
   const [loopsOpen, setLoopsOpen] = useState(loadLoopsOpen);
   const [preferredSettings, setPreferredSettings] = useState(loadSettings);
   const [providerSettings, setProviderSettings] = useState(loadProviderSettings);
+  const [endpointConsent, setEndpointConsent] = useState(() => loadEndpointConsent());
   const [providerSettingsHydrated, setProviderSettingsHydrated] = useState(!isDesktopApp);
   const [runningLocalModel, setRunningLocalModel] = useState<{ id: string; endpoint: string } | null>(null);
   const [localRestoreError, setLocalRestoreError] = useState('');
@@ -526,6 +531,8 @@ function App() {
   const [connectionKeyStatuses, setConnectionKeyStatuses] = useState<ConnectionKeyStatuses>({
     foundry: { endpoint: '', configured: false },
     decision: { endpoint: '', configured: false },
+    'custom-inference': { endpoint: '', configured: false },
+    'custom-decision': { endpoint: '', configured: false },
     speech: { endpoint: '', configured: false },
   });
   const [localModelStatus, setLocalModelStatus] = useState<FoundryLocalModelStatusReply | null>(null);
@@ -974,7 +981,8 @@ function App() {
   const managedEndpoint = runningLocalModel?.id === providerSettings.localDeployment
     ? runningLocalModel?.endpoint : undefined;
   const modelConnection = activeModelConnection(providerSettings, managedEndpoint);
-  const foundryConfigured = isFoundryReady(
+  const inferenceIssue = customConnectionIssue(providerSettings, endpointConsent);
+  const foundryConfigured = !inferenceIssue && isFoundryReady(
     providerSettings,
     connectionKeyStatuses.foundry,
     managedEndpoint,
@@ -997,7 +1005,7 @@ function App() {
   const showFoundrySetupCue = isDesktopApp
     && screen === 'setup'
     && providerSettingsHydrated
-    && (modelConnection.provider === 'local' || foundryKeyStatusHydrated)
+    && (modelConnection.provider !== 'azure' || foundryKeyStatusHydrated)
     && !foundryKeyStatusUnavailable
     && !foundryConfigured;
 
@@ -1090,14 +1098,16 @@ function App() {
     const endpoints: Record<ConnectionService, string> = {
       foundry: providerSettings.responsesEndpoint,
       decision: providerSettings.decisionEndpoint,
+      'custom-inference': providerSettings.customEndpoint ?? '',
+      'custom-decision': providerSettings.customDecisionEndpoint ?? '',
       speech: providerSettings.speechEndpoint,
     };
     const foundryEndpoint = endpoints.foundry;
     if (!foundryEndpoint.trim()) setFoundryKeyStatusHydrated(true);
     else setFoundryKeyStatusHydrated(false);
-    for (const service of ['foundry', 'decision', 'speech'] as const) {
+    for (const service of Object.keys(endpoints) as ConnectionService[]) {
       const endpoint = endpoints[service];
-      if (!endpoint.trim()) {
+      if (!endpoint.trim() || (service.startsWith('custom-') && !isCustomEndpoint(endpoint))) {
         setConnectionKeyStatuses((current) => ({
           ...current,
           [service]: { endpoint, configured: false },
@@ -1120,6 +1130,8 @@ function App() {
     return () => { active = false; };
   }, [
     providerSettings.decisionEndpoint,
+    providerSettings.customEndpoint,
+    providerSettings.customDecisionEndpoint,
     providerSettings.responsesEndpoint,
     providerSettings.speechEndpoint,
     providerSettingsHydrated,
@@ -1150,6 +1162,8 @@ function App() {
     company?: string,
   ): Promise<PrepareReply> => {
     if (!window.interviewCoach) throw new Error('Desktop bridge is unavailable.');
+    const issue = !sample && customConnectionIssue(connectionSnapshot, endpointConsent, true);
+    if (issue) throw new Error(issue);
     const urls = urlsFromText(brief);
     const { excerpts: packetExcerpts } = await buildPacketExcerpts(selectedPacket);
     let endpoint = runningLocalModel?.id === connectionSnapshot.localDeployment
@@ -1173,9 +1187,13 @@ function App() {
       questionCount,
       publicLinks: urls.map((url) => ({ url })),
       providerSettings: {
-        ...connectionSnapshot,
-        responsesEndpoint: sample ? '' : connection.endpoint,
-        responsesDeployment: sample ? '' : connection.deployment,
+        ...normalizeProviderSettings(connectionSnapshot),
+        ...(connection.provider !== 'custom' || sample ? {
+          responsesEndpoint: sample ? '' : connection.endpoint,
+          responsesDeployment: sample ? '' : connection.deployment,
+        } : {}),
+        ...(sample && connection.provider === 'custom' ? { customEndpoint: '', customDeployment: '' } : {}),
+        ...(sample && connectionSnapshot.decisionProvider === 'custom' ? { decisionCoverageEnabled: false } : {}),
       },
       maxFollowUpsPerQuestion,
       mode,
@@ -2911,7 +2929,7 @@ function App() {
           evidenceRevision: prepared.evidenceRevision,
           rubricVersion: prepared.rubricVersion,
           backend: prepared.backend,
-          providerSettings: { ...providerSettings },
+          providerSettings: normalizeProviderSettings(providerSettings),
           dynamicQuestions: !practiceQuestion && !sample
             && mode !== 'case'
             && mode !== 'writing',
@@ -2958,7 +2976,7 @@ function App() {
     } catch (error) {
       if (!isCurrentStart()) return;
       const desktopDetail = isDesktopApp ? cleanDesktopErrorMessage(error) : null;
-      setSetupMessage(isDesktopApp && !foundryConfigured && !sample
+      setSetupMessage(inferenceIssue && !sample ? inferenceIssue : isDesktopApp && !foundryConfigured && !sample
         ? modelConnection.provider === 'local'
           ? 'Choose a local model in Settings to start a tailored interview.'
           : 'Add a Foundry endpoint, deployment, and saved API key in Settings to start a tailored interview.'
@@ -2972,6 +2990,7 @@ function App() {
   };
 
   const requestSetupReply = async (turns: SetupTurn[], activePackets: Packet[] = packet, reviewPlan = false) => {
+    if (inferenceIssue) { setSetupMessage(inferenceIssue); return; }
     if (setupChatPendingRef.current) return;
     setupChatPendingRef.current = true;
     setSetupChatPending(true);
@@ -3006,6 +3025,7 @@ function App() {
         messages: wireMessages,
         endpoint: modelConnection.endpoint,
         deployment: modelConnection.deployment,
+        ...(modelConnection.provider === 'custom' ? { provider: 'custom' as const } : {}),
         ...(reviewPlan ? { reviewPlan: true as const } : {}),
         ...(modelConnection.provider === 'local' && providerSettings.localManaged && providerSettings.localWebSearch
           ? { localWebSearch: true } : {}),
@@ -3273,6 +3293,7 @@ function App() {
 
   const sendSetupMessage = (value: string) => {
     if (handleSetupCommandText(value)) return;
+    if (inferenceIssue) { setSetupMessage(inferenceIssue); return; }
     const content = value.trim();
     const pendingUnsent = packet.filter((item) => !item.id || !sentPacketIds.includes(item.id));
     if ((!content && pendingUnsent.length === 0)
@@ -4143,6 +4164,8 @@ function App() {
   };
 
   const resumeInterview = (item: InterviewSession) => {
+    const issue = !item.sampleMode && customConnectionIssue(item.providerSettings ?? providerSettings, endpointConsent, true);
+    if (issue) { setSetupMessage(issue); return; }
     if (desktopCapturePurposeRef.current === 'setup') void cancelDesktopCapture();
     else stopSetupDictation();
     setupChatGeneration.current += 1;
@@ -4188,6 +4211,8 @@ function App() {
     const savedProviderSettings = normalizeProviderSettings(
       attempt.providerSettings ?? providerSettings,
     );
+    const issue = !attempt.sampleMode && customConnectionIssue(savedProviderSettings, endpointConsent, true);
+    if (issue) { setAttemptsError(issue); return; }
     if (isDesktopApp) {
       const inMemory = pausedSessionsRef.current.find(({ session }) => session.id === attempt.id)?.session
         ?? (session?.id === attempt.id ? session : null);
@@ -4601,7 +4626,14 @@ function App() {
     setPreferredSettings(settings);
   };
 
+  const changeEndpointConsent = (role: keyof EndpointConsent, endpoint?: string) => {
+    setEndpointConsent(current => ({ ...current, [role]: endpoint }));
+  };
+  useEffect(() => saveEndpointConsent(endpointConsent), [endpointConsent]);
+
   const changeProviderSettings = (settings: ProviderSettings) => {
+    if (settings.customEndpoint !== providerSettings.customEndpoint) changeEndpointConsent('inference');
+    if (settings.customDecisionEndpoint !== providerSettings.customDecisionEndpoint) changeEndpointConsent('decision');
     testRevisions.current.responses++;
     testRevisions.current.decision++;
     testRevisions.current.speech++;
@@ -4692,6 +4724,7 @@ function App() {
     void runConnectionTest('responses', () => window.interviewCoach!.connections.testResponses({
       endpoint: modelConnection.endpoint,
       deployment: modelConnection.deployment,
+      ...(modelConnection.provider === 'custom' ? { provider: 'custom' as const } : {}),
       ...(draftKey ? { draftKey } : {}),
     }));
   };
@@ -4704,8 +4737,10 @@ function App() {
       return;
     }
     void runConnectionTest('decision', () => window.interviewCoach!.connections.testDecision({
-      endpoint: providerSettings.decisionEndpoint,
-      deployment: providerSettings.decisionDeployment,
+      ...(providerSettings.decisionProvider === 'custom' ? {
+        provider: 'custom' as const, endpoint: providerSettings.customDecisionEndpoint ?? '',
+        deployment: providerSettings.customDecisionDeployment ?? '',
+      } : { endpoint: providerSettings.decisionEndpoint, deployment: providerSettings.decisionDeployment }),
       ...(draftKey ? { draftKey } : {}),
     }));
   };
@@ -4891,7 +4926,8 @@ function App() {
             </button>
             {showFoundrySetupCue && (
               <div className="required-key-cue">
-                <span>{modelConnection.provider === 'local' ? 'Choose a local model to start' : 'Add a Foundry API key to start'}</span>
+                <span>{modelConnection.provider === 'custom' ? 'Set up your custom endpoint to start'
+                  : modelConnection.provider === 'local' ? 'Choose a local model to start' : 'Add a Foundry API key to start'}</span>
                 <svg viewBox="0 0 78 50" aria-hidden="true">
                   <path d="M3 43c29 0 42-13 45-34M48 9l-9 7m9-7 8 8" />
                 </svg>
@@ -6044,6 +6080,8 @@ function App() {
           speechPreviewMessage={speechPreviewMessage}
           onSettingsChange={changePreferredSettings}
           onProviderSettingsChange={changeProviderSettings}
+          endpointConsent={endpointConsent}
+          onEndpointConsentChange={changeEndpointConsent}
           onUseLocalChatModel={useLocalChatModel}
           onUseLocalDecisionModel={useLocalDecisionModel}
           localConnectionReady={modelConnection.provider === 'local' && foundryConfigured}

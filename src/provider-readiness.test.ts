@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_PROVIDER_SETTINGS } from './preferences';
-import { activeModelConnection, isFoundryReady } from './provider-readiness';
+import { activeModelConnection, customConnectionIssue, isFoundryReady } from './provider-readiness';
 
 describe('Foundry readiness', () => {
   const settings = {
@@ -35,6 +35,20 @@ describe('Foundry readiness', () => {
       endpoint: localSettings.responsesEndpoint,
       configured: false,
     })).toBe(true);
+  });
+
+  it('requires separate destination consent for custom inference and enabled Decision, but no key', () => {
+    const custom = { ...settings, modelProvider: 'custom' as const, decisionProvider: 'custom' as const,
+      customEndpoint: 'https://chat.example/v1', customDeployment: 'interview',
+      customDecisionEndpoint: 'https://judge.example/v1', customDecisionDeployment: 'grade' };
+    expect(isFoundryReady(custom, { endpoint: '', configured: false })).toBe(true);
+    expect(activeModelConnection(custom).endpoint).toBe(custom.customEndpoint);
+    expect(customConnectionIssue(custom, {})).toContain('chat.example');
+    const consent = { inference: custom.customEndpoint };
+    expect(customConnectionIssue(custom, consent)).toBe('');
+    expect(customConnectionIssue(custom, consent, true)).toContain('judge.example');
+    expect(customConnectionIssue({ ...custom, decisionCoverageEnabled: false }, consent, true)).toBe('');
+    expect(customConnectionIssue({ ...custom, customEndpoint: 'http://chat.example/v1' }, consent)).toContain('valid base URL');
   });
 
   it('routes only the selected provider and waits for a managed model to start', () => {

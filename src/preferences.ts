@@ -1,5 +1,5 @@
 import { DEFAULT_SETTINGS, normalizeInterviewSettings, type InterviewSettings } from './attempts';
-import { isLoopbackFoundryEndpoint, type ProviderSettings } from '../desktop/contracts';
+import { isCustomEndpoint, isLoopbackFoundryEndpoint, type ProviderSettings } from '../desktop/contracts';
 
 type LocalStore = Pick<Storage, 'getItem' | 'setItem'>;
 
@@ -7,6 +7,24 @@ const SETTINGS_KEY = 'interview-coach-settings';
 const LOOPS_KEY = 'interview-coach-loops-open';
 const PROVIDER_SETTINGS_KEY = 'interview-coach-provider-settings';
 const MICROPHONE_DEVICE_KEY = 'interview-coach-microphone-device';
+const CONSENT_KEY = 'interview-coach-custom-endpoint-consent';
+
+export type EndpointConsent = Partial<Record<'inference' | 'decision', string>>;
+
+export function loadEndpointConsent(storage?: LocalStore): EndpointConsent {
+  try {
+    const value = JSON.parse((storage ?? globalThis.localStorage).getItem(CONSENT_KEY) ?? '{}');
+    return Object.fromEntries((['inference', 'decision'] as const)
+      .filter(role => typeof value?.[role] === 'string' && isCustomEndpoint(value[role]))
+      .map(role => [role, value[role]]));
+  } catch { return {}; }
+}
+
+export function saveEndpointConsent(consent: EndpointConsent, storage?: LocalStore) {
+  try {
+    (storage ?? globalThis.localStorage).setItem(CONSENT_KEY, JSON.stringify(consent));
+  } catch { /* Consent still applies to this session. */ }
+}
 
 export const DEFAULT_PROVIDER_SETTINGS: ProviderSettings = {
   responsesEndpoint: '',
@@ -30,7 +48,7 @@ export function normalizeProviderSettings(
   const legacyLocal = saved.modelProvider === undefined
     && typeof saved.responsesEndpoint === 'string'
     && isLoopbackFoundryEndpoint(saved.responsesEndpoint);
-  const provider = saved.modelProvider === 'local' || legacyLocal ? 'local'
+  const provider = saved.modelProvider === 'custom' ? 'custom' : saved.modelProvider === 'local' || legacyLocal ? 'local'
     : saved.modelProvider === 'azure'
       || (defaults.modelProvider === 'local' && typeof saved.responsesEndpoint === 'string') ? 'azure' : defaults.modelProvider;
   const localEndpoint = legacyLocal ? saved.responsesEndpoint : saved.localEndpoint ?? defaults.localEndpoint;
@@ -38,6 +56,7 @@ export function normalizeProviderSettings(
   // Older versions stored SDK selections as a loopback /v1 URL and a full variant ID.
   const legacyManaged = legacyLocal && /\/v1\/?$/.test(localEndpoint ?? '')
     && /-(?:cpu|gpu|npu):\d+$/i.test(localDeployment ?? '');
+  const customFields = { ...defaults, ...saved };
   return {
     ...(provider ? { modelProvider: provider } : {}),
     ...(saved.localWebSearch === true ? { localWebSearch: true } : {}),
@@ -45,7 +64,12 @@ export function normalizeProviderSettings(
     ...(typeof localDeployment === 'string' ? { localDeployment: localDeployment.slice(0, 128) } : {}),
     ...(saved.localManaged === true || legacyManaged
       || (defaults.localManaged && saved.localDeployment === undefined && !legacyLocal) ? { localManaged: true } : {}),
-    ...(saved.decisionProvider === 'local' || saved.decisionProvider === 'azure' ? { decisionProvider: saved.decisionProvider } : {}),
+    ...(saved.decisionProvider === 'local' || saved.decisionProvider === 'azure' || saved.decisionProvider === 'custom' ? { decisionProvider: saved.decisionProvider } : {}),
+    ...Object.fromEntries((['customEndpoint', 'customDecisionEndpoint'] as const)
+      .filter(key => typeof customFields[key] === 'string' && customFields[key].length <= 500 && isCustomEndpoint(customFields[key]))
+      .map(key => [key, customFields[key]])),
+    ...Object.fromEntries((['customDeployment', 'customDecisionDeployment'] as const)
+      .filter(key => typeof customFields[key] === 'string').map(key => [key, customFields[key]!.slice(0, 128)])),
     ...(typeof saved.localDecisionModel === 'string' ? { localDecisionModel: saved.localDecisionModel.slice(0, 128) } : {}),
     responsesEndpoint: !legacyLocal && typeof saved.responsesEndpoint === 'string'
       ? saved.responsesEndpoint.slice(0, 500) : defaults.responsesEndpoint,

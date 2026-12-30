@@ -140,7 +140,17 @@ The app uses API keys for hosted Foundry Responses, Decision SystemOne, and MAI 
 
 The Responses client accepts a Foundry resource origin, project endpoint, `/openai/v1` base, or full `/openai/v1/responses` URL. The OpenAI SDK sends the saved key as a bearer credential. The app stores one canonical key identity. If an older endpoint duplicated `/openai/v1`, save the Foundry key again for the corrected URL.
 
-A tailored desktop interview uses the **Chat provider** in **Settings**. **Azure Foundry** requires an endpoint, deployment, and saved API key. **Foundry Local** runs on this PC and requires no key. Switching providers keeps both sets of settings. **Try a sample interview** does not require either provider.
+A tailored desktop interview uses the chat provider in **Settings**. Azure Foundry requires an endpoint, deployment, and saved API key. Foundry Local runs on this PC without a key. You can also select a custom endpoint for chat, Decision, or both. Switching providers keeps their separate settings. Sample interviews do not need a provider.
+
+For a custom endpoint, enter the HTTPS base URL and the provider's model ID. The app appends `/chat/completions`. If the service requires a bearer token, save it in Settings. Windows Credential Manager stores each token separately by base URL and service. Test each model with the sample request before practice.
+
+| Service | Base URL | Bearer credential |
+| --- | --- | --- |
+| [Together AI](https://docs.together.ai/docs/inference/openai-compatibility) | `https://api.together.ai/v1` | Together API key |
+| [OpenRouter](https://openrouter.ai/docs/api/reference/authentication) | `https://openrouter.ai/api/v1` | OpenRouter API key |
+| [Vertex AI](https://cloud.google.com/vertex-ai/generative-ai/docs/start/openai) | `https://aiplatform.googleapis.com/v1/projects/PROJECT_ID/locations/global/endpoints/openapi` | Google Cloud OAuth access token. Replace it when it expires, usually after one hour. |
+
+Custom inference sends Setup messages, selected packet excerpts, and practice content to the configured provider. Custom Decision sends the text and criteria needed for each check to its own provider. Both models must return the structured replies that Interview Coach requests. Custom Decision uses chat completions, not the Azure SystemOne API.
 
 Select **Choose model** or **Change model**. The list shows the default hardware target for each model. Select **Show all variants** to compare other targets. **Tool-ready only** hides chat models that do not report tool support.
 

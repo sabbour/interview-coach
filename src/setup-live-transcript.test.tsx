@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { IModel } from 'foundry-local-sdk';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { InterviewCoachAPI } from '../desktop/contracts';
+import { DEFAULT_PROVIDER_SETTINGS } from './preferences';
 import type { FoundryLocalAudioSdk } from '../desktop/foundry-local';
 import type { CapturePort, SpeechCaptureManager } from '../desktop/speech-recognition';
 
@@ -110,6 +111,46 @@ async function waitFor(check: () => boolean, label: string) {
 }
 
 let root: Root | null = null;
+
+it('keeps the setup draft until the candidate allows the selected custom inference endpoint', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  (window as unknown as { happyDOM: { setURL: (url: string) => void } }).happyDOM
+    .setURL('app://interview-coach/index.html');
+  const endpoint = 'https://model.example/v1';
+  const settings = { ...DEFAULT_PROVIDER_SETTINGS, modelProvider: 'custom', customEndpoint: endpoint,
+    customDeployment: 'synthetic-model', responsesEndpoint: 'https://inactive.example/v1' };
+  const setup = vi.fn(async () => ({ kind: 'question', message: 'Which stage?', choices: ['Technical'],
+    optional: false, role: '', interviewType: '', activities: [] }));
+  window.interviewCoach = {
+    connections: { defaults: async () => settings, keyStatus: async () => ({ configured: false }) },
+    agent: { onActivity: () => () => {} },
+    interview: { setup }, foundryLocal: { status: async () => null },
+    speech: { status: async () => null, captureStatus: async () => null },
+  } as unknown as InterviewCoachAPI;
+  const container = document.createElement('div');
+  document.body.append(container);
+  const { default: App } = await import('./App');
+  root = createRoot(container);
+  await act(async () => root!.render(createElement(App)));
+  const draft = container.querySelector<HTMLTextAreaElement>('#setup-draft')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Synthetic interview brief');
+    draft.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const click = (selector: string) => act(async () => container.querySelector<HTMLElement>(selector)!.click());
+  await click('.send-button');
+  expect(setup).not.toHaveBeenCalled();
+  expect(draft.value).toBe('Synthetic interview brief');
+  await click('.setup-settings-button');
+  await click('section[aria-labelledby=model-provider-title] input[type=checkbox]');
+  await click('.settings-brand-bar .brand');
+  await click('.send-button');
+  expect(setup).toHaveBeenCalledWith(expect.objectContaining({
+    provider: 'custom', endpoint, deployment: 'synthetic-model',
+    messages: [{ role: 'user', text: 'Synthetic interview brief' }],
+  }));
+  expect(container.querySelector('.setup-choice')?.textContent).toBe('Technical');
+});
 
 afterEach(async () => {
   if (root) await act(async () => root!.unmount());

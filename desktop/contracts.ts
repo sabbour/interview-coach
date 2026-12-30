@@ -322,12 +322,16 @@ export type SpeechCaptureStatusReply = {
 export type ProviderSettings = {
   responsesEndpoint: string;
   responsesDeployment: string;
-  modelProvider?: 'azure' | 'local';
+  modelProvider?: 'azure' | 'local' | 'custom';
+  customEndpoint?: string;
+  customDeployment?: string;
   localEndpoint?: string;
   localDeployment?: string;
   localManaged?: true;
   localWebSearch?: true;
-  decisionProvider?: 'azure' | 'local';
+  decisionProvider?: 'azure' | 'local' | 'custom';
+  customDecisionEndpoint?: string;
+  customDecisionDeployment?: string;
   localDecisionModel?: string;
   decisionEndpoint: string;
   decisionDeployment: string;
@@ -351,13 +355,39 @@ export function isLoopbackFoundryEndpoint(endpoint: string) {
   }
 }
 
+export function normalizeCustomEndpoint(endpoint: string): URL {
+  if (!/^https:\/\/[^/\\?#]+(?:\/|$)/i.test(endpoint) || /[\s\\?#\u0000-\u001f\u007f]/.test(endpoint)) {
+    throw new TypeError('Use an HTTPS provider base URL without credentials, a query, or a fragment.');
+  }
+  const url = new URL(endpoint);
+  const host = url.hostname.toLowerCase().replace(/\.$/, '');
+  if (url.username || url.password || endpoint.split('/')[2].includes('@')
+    || host === 'localhost' || host.endsWith('.localhost') || /^127\.[\d.]+$/.test(host)
+    || host === '[::1]' || host.startsWith('[::ffff:7f')) {
+    throw new TypeError('Use an HTTPS provider base URL without credentials, a query, or a fragment.');
+  }
+
+  url.pathname = url.pathname.replace(/\/+$/, '') + '/';
+  return url;
+}
+
+export function interviewInference(settings: ProviderSettings) {
+  return settings.modelProvider === 'custom'
+    ? { endpoint: settings.customEndpoint?.trim() ?? '', deployment: settings.customDeployment?.trim() ?? '' }
+    : { endpoint: settings.responsesEndpoint.trim(), deployment: settings.responsesDeployment.trim() };
+}
+
+export function isCustomEndpoint(endpoint: string): boolean {
+  try { normalizeCustomEndpoint(endpoint); return true; } catch { return false; }
+}
+
 export function migrateDecisionEnabledDefault(settings: ProviderSettings, hasSavedKey: boolean): ProviderSettings {
-  if (!hasSavedKey || !settings.decisionEndpoint.trim()
+  if (settings.decisionProvider === 'custom' || !hasSavedKey || !settings.decisionEndpoint.trim()
     || settings.decisionCoverageEnabled || settings.decisionEnabledDefaultV2) return settings;
   return { ...settings, decisionCoverageEnabled: true, decisionEnabledDefaultV2: true };
 }
 
-export type ConnectionService = 'foundry' | 'decision' | 'speech';
+export type ConnectionService = 'foundry' | 'decision' | 'speech' | 'custom-inference' | 'custom-decision';
 export type ConnectionErrorCode =
   | 'endpoint_invalid'
   | 'key_required'
@@ -372,7 +402,7 @@ export type ConnectionKeyRequest = { service: ConnectionService; endpoint: strin
 export type ConnectionKeySaveRequest = ConnectionKeyRequest & { draftKey: ConnectionKeyDraft };
 export type ConnectionKeyStatusReply = { configured: boolean; error?: ConnectionErrorCode };
 export type ConnectionKeyResult = { ok: boolean; error?: ConnectionErrorCode };
-export type ConnectionTestRequest = { endpoint: string; deployment: string; draftKey?: ConnectionKeyDraft };
+export type ConnectionTestRequest = { endpoint: string; deployment: string; draftKey?: ConnectionKeyDraft; provider?: 'custom' };
 export type SpeechConnectionTestRequest = {
   endpoint: string;
   region: string;
@@ -825,15 +855,20 @@ function isProviderSettings(value: unknown): value is ProviderSettings {
       'responsesEndpoint', 'responsesDeployment', 'decisionEndpoint', 'decisionDeployment',
       'decisionCoverageEnabled',
       'speechEndpoint', 'speechRegion', 'speechLocale', 'speechVoice', 'speechCoachVoice',
-    ], ['decisionEnabledDefaultV2', 'modelProvider', 'localEndpoint', 'localDeployment', 'localManaged', 'localWebSearch', 'decisionProvider', 'localDecisionModel'])
+    ], ['decisionEnabledDefaultV2', 'modelProvider', 'localEndpoint', 'localDeployment', 'localManaged', 'localWebSearch', 'decisionProvider', 'localDecisionModel',
+      'customEndpoint', 'customDeployment', 'customDecisionEndpoint', 'customDecisionDeployment'])
     && validEndpointField(value.responsesEndpoint)
     && string(value.responsesDeployment, 0, 128)
-    && (value.modelProvider === undefined || value.modelProvider === 'azure' || value.modelProvider === 'local')
+    && (value.modelProvider === undefined || value.modelProvider === 'azure' || value.modelProvider === 'local' || value.modelProvider === 'custom')
+    && (value.customEndpoint === undefined || validEndpointField(value.customEndpoint))
+    && (value.customDeployment === undefined || string(value.customDeployment, 0, 128))
     && (value.localEndpoint === undefined || validEndpointField(value.localEndpoint))
     && (value.localDeployment === undefined || string(value.localDeployment, 0, 128))
     && (value.localManaged === undefined || value.localManaged === true)
     && (value.localWebSearch === undefined || value.localWebSearch === true)
-    && (value.decisionProvider === undefined || value.decisionProvider === 'azure' || value.decisionProvider === 'local')
+    && (value.decisionProvider === undefined || value.decisionProvider === 'azure' || value.decisionProvider === 'local' || value.decisionProvider === 'custom')
+    && (value.customDecisionEndpoint === undefined || validEndpointField(value.customDecisionEndpoint))
+    && (value.customDecisionDeployment === undefined || string(value.customDecisionDeployment, 0, 128))
     && (value.localDecisionModel === undefined || string(value.localDecisionModel, 0, 128))
     && validEndpointField(value.decisionEndpoint)
     && string(value.decisionDeployment, 0, 128)
@@ -850,7 +885,7 @@ function isProviderSettings(value: unknown): value is ProviderSettings {
 }
 
 function isConnectionService(value: unknown): value is ConnectionService {
-  return value === 'foundry' || value === 'decision' || value === 'speech';
+  return value === 'foundry' || value === 'decision' || value === 'speech' || value === 'custom-inference' || value === 'custom-decision';
 }
 
 function isConnectionErrorCode(value: unknown): value is ConnectionErrorCode {
@@ -911,7 +946,8 @@ function validTestDraft(value: Record<string, unknown>) {
 
 function isConnectionTestRequest(value: unknown): value is ConnectionTestRequest {
   return isRecord(value)
-    && (exact(value, ['endpoint', 'deployment']) || exact(value, ['endpoint', 'deployment', 'draftKey']))
+    && exactOptional(value, ['endpoint', 'deployment'], ['draftKey', 'provider'])
+    && (value.provider === undefined || value.provider === 'custom')
     && string(value.endpoint, 1, 500)
     && !/[\u0000-\u001f\u007f]/.test(value.endpoint)
     && string(value.deployment, 1, 128)

@@ -4383,6 +4383,8 @@ export class CopilotSdkRuntime {
           const result = await decider.cache.classify({
             scopeId: decider.scopeId,
             endpoint: decider.endpoint,
+            provider: decider.provider,
+            fetch: decider.fetch,
             model: decider.model,
             apiKey: decider.apiKey,
             decide: decider.decide,
@@ -4694,6 +4696,8 @@ export class CopilotSdkRuntime {
                 const result = await decider.cache.classify({
                   scopeId: decider.scopeId,
                   endpoint: decider.endpoint,
+                  provider: decider.provider,
+                  fetch: decider.fetch,
                   model: decider.model,
                   apiKey: decider.apiKey,
                   decide: decider.decide,

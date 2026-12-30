@@ -3236,6 +3236,10 @@ button:disabled {
   margin-top: 20px;
 }
 
+.endpoint-consent-label {
+  overflow-wrap: anywhere;
+}
+
 .local-chat-filter input {
   width: 18px;
   min-width: 18px;

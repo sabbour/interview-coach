@@ -4,11 +4,31 @@ import {
   prepareFailureMessage,
   setupFailureMessage,
   testResponsesConnection,
+  testDecisionConnection,
   testSpeechConnection,
 } from './provider-connections';
 import { createFoundryAdapters } from './foundry';
 
 describe('synthetic cloud connection tests', () => {
+  it('tests custom chat and Decision using their own model, token, and reply contract', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      expect(String(url)).toBe(`https://provider.example/tenant/${body.model}/chat/completions`);
+      expect(init?.redirect).toBe('error');
+      expect(new Headers(init?.headers).get('authorization')).toBe(body.model === 'chat' ? null : 'Bearer synthetic');
+      expect(body).not.toHaveProperty('tools');
+      const value = body.model === 'chat' ? { kind: 'plan', choices: [], optional: false, message: 'Start practice.', role: 'product manager', company: 'Alpine', interviewType: 'phone screen' }
+        : { criterion_0: { type: 'choice', choice: 'covered', confidence: 0.9, probabilities: { covered: 0.9, missing: 0.1 } } };
+      return Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(value) } }] });
+    });
+    const custom = { endpoint: 'https://provider.example/tenant/chat', deployment: 'chat', provider: 'custom' } as const;
+    expect(await testResponsesConnection(custom, '', fetch)).toMatchObject({ ok: true });
+    expect(await testDecisionConnection({ ...custom, endpoint: 'https://provider.example/tenant/judge', deployment: 'judge' }, 'synthetic', fetch))
+      .toMatchObject({ ok: true });
+    expect(await testDecisionConnection(custom, '', fetch)).toMatchObject({ ok: false });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
   it('tests Foundry Local through the same keyless Chat Completions route used by operations', async () => {
     const fetch = vi.fn(async (input, init) => {
       expect(String(input)).toBe('http://127.0.0.1:54722/v1/chat/completions');

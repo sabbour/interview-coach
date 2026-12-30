@@ -171,7 +171,7 @@ export const DIAGNOSTIC_LOG_PREVIOUS_FILENAME = 'foundry-setup-errors.previous.j
 const safeAppDiagnosticDetails = (details: AppDiagnosticEntry['details']) => {
   if (!details) return undefined;
   const allowed: NonNullable<AppDiagnosticEntry['details']> = {};
-  if (typeof details.route === 'string' && ['local_chat', 'local_tools', 'azure', 'fixture'].includes(details.route)) {
+  if (typeof details.route === 'string' && ['local_chat', 'local_tools', 'azure', 'custom_chat', 'fixture'].includes(details.route)) {
     allowed.route = details.route;
   }
   if (typeof details.version === 'string' && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(details.version)) {

@@ -41,6 +41,30 @@ const settings: ProviderSettings = {
 };
 
 describe('connection key storage', () => {
+  it('scopes custom credentials by role and full base path, including keyless models', async () => {
+    const keys = new ConnectionKeyManager(new FakeSecretStore());
+    const endpoint = 'https://models.example/api/v1';
+    await keys.save({ service: 'custom-inference', endpoint, draftKey: 'test-inference' });
+    const providers: ProviderSettings = { ...settings, modelProvider: 'custom', decisionProvider: 'custom',
+      customEndpoint: `${endpoint}/`, customDeployment: 'vendor/chat', customDecisionEndpoint: endpoint,
+      customDecisionDeployment: 'vendor/judge', decisionCoverageEnabled: true };
+    const captured = await captureInterviewSecrets(providers, keys);
+    expect(captured.foundry).toMatchObject({ key: 'test-inference', deployment: 'vendor/chat' });
+    expect(captured.decision).toMatchObject({ key: null, deployment: 'vendor/judge' });
+    await keys.save({ service: 'custom-decision', endpoint, draftKey: 'test-decision' });
+    const switched = await captureInterviewSecrets({ ...providers, customEndpoint: endpoint + '/tenant' }, keys);
+    expect(switched.foundry?.key).toBeNull();
+    expect(switched.decision?.key).toBe('test-decision');
+  });
+
+  it.each(['http://provider.example/v1', 'https://user:secret@provider.example', 'https://x.example/?key=test',
+    'https://x.example/#fragment', 'https://127.1/v1', 'https://local.localhost'])('rejects unsafe custom base %s before credential lookup', async (endpoint) => {
+    const store = new FakeSecretStore();
+    expect(await new ConnectionKeyManager(store).status({ service: 'custom-inference', endpoint }))
+      .toEqual({ configured: false, error: 'endpoint_invalid' });
+    expect(store.reads).toEqual([]);
+  });
+
   it('scopes keys to a canonical endpoint and keeps replaced endpoints separate', async () => {
     const store = new FakeSecretStore();
     const keys = new ConnectionKeyManager(store);

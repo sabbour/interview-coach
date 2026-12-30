@@ -147,6 +147,18 @@ describe('browser preferences', () => {
     expect(loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage).decisionCoverageEnabled).toBe(true);
   });
 
+  it('round-trips independent custom routes without retaining URL credentials or tokens', () => {
+    const storage = memoryStorage();
+    const settings = { ...DEFAULT_PROVIDER_SETTINGS, modelProvider: 'custom' as const, decisionProvider: 'local' as const,
+      customEndpoint: 'https://chat.example/v1', customDeployment: 'interview-model',
+      customDecisionEndpoint: 'https://judge.example/v1', customDecisionDeployment: 'judge-model',
+      localDecisionModel: 'local-judge', responsesDeployment: 'saved-azure-model' };
+    saveProviderSettings(settings, storage);
+    expect(loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage)).toEqual(settings);
+    saveProviderSettings({ ...settings, customEndpoint: 'https://example.com/v1?token=synthetic-token' }, storage);
+    expect(storage.getItem('interview-coach-provider-settings')).not.toContain('synthetic-token');
+  });
+
   it('migrates legacy Off with a saved Decision key and preserves a later manual Off', () => {
     const storage = memoryStorage();
     const endpoint = 'https://resource.services.ai.azure.com/';

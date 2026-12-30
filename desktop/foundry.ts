@@ -1,7 +1,7 @@
-import { AgentAdapterError, type AgentAdapters, type ResponsesRequest } from '@agent-core';
+import { AgentAdapterError, validateJsonValue, type AgentAdapters, type ResponsesRequest } from '@agent-core';
 import OpenAI, { APIConnectionTimeoutError, APIError } from 'openai';
 import { OPERATION_DEADLINES } from './agent-assets';
-import { isLoopbackFoundryEndpoint } from './contracts';
+import { isLoopbackFoundryEndpoint, normalizeCustomEndpoint } from './contracts';
 import {
   assertSetupReply,
   setupMessagesForProvider,
@@ -285,6 +285,7 @@ export function unwrapJsonCodeFence(text: string) {
 }
 
 export type FoundryOptions = {
+  provider?: 'custom' | 'azure' | 'local';
   endpoint: string;
   deployment: string;
   apiKey: string;
@@ -321,11 +322,66 @@ export type FoundryChatCompletion = {
   model?: string;
 };
 
+export async function requestCustomChat(
+  connection: { endpoint: string; model: string; apiKey: string; fetch?: Fetch },
+  instructions: string, input: string, maxTokens: number, signal: AbortSignal, maxBytes = 512 * 1024,
+): Promise<string> {
+  const url = new URL('chat/completions', normalizeCustomEndpoint(connection.endpoint));
+  const invalid = () => new FoundryResponseError('invalid_output', 'Custom endpoint returned invalid chat output.', 200, 'invalid_output');
+  try {
+    const response = await (connection.fetch ?? globalThis.fetch)(url, {
+      method: 'POST', redirect: 'error', credentials: 'omit', signal,
+      headers: { ...(connection.apiKey ? { authorization: `Bearer ${connection.apiKey}` } : {}), 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: connection.model, stream: false, max_tokens: maxTokens,
+        response_format: { type: 'json_object' },
+        messages: [{ role: 'system', content: instructions }, { role: 'user', content: input }],
+      }),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (response.status >= 300 && response.status < 400) throw new AgentAdapterError('provider_unavailable', 'Redirect rejected.');
+      throw adapterError(response.status, undefined, undefined, undefined, response.headers.get('retry-after'));
+    }
+    if (!response.body) throw invalid();
+    let size = 0;
+    const bounded = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        size += chunk.byteLength;
+        if (size > maxBytes) throw invalid();
+        controller.enqueue(chunk);
+      },
+    }));
+    const reply: unknown = await new Response(bounded).json();
+    const choice = isRecord(reply) && Array.isArray(reply.choices) && reply.choices.length === 1 ? reply.choices[0] : null;
+    if (!isRecord(choice) || choice.finish_reason !== 'stop' || !isRecord(choice.message)
+      || choice.message.role !== 'assistant' || choice.message.tool_calls != null || choice.message.function_call != null
+      || choice.message.refusal != null || typeof choice.message.content !== 'string' || !choice.message.content.trim()) {
+      throw invalid();
+    }
+    return choice.message.content;
+  } catch (error) {
+    if (signal.aborted) throw new AgentAdapterError('deadline', 'Custom endpoint request timed out.', true);
+    if (error instanceof AgentAdapterError) throw error;
+    if (error instanceof SyntaxError) throw invalid();
+    if (isRedirectError(error)) throw new AgentAdapterError('provider_unavailable', 'Redirect rejected.');
+    throw new AgentAdapterError('provider_unavailable', 'Custom endpoint is unavailable.', true);
+  }
+}
+
 function createFoundryRequest(options: FoundryOptions) {
-  const url = normalizeFoundryEndpoint(options.endpoint);
   if (!options.deployment.trim() || options.deployment.length > 128) {
     throw new TypeError('Foundry deployment is invalid.');
   }
+  if (options.provider === 'custom') {
+    const connection = { endpoint: normalizeCustomEndpoint(options.endpoint).href, model: options.deployment,
+      apiKey: options.apiKey, fetch: options.fetch };
+    return async <T>(body: JsonRecord, deadlineMs: number) => ({
+      status: 'completed', output_text: await requestCustomChat(connection, String(body.instructions),
+        String(body.input), Number(body.max_output_tokens), AbortSignal.timeout(deadlineMs)),
+    }) as T;
+  }
+  const url = normalizeFoundryEndpoint(options.endpoint);
   const fetcher = options.fetch ?? globalThis.fetch;
   if (isLoopbackFoundryEndpoint(options.endpoint)) {
     return createFoundryChatCompletionsRequest(options, url, fetcher);
@@ -480,7 +536,7 @@ export async function requestFoundryLocalChatCompletion(
   fetcher: Fetch = options.fetch ?? globalThis.fetch,
 ): Promise<FoundryChatCompletion> {
   const url = normalizedUrl ?? normalizeFoundryEndpoint(options.endpoint);
-  if (!isLoopbackFoundryEndpoint(options.endpoint)) {
+  if (options.provider === 'custom' || !isLoopbackFoundryEndpoint(options.endpoint)) {
     throw new AgentAdapterError('provider_unavailable', 'Chat Completions requires Foundry Local.', false);
   }
   if (!options.deployment.trim() || options.deployment.length > 128) {
@@ -648,7 +704,7 @@ export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapte
     sensitiveValues: readonly string[],
     replyShape?: ReturnType<typeof setupReplyShape>,
   ) => {
-    if (!options.setupFailureLog) return;
+    if (!options.setupFailureLog || options.provider === 'custom') return;
     let reason = initialReason;
     if (stage === 'request' && diagnostic.status && diagnostic.status < 400) {
       reason = 'response_decode_failed';
@@ -722,6 +778,13 @@ export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapte
         }
         stage = 'json';
         reason = 'invalid_json';
+        if (options.provider === 'custom') {
+          try {
+            if (validateJsonValue(JSON.parse(result.outputText), input.text.format.schema)) throw new Error();
+          } catch {
+            throw new FoundryResponseError('invalid_output', 'Custom endpoint returned invalid structured output.', 200, 'invalid_output');
+          }
+        }
         return {
           outputText: unwrapJsonCodeFence(result.outputText),
           providerVersion: isRecord(payload) && typeof payload.model === 'string'
@@ -767,7 +830,7 @@ export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapte
         })
       : JSON.stringify(sanitizedMessages);
     try {
-      if (isLoopbackFoundryEndpoint(options.endpoint)) {
+      if (options.provider !== 'custom' && isLoopbackFoundryEndpoint(options.endpoint)) {
         if (!referenceData?.reviewPlan) {
           const completion = await requestFoundryLocalChatCompletion(options, {
             messages: [
@@ -836,9 +899,10 @@ export function createFoundryAdapters(options: FoundryOptions): Pick<AgentAdapte
       try {
         stage = 'json';
         reason = 'invalid_json';
-        parsedReply = JSON.parse(unwrapJsonCodeFence(result.outputText));
+        parsedReply = JSON.parse(options.provider === 'custom' ? result.outputText : unwrapJsonCodeFence(result.outputText));
         stage = 'schema';
         reason = 'invalid_schema';
+        if (options.provider === 'custom' && validateJsonValue(parsedReply, setupSchema)) throw new TypeError();
         assertSetupReply(parsedReply);
         return parsedReply;
       } catch {
@@ -895,8 +959,10 @@ export async function testFoundryResponsesConnection(options: FoundryOptions) {
     );
   }
   try {
-    const result: unknown = JSON.parse(unwrapJsonCodeFence(outputText));
-    if (!isRecord(result) || result.ok !== true) throw new TypeError('Invalid connection-test reply.');
+    const result: unknown = JSON.parse(options.provider === 'custom' ? outputText : unwrapJsonCodeFence(outputText));
+    if (!isRecord(result) || result.ok !== true || (options.provider === 'custom' && Object.keys(result).length !== 1)) {
+      throw new TypeError('Invalid connection-test reply.');
+    }
   } catch {
     throw new FoundryResponseError(
       'provider_unavailable',

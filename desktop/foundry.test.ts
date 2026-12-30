@@ -47,6 +47,29 @@ const request: ResponsesRequest = {
 };
 
 describe('Foundry Responses adapter', () => {
+  it('requires custom practice replies to match the active operation schema and never accepts tool calls', async () => {
+    const complete = (content: unknown, extra = {}) => Response.json({ choices: [{
+      finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(content), ...extra },
+    }] });
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(complete({ questions: [] }))
+      .mockResolvedValueOnce(complete({ questions: 3 }))
+      .mockResolvedValueOnce(complete({ questions: [] }, { tool_calls: [{}] }))
+      .mockResolvedValueOnce(new Response('sensitive provider message', { status: 302, headers: { location: 'https://other.example' } }));
+    const setupFailureLog = vi.fn();
+    const { responses } = createFoundryAdapters({ provider: 'custom', endpoint: 'https://api.example/projects/one/openapi',
+      deployment: 'vendor/model', apiKey: 'test-key', fetch, setupFailureLog });
+    await expect(responses.create(request)).resolves.toMatchObject({ outputText: '{"questions":[]}' });
+    for (let index = 0; index < 2; index++) await expect(responses.create(request)).rejects.toMatchObject({ code: 'invalid_output' });
+    await expect(responses.create(request)).rejects.toThrow('Redirect rejected.');
+    for (const [url, init] of fetch.mock.calls) {
+      expect(String(url)).toBe('https://api.example/projects/one/openapi/chat/completions');
+      expect(init?.redirect).toBe('error');
+      expect(init?.body).not.toContain('test-key');
+    }
+    expect(setupFailureLog).not.toHaveBeenCalled();
+  });
+
   it('keeps hosted Foundry on the Responses API without local Chat Completions tools', async () => {
     const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
       expect(String(input)).toContain('/openai/v1/responses');

@@ -52,6 +52,7 @@ import {
   assertPacketExtractReply,
   assertPacketExtractRequest,
   assertProviderSettings,
+  interviewInference,
   assertWindowRequest,
   assertWindowStateReply,
   assertPrepareReply,
@@ -77,7 +78,7 @@ import {
   type ProviderSettings,
   type SpeechSettings,
 } from './contracts';
-import { createDecisionCoverageCache, createDecisionCoverageClient, type DecisionConnection } from './decision-coverage';
+import { createCustomDecisionConnection, createDecisionCoverageCache, createDecisionCoverageClient, type DecisionConnection } from './decision-coverage';
 import { openDiagnosticLogsFolder } from './diagnostic-folder';
 import {
   captureInterviewSecrets,
@@ -128,6 +129,7 @@ import {
 } from './foundry-local';
 import {
   connectionErrorMessage,
+  customConnectionFailure,
   connectionFailureReply,
   prepareFailureMessage,
   setupFailureMessage,
@@ -298,12 +300,16 @@ function decisionConnection(settings: ActiveConnectionSecrets['decision'] | unde
   if (!settings?.coverageEnabled || !settings.deployment) return undefined;
   const model = settings.deployment;
   if (settings.local) return localDecisionConnection(model);
+  if (settings.service === 'custom-decision') {
+    return createCustomDecisionConnection({ endpoint: settings.endpoint, model, apiKey: settings.key ?? '' });
+  }
   if (settings.key && settings.endpoint) return { endpoint: settings.endpoint, model, apiKey: settings.key };
 }
 
-function localFoundryAdapters(
+function directChatAdapters(
   options: LocalFoundryAdapterOptions & Parameters<typeof createFoundryAdapters>[0],
 ) {
+  if (options.provider === 'custom') return createFoundryAdapters(options);
   if (copilotSdkRuntime && foundryLocalChat.toolCallingSupport(options.deployment, options.endpoint) === true) {
     return copilotSdkRuntime.createLocalFoundryAdapters({
       ...options,
@@ -314,7 +320,8 @@ function localFoundryAdapters(
   }
   return createFoundryAdapters(options);
 }
-function setupRoute(request: { endpoint: string }) {
+function setupRoute(request: { endpoint: string; provider?: 'custom' }) {
+  if (request.provider === 'custom') return 'custom_chat';
   return isLoopbackFoundryEndpoint(request.endpoint) ? 'local_chat' : 'azure';
 }
 let agentRuntimeReady: Promise<void> = Promise.resolve();
@@ -809,9 +816,9 @@ function registerIpcHandlers() {
     try {
       const foundryConnection = smokeMode
         ? null
-        : await connectionKeys.resolve('foundry', request.endpoint);
+        : await connectionKeys.resolve(request.provider === 'custom' ? 'custom-inference' : 'foundry', request.endpoint);
       const apiKey = smokeMode ? 'fixture-key'
-        : isLoopbackFoundryEndpoint(request.endpoint)
+        : request.provider === 'custom' || isLoopbackFoundryEndpoint(request.endpoint)
           ? foundryConnection?.key ?? ''
           : requireConnectionKey(foundryConnection!);
       if (setupSignal?.aborted) throw new Error('Setup closed.');
@@ -859,10 +866,11 @@ function registerIpcHandlers() {
           }],
         }), { status: 200, headers: { 'content-type': 'application/json' } });
       } : undefined;
-      const localFoundry = !smokeMode && isLoopbackFoundryEndpoint(request.endpoint);
-      const setupResult = localFoundry
+      const directChat = route === 'custom_chat' || route === 'local_chat';
+      const setupResult = directChat
         ? {
-            reply: await localFoundryAdapters({
+            reply: await directChatAdapters({
+              provider: request.provider,
               endpoint: request.endpoint,
               deployment: request.deployment,
               apiKey,
@@ -923,7 +931,8 @@ function registerIpcHandlers() {
             ...defaultProviderSettings,
             responsesEndpoint: request.endpoint,
             responsesDeployment: request.deployment,
-            localWebSearch: localFoundry ? request.localWebSearch : undefined,
+            ...(request.provider === 'custom' ? { modelProvider: 'custom', customEndpoint: request.endpoint, customDeployment: request.deployment } : {}),
+            localWebSearch: route === 'local_chat' ? request.localWebSearch : undefined,
           },
         };
         const prefetchActivities = createActivities({
@@ -931,15 +940,16 @@ function registerIpcHandlers() {
         });
         const research = setupResearchFor(conversationId);
         const run = Symbol();
-        const researchAdapters: AgentAdapters = localFoundry
-          ? localFoundryAdapters({
+        const researchAdapters: AgentAdapters = directChat
+          ? directChatAdapters({
+              provider: request.provider,
               endpoint: request.endpoint,
               deployment: request.deployment,
               apiKey,
               setupFailureLog,
               activities: prefetchActivities,
               privateExcerpts,
-              localWebSearch: request.localWebSearch,
+              localWebSearch: route === 'local_chat' && request.localWebSearch,
               conversationId,
               exploredSources: researchRequest.exploredSources,
               onSource: (url, read) => {
@@ -1043,7 +1053,8 @@ function registerIpcHandlers() {
       });
       return {
         kind: 'error',
-        message: setupFailureMessage(error, isLoopbackFoundryEndpoint(request.endpoint)),
+        message: request.provider === 'custom' ? customConnectionFailure('foundry', error).message
+          : setupFailureMessage(error, isLoopbackFoundryEndpoint(request.endpoint)),
         ...(activities ? { activities: activities.snapshot() } : {}),
       };
     }
@@ -1064,11 +1075,11 @@ function registerIpcHandlers() {
       details: { sample: Boolean(request.sample), restore: Boolean(request.restore) },
     });
     try {
+      const { endpoint, deployment } = interviewInference(request.providerSettings);
       if (!smokeMode
         && !request.sample
         && !request.restore
-        && (!request.providerSettings.responsesEndpoint.trim()
-          || !request.providerSettings.responsesDeployment.trim())) {
+        && !(endpoint && deployment)) {
         throw new Error('Foundry endpoint, deployment, and key are required for tailored interviews.');
       }
       captured = await captureInterviewSecrets(request.providerSettings, connectionKeys);
@@ -1119,7 +1130,7 @@ function registerIpcHandlers() {
       if (smokeMode && error instanceof Error) {
         throw new Error(`Interview preparation failed: ${error.message}`);
       }
-      throw new Error(prepareFailureMessage(error));
+      throw new Error(request.providerSettings.modelProvider === 'custom' ? customConnectionFailure('foundry', error).message : prepareFailureMessage(error));
     }
   });
 
@@ -1523,16 +1534,17 @@ function registerIpcHandlers() {
     });
     let reply;
     try {
-      const connection = await connectionKeys.resolve('foundry', request.endpoint, request.draftKey);
-      const apiKey = isLoopbackFoundryEndpoint(request.endpoint)
+      const connection = await connectionKeys.resolve(route === 'custom_chat' ? 'custom-inference' : 'foundry', request.endpoint, request.draftKey);
+      const apiKey = route !== 'azure'
         ? connection.key ?? ''
         : requireConnectionKey(connection);
-      const setup = route === 'azure' ? undefined : localFoundryAdapters({
+      const setup = route === 'azure' ? undefined : directChatAdapters({
+        provider: request.provider,
         endpoint: request.endpoint, deployment: request.deployment, apiKey,
       }).setup;
       reply = await testResponsesConnection(request, apiKey, undefined, setup);
     } catch (error) {
-      reply = connectionFailureReply('foundry', error);
+      reply = request.provider === 'custom' ? customConnectionFailure('foundry', error) : connectionFailureReply('foundry', error);
     }
     assertConnectionTestReply(reply);
     recordDiagnostic({
@@ -1556,11 +1568,11 @@ function registerIpcHandlers() {
     });
     let reply;
     try {
-      const connection = await connectionKeys.resolve('decision', request.endpoint, request.draftKey);
-      const apiKey = requireConnectionKey(connection);
+      const connection = await connectionKeys.resolve(request.provider === 'custom' ? 'custom-decision' : 'decision', request.endpoint, request.draftKey);
+      const apiKey = request.provider === 'custom' ? connection.key ?? '' : requireConnectionKey(connection);
       reply = await testDecisionConnection(request, apiKey);
     } catch (error) {
-      reply = connectionFailureReply('decision', error);
+      reply = request.provider === 'custom' ? customConnectionFailure('decision', error) : connectionFailureReply('decision', error);
     }
     assertConnectionTestReply(reply);
     recordDiagnostic({
@@ -3131,14 +3143,16 @@ async function initializeAgentRuntime() {
   });
   agentRuntime = new AgentRuntime(assetStore, (request, activities) => {
     const settings = request.providerSettings;
-    if (!smokeMode && !request.sample && settings.responsesEndpoint && settings.responsesDeployment && copilotSdkRuntime) {
+    const { endpoint, deployment } = interviewInference(settings);
+    if (!smokeMode && !request.sample && endpoint && deployment && (settings.modelProvider === 'custom' || copilotSdkRuntime)) {
       const captured = activeConnectionSecrets.get(request.interviewId)?.foundry;
       const decision = decisionConnection(activeConnectionSecrets.get(request.interviewId)?.decision);
       return {
-        adapters: isLoopbackFoundryEndpoint(settings.responsesEndpoint)
-          ? localFoundryAdapters({
-              endpoint: captured?.endpoint ?? settings.responsesEndpoint,
-              deployment: captured?.deployment ?? settings.responsesDeployment,
+        adapters: settings.modelProvider === 'custom' || isLoopbackFoundryEndpoint(endpoint)
+          ? directChatAdapters({
+              provider: settings.modelProvider === 'custom' ? 'custom' : undefined,
+              endpoint: captured?.endpoint ?? endpoint,
+              deployment: captured?.deployment ?? deployment,
               apiKey: captured?.key ?? '',
               setupFailureLog,
               activities,
@@ -3161,7 +3175,7 @@ async function initializeAgentRuntime() {
                   }
                 : {}),
             })
-          : copilotSdkRuntime.createAgentAdapters({
+          : copilotSdkRuntime!.createAgentAdapters({
               endpoint: captured?.endpoint ?? settings.responsesEndpoint,
               deployment: captured?.deployment ?? settings.responsesDeployment,
               apiKey: captured?.key ?? (foundrySmokeMode ? process.env.INTERVIEW_COACH_FOUNDRY_API_KEY ?? '' : ''),

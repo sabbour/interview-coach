@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import {
   isLoopbackFoundryEndpoint,
+  interviewInference,
   migrateDecisionEnabledDefault,
+  normalizeCustomEndpoint,
   type ConnectionErrorCode,
   type ConnectionKeyRequest,
   type ConnectionKeyResult,
@@ -46,6 +48,8 @@ export function canonicalConnectionEndpoint(service: ConnectionService, endpoint
       case 'foundry': return normalizeFoundryEndpoint(endpoint).href;
       case 'decision': return normalizeDecisionEndpoint(endpoint).href;
       case 'speech': return normalizeSpeechEndpoint(endpoint);
+      case 'custom-inference':
+      case 'custom-decision': return normalizeCustomEndpoint(endpoint).href;
     }
   } catch {
     throw new ConnectionKeyError('endpoint_invalid');
@@ -156,14 +160,14 @@ export async function captureInterviewSecrets(
   keys: ConnectionKeyManager,
 ): Promise<ActiveConnectionSecrets> {
   let foundry: ActiveConnectionSecrets['foundry'] = null;
-  const foundryEndpoint = settings.responsesEndpoint.trim();
-  const foundryDeployment = settings.responsesDeployment.trim();
+  const custom = settings.modelProvider === 'custom';
+  const { endpoint: foundryEndpoint, deployment: foundryDeployment } = interviewInference(settings);
   if (foundryEndpoint || foundryDeployment) {
     if (!foundryEndpoint || !foundryDeployment) throw new ConnectionKeyError('endpoint_invalid');
-    const resolved = await keys.resolve('foundry', foundryEndpoint);
+    const resolved = await keys.resolve(custom ? 'custom-inference' : 'foundry', foundryEndpoint);
     foundry = {
       ...resolved,
-      key: isLoopbackFoundryEndpoint(foundryEndpoint) ? resolved.key : requireConnectionKey(resolved),
+      key: custom || isLoopbackFoundryEndpoint(foundryEndpoint) ? resolved.key : requireConnectionKey(resolved),
       deployment: foundryDeployment,
     };
   }
@@ -176,6 +180,12 @@ export async function captureInterviewSecrets(
         deployment: settings.localDecisionModel.trim(),
         coverageEnabled: settings.decisionCoverageEnabled,
       };
+    }
+  } else if (settings.decisionProvider === 'custom') {
+    if (settings.decisionCoverageEnabled) {
+      if (!settings.customDecisionDeployment?.trim()) throw new ConnectionKeyError('endpoint_invalid');
+      const resolved = await keys.resolve('custom-decision', settings.customDecisionEndpoint?.trim() ?? '');
+      decision = { ...resolved, deployment: settings.customDecisionDeployment.trim(), coverageEnabled: true };
     }
   } else if (settings.decisionEndpoint.trim()) {
     try {

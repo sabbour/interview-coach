@@ -2,11 +2,13 @@ import { AgentAdapterError } from '@agent-core';
 import { isLoopbackFoundryEndpoint } from './contracts';
 import type {
   ConnectionErrorCode,
+  ConnectionTestRequest,
   ConnectionTestReply,
   ProviderSettings,
   SpeechConnectionTestRequest,
 } from './contracts';
 import { createDecisionShadowClient } from './decision-shadow';
+import { createDecisionCoverageClient, createCustomDecisionConnection } from './decision-coverage';
 import {
   FoundryResponseError,
   createFoundryAdapters,
@@ -202,6 +204,13 @@ export function connectionFailureReply(
   return failure(backend, error);
 }
 
+export function customConnectionFailure(backend: 'foundry' | 'decision', error: unknown): ConnectionTestReply {
+  const code = safeConnectionError(error);
+  return { ok: false, backend, error: code, message: code === 'provider_unavailable'
+    ? 'The custom endpoint did not return a valid reply. Check the base URL and model ID.'
+    : connectionErrorMessage(code) };
+}
+
 export function setupFailureMessage(error: unknown, local = false): string {
   if (local && error instanceof FoundryResponseError && error.reason === 'invalid_output') {
     return 'The local model replied, but the reply did not match the Setup format. Choose another chat model in Settings.';
@@ -263,12 +272,12 @@ export function prepareFailureMessage(error: unknown): string {
 }
 
 export async function testResponsesConnection(
-  input: { endpoint: string; deployment: string },
+  input: ConnectionTestRequest,
   apiKey: string,
   fetch?: typeof globalThis.fetch,
   localSetup?: ReturnType<typeof createFoundryAdapters>['setup'],
 ) {
-  if (isLoopbackFoundryEndpoint(input.endpoint)) {
+  if (input.provider === 'custom' || isLoopbackFoundryEndpoint(input.endpoint)) {
     try {
       const setup = localSetup ?? createFoundryAdapters({ ...input, apiKey, fetch }).setup;
       const plan = await setup([{ role: 'user', text: 'Practice a phone screen for a product manager role at Alpine.' }], { reviewPlan: true });
@@ -277,8 +286,9 @@ export async function testResponsesConnection(
         return { ok: false, backend: 'foundry', error: 'provider_unavailable',
           message: 'The model replied but did not identify the sample role, employer, and stage.' } satisfies ConnectionTestReply;
       }
-      return reply('foundry', 'This model completed a sample Setup on this PC.');
+      return reply('foundry', input.provider === 'custom' ? 'The custom model completed a sample Setup.' : 'This model completed a sample Setup on this PC.');
     } catch (error) {
+      if (input.provider === 'custom') return customConnectionFailure('foundry', error);
       return {
         ok: false, backend: 'foundry', error: safeConnectionError(error), message: setupFailureMessage(error, true),
       } satisfies ConnectionTestReply;
@@ -298,11 +308,20 @@ export async function testResponsesConnection(
 }
 
 export async function testDecisionConnection(
-  input: { endpoint: string; deployment: string },
+  input: ConnectionTestRequest,
   apiKey: string,
   fetch?: typeof globalThis.fetch,
 ) {
   try {
+    if (input.provider === 'custom') {
+      await createDecisionCoverageClient(createCustomDecisionConnection({
+        endpoint: input.endpoint, model: input.deployment, apiKey, fetch,
+      })).classify('I measured a ten percent reduction in wait time.', [{
+        id: 'impact', label: 'Impact', coveredWhen: 'The answer gives a measured outcome.',
+        partialWhen: 'The answer gives an outcome without a measurement.',
+      }]);
+      return reply('decision', 'The custom Decision model classified a sample answer.');
+    }
     const client = createDecisionShadowClient({
       endpoint: input.endpoint,
       model: input.deployment,
@@ -312,6 +331,7 @@ export async function testDecisionConnection(
     await client.classify('Synthetic answer: I led the test and measured a 10 percent improvement.');
     return reply('decision', 'Decision connection works.');
   } catch (error) {
+    if (input.provider === 'custom') return customConnectionFailure('decision', error);
     return failure('decision', error);
   }
 }

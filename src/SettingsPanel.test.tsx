@@ -34,6 +34,8 @@ describe('SettingsPanel', () => {
       microphoneDeviceMissing: false,
       onMicrophoneDeviceChange: noOp,
       providerSettings: DEFAULT_PROVIDER_SETTINGS,
+      endpointConsent: {},
+      onEndpointConsentChange: noOp,
       connectionTests: {
         responses: { pending: false, message: '', ok: null },
         decision: { pending: false, message: '', ok: null },
@@ -57,6 +59,8 @@ describe('SettingsPanel', () => {
       connectionKeyStatuses: {
         foundry: { configured: false, endpoint: '' },
         decision: { configured: false, endpoint: '' },
+        'custom-inference': { configured: false, endpoint: '' },
+        'custom-decision': { configured: false, endpoint: '' },
         speech: { configured: false, endpoint: '' },
       },
       onSaveConnectionKey: async () => ({ ok: true }),
@@ -241,5 +245,38 @@ describe('SettingsPanel', () => {
     expect(decision).toContain('kev-0.8b-generic-gpu:2');
     expect(decision).not.toContain('azure-decision');
     expect(decision).not.toContain('type="password"');
+  });
+
+  it('keeps each custom token draft with its endpoint and role', async () => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const base = props();
+    const target = document.createElement('div');
+    const root = createRoot(target);
+    const save = vi.fn(async () => ({ ok: true }));
+    const render = (endpoint: string) => act(async () => root.render(<SettingsPanel {...base} desktopApp
+      onSaveConnectionKey={save}
+      providerSettings={{ ...base.providerSettings, modelProvider: 'custom', decisionProvider: 'custom',
+        customEndpoint: endpoint, customDeployment: 'chat', customDecisionEndpoint: 'https://decision.example/v1',
+        customDecisionDeployment: 'judge' }} />));
+    try {
+      await render('https://model.example/v1');
+      const sections = ['model-provider-title', 'decision-provider-title'].map(id =>
+        target.querySelector<HTMLElement>(`section[aria-labelledby="${id}"]`)!);
+      const token = (i: number) => sections[i].querySelector<HTMLInputElement>('input[type=password]')!;
+      const enter = (i: number, value: string) => act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(token(i), value);
+        token(i).dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await enter(0, 'synthetic-inference-token');
+      await enter(1, 'synthetic-decision-token');
+      await render('https://other.example/v1');
+      expect(token(0).value).toBe('');
+      expect(token(1).value).toBe('synthetic-decision-token');
+      await act(async () => [...sections[1].querySelectorAll('button')].find(b => b.textContent === 'Save')!.click());
+      expect(save).toHaveBeenCalledWith('custom-decision', 'https://decision.example/v1', 'synthetic-decision-token');
+    } finally {
+      await act(async () => root.unmount());
+      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
+    }
   });
 });
