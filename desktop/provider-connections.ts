@@ -271,7 +271,12 @@ export async function testResponsesConnection(
   if (isLoopbackFoundryEndpoint(input.endpoint)) {
     try {
       const setup = localSetup ?? createFoundryAdapters({ ...input, apiKey, fetch }).setup;
-      await setup([{ role: 'user', text: 'I want to practice an interview for a product manager role.' }]);
+      const plan = await setup([{ role: 'user', text: 'Practice a phone screen for a product manager role at Alpine.' }]);
+      if (plan.kind !== 'plan' || !/product manager/i.test(plan.role)
+        || !/phone/i.test(plan.interviewType) || plan.company?.toLowerCase() !== 'alpine') {
+        return { ok: false, backend: 'foundry', error: 'provider_unavailable',
+          message: 'The model replied but did not identify the sample role, employer, and stage.' } satisfies ConnectionTestReply;
+      }
       return reply('foundry', 'This model completed a sample Setup on this PC.');
     } catch (error) {
       return {

@@ -119,7 +119,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
     });
   });
 
-  it('rejects prose in both the local Settings test and the Setup tool route', async () => {
+  it('rejects prose in both Settings and Setup for a tool-capable local model', async () => {
     const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({
       choices: [{ message: { content: 'Private model prose' } }],
     }));
@@ -134,7 +134,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
     for (const [, init] of fetch.mock.calls) {
       expect(JSON.parse(String(init?.body))).toMatchObject({
-        model: 'local-model', max_tokens: 1024, tools: [{ function: { name: 'submit_setup_reply' } }],
+        model: 'local-model', response_format: { type: 'json_object' },
       });
     }
   });

@@ -548,16 +548,9 @@ describe('Foundry Responses adapter', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
-  it('uses prompt-only JSON fallback for local setup replies', async () => {
+  it('grounds local Setup details in the packet and candidate replies, not interviewer suggestions', async () => {
     let body: Record<string, unknown> | undefined;
-    const plan = {
-      kind: 'plan',
-      message: 'Practice a technical interview.',
-      choices: [],
-      optional: false,
-      role: 'Engineer',
-      interviewType: 'Technical',
-    };
+    const details = { role: 'Engineer', company: 'Alpine', interviewType: 'Technical' };
     const adapters = createFoundryAdapters({
       endpoint: 'http://localhost:54722',
       deployment: 'qwen3-vl-8b-instruct',
@@ -565,15 +558,23 @@ describe('Foundry Responses adapter', () => {
       fetch: vi.fn(async (_input, init?: RequestInit) => {
         body = JSON.parse(String(init?.body)) as Record<string, unknown>;
         return new Response(JSON.stringify({
-          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(plan) } }],
+          choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(details) } }],
         }), { headers: { 'content-type': 'application/json' } });
       }) as unknown as typeof globalThis.fetch,
     });
 
-    await expect(adapters.setup([{ role: 'user', text: 'Engineer' }])).resolves.toEqual(plan);
+    const messages = [
+      { role: 'user' as const, text: 'Use the attached posting from Alpines.' },
+      { role: 'assistant' as const, text: 'Technical interview at Alpine?' },
+    ];
+    const references = { packetExcerpts: [{ id: '1', name: 'job.txt', text: 'Engineer opening.' }] };
+    await expect(adapters.setup(messages, references)).resolves.toMatchObject({
+      kind: 'question', message: expect.stringContaining('stage'),
+    });
+    await expect(adapters.setup([...messages, { role: 'user', text: 'Technical please.' }], references))
+      .resolves.toMatchObject({ kind: 'plan', role: 'Engineer', company: '', interviewType: 'Technical' });
     expect(body).not.toHaveProperty('tools');
-    expect(body).not.toHaveProperty('response_format');
-    expect(JSON.stringify(body?.messages)).toContain(JSON.stringify(setupSchema).replaceAll('"', '\\"'));
+    expect(body?.response_format).toEqual({ type: 'json_object' });
   });
 
   it('reinforces exact answer quotes for Coach observations', async () => {

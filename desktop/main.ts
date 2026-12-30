@@ -303,7 +303,7 @@ function decisionConnection(settings: ActiveConnectionSecrets['decision'] | unde
 function localFoundryAdapters(
   options: LocalFoundryAdapterOptions & Parameters<typeof createFoundryAdapters>[0],
 ) {
-  if (copilotSdkRuntime && chatRoute(options) === 'local_tools') {
+  if (copilotSdkRuntime && foundryLocalChat.toolCallingSupport(options.deployment, options.endpoint) === true) {
     return copilotSdkRuntime.createLocalFoundryAdapters({
       ...options,
       onToolCallingUnavailable: () => {
@@ -313,10 +313,8 @@ function localFoundryAdapters(
   }
   return createFoundryAdapters(options);
 }
-function chatRoute(request: { endpoint: string; deployment: string }) {
-  if (!isLoopbackFoundryEndpoint(request.endpoint)) return 'azure';
-  return copilotSdkRuntime && foundryLocalChat.toolCallingSupport(request.deployment, request.endpoint) === true
-    ? 'local_tools' : 'local_chat';
+function setupRoute(request: { endpoint: string }) {
+  return isLoopbackFoundryEndpoint(request.endpoint) ? 'local_chat' : 'azure';
 }
 let agentRuntimeReady: Promise<void> = Promise.resolve();
 let secretStore: SecretStore;
@@ -798,7 +796,7 @@ function registerIpcHandlers() {
     assertSetupRequest(request);
     const setupSignal = researchBrowser?.setupSignal;
     await agentRuntimeReady;
-    const route = smokeMode ? 'fixture' : chatRoute(request);
+    const route = smokeMode ? 'fixture' : setupRoute(request);
     let activities: ReturnType<typeof createActivityRecorder> | undefined;
     recordDiagnostic({
       component: 'setup',
@@ -1513,7 +1511,7 @@ function registerIpcHandlers() {
   ipcMain.handle('connections.testResponses', async (event, request: unknown) => {
     requireTrustedFrame(event);
     assertConnectionTestRequest(request);
-    const route = chatRoute(request);
+    const route = setupRoute(request);
     recordDiagnostic({
       component: 'provider',
       stage: 'connection_test',

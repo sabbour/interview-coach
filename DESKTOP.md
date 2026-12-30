@@ -142,7 +142,7 @@ Select **Choose model** or **Change model**. The list shows the default hardware
 
 Open **Requirements and this PC** before you download a variant. The catalog estimates download size. The app measures cached model files and available disk space and RAM. The SDK does not specify required RAM or GPU memory. A matching runtime does not prove that a model can complete a task.
 
-Download a variant, then select **Use this model**. Select **Test Setup** to run a sample request with the same local model, tools, and reply checks as Setup. If you run your own local service, use **Manual loopback connection**. Manual connections use plain chat.
+Download a variant, then select **Use this model**. Select **Test Setup** to check that the model identifies the sample role, employer, and stage. Local Setup requests these three fields in JSON mode. The app uses details from the conversation or reference material to build the plan or ask for missing information. Tool-capable models still use tools for research and practice. If you run your own local service, use **Manual loopback connection**.
 
 The model picker uses the standard Foundry cache. If Interview Coach already has chat models in its own cache, it continues to use that cache. When a compatible variant is in the cache, Foundry prefers it as the default target.
 

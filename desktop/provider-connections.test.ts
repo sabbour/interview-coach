@@ -17,7 +17,7 @@ describe('synthetic cloud connection tests', () => {
       expect(body).toMatchObject({
         model: 'qwen3-vl-8b-instruct',
         stream: false,
-        max_tokens: 1024,
+        response_format: { type: 'json_object' },
       });
       expect(body).not.toHaveProperty('tools');
       return new Response(JSON.stringify({
@@ -25,7 +25,7 @@ describe('synthetic cloud connection tests', () => {
         choices: [{
           finish_reason: 'stop',
           message: { content: JSON.stringify({
-            kind: 'question', message: 'Which stage?', choices: [], optional: false, role: '', interviewType: '',
+            role: 'product manager', company: 'Alpine', interviewType: 'phone screen',
           }) },
         }],
       }), { headers: { 'content-type': 'application/json' } });
@@ -40,6 +40,14 @@ describe('synthetic cloud connection tests', () => {
       message: 'This model completed a sample Setup on this PC.',
     });
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a well-formed local reply that misses the sample employer', async () => {
+    const fetch = vi.fn(async () => Response.json({ choices: [{ message: { content: JSON.stringify({
+      role: 'product manager', company: 'Other', interviewType: 'phone screen',
+    }) } }] }));
+    const result = await testResponsesConnection({ endpoint: 'http://localhost:5000', deployment: 'test' }, '', fetch);
+    expect(result).toMatchObject({ ok: false, message: expect.stringContaining('sample role, employer, and stage') });
   });
 
   it('tests the selected Setup route across local, Azure, and local again', async () => {
