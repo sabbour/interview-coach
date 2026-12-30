@@ -48,7 +48,10 @@ export function normalizeProviderSettings(
   const legacyLocal = saved.modelProvider === undefined
     && typeof saved.responsesEndpoint === 'string'
     && isLoopbackFoundryEndpoint(saved.responsesEndpoint);
-  const provider = saved.modelProvider === 'custom' ? 'custom' : saved.modelProvider === 'local' || legacyLocal ? 'local'
+  const customFields = { ...defaults, ...saved };
+  const provider = saved.modelProvider === 'custom'
+    ? (isCustomEndpoint(customFields.customEndpoint ?? '') ? 'custom' : 'azure')
+    : saved.modelProvider === 'local' || legacyLocal ? 'local'
     : saved.modelProvider === 'azure'
       || (defaults.modelProvider === 'local' && typeof saved.responsesEndpoint === 'string') ? 'azure' : defaults.modelProvider;
   const localEndpoint = legacyLocal ? saved.responsesEndpoint : saved.localEndpoint ?? defaults.localEndpoint;
@@ -56,7 +59,6 @@ export function normalizeProviderSettings(
   // Older versions stored SDK selections as a loopback /v1 URL and a full variant ID.
   const legacyManaged = legacyLocal && /\/v1\/?$/.test(localEndpoint ?? '')
     && /-(?:cpu|gpu|npu):\d+$/i.test(localDeployment ?? '');
-  const customFields = { ...defaults, ...saved };
   return {
     ...(provider ? { modelProvider: provider } : {}),
     ...(saved.localWebSearch === true ? { localWebSearch: true } : {}),
@@ -69,7 +71,11 @@ export function normalizeProviderSettings(
     ...(typeof localDeployment === 'string' ? { localDeployment: localDeployment.slice(0, 128) } : {}),
     ...(saved.localManaged === true || legacyManaged
       || (defaults.localManaged && saved.localDeployment === undefined && !legacyLocal) ? { localManaged: true } : {}),
-    ...(saved.decisionProvider === 'local' || saved.decisionProvider === 'azure' || saved.decisionProvider === 'custom' ? { decisionProvider: saved.decisionProvider } : {}),
+    ...(saved.decisionProvider === 'local' || saved.decisionProvider === 'azure'
+      ? { decisionProvider: saved.decisionProvider }
+      : saved.decisionProvider === 'custom'
+        ? { decisionProvider: isCustomEndpoint(customFields.customDecisionEndpoint ?? '') ? 'custom' : 'azure' }
+        : {}),
     ...Object.fromEntries((['customEndpoint', 'customDecisionEndpoint'] as const)
       .filter(key => typeof customFields[key] === 'string' && customFields[key].length <= 500 && isCustomEndpoint(customFields[key]))
       .map(key => [key, customFields[key]])),

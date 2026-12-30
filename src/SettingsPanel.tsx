@@ -938,7 +938,8 @@ export function SettingsPanel({
     onProviderSettingsChange({ ...providerSettings, [field]: value });
   };
   const modelProvider = activeModelConnection(providerSettings).provider;
-  const decisionProvider = providerSettings.decisionProvider ?? 'azure';
+  const decisionProvider = providerSettings.decisionProvider === 'custom' && !isCustomEndpoint(providerSettings.customDecisionEndpoint ?? '')
+    ? 'azure' : providerSettings.decisionProvider ?? 'azure';
   const customFields = (role: keyof EndpointConsent) => {
     const decision = role === 'decision';
     const modelField = decision ? 'customDecisionDeployment' : 'customDeployment';

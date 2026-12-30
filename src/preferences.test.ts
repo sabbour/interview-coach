@@ -6,6 +6,7 @@ import {
   loadLoopsOpen,
   loadMicrophoneDeviceId,
   loadProviderSettings,
+  normalizeProviderSettings,
   loadSettings,
   saveLoopsOpen,
   saveMicrophoneDeviceId,
@@ -157,6 +158,22 @@ describe('browser preferences', () => {
     expect(loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage)).toEqual(settings);
     saveProviderSettings({ ...settings, customEndpoint: 'https://example.com/v1?token=synthetic-token' }, storage);
     expect(storage.getItem('interview-coach-provider-settings')).not.toContain('synthetic-token');
+  });
+
+  it('migrates stale custom selections without valid endpoints back to Azure independently', () => {
+    const storage = memoryStorage();
+    storage.setItem('interview-coach-provider-settings', JSON.stringify({
+      modelProvider: 'custom', decisionProvider: 'custom',
+      responsesDeployment: 'saved-azure', customDeployment: 'unfinished-model',
+    }));
+    expect(loadProviderSettings(DEFAULT_PROVIDER_SETTINGS, storage)).toMatchObject({
+      modelProvider: 'azure', decisionProvider: 'azure', responsesDeployment: 'saved-azure',
+      customDeployment: 'unfinished-model',
+    });
+    const mixed = normalizeProviderSettings({ ...DEFAULT_PROVIDER_SETTINGS, modelProvider: 'custom',
+      customEndpoint: 'https://chat.example/v1', decisionProvider: 'custom', customDecisionEndpoint: 'http://invalid.example' });
+    expect(mixed.modelProvider).toBe('custom');
+    expect(mixed.decisionProvider).toBe('azure');
   });
 
   it('migrates legacy Off with a saved Decision key and preserves a later manual Off', () => {

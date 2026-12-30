@@ -7,7 +7,9 @@ import {
 import type { EndpointConsent } from './preferences';
 
 export function activeModelConnection(settings: ProviderSettings, managedEndpoint = '') {
-  const provider = settings.modelProvider
+  const provider = settings.modelProvider === 'custom' && !isCustomEndpoint(settings.customEndpoint ?? '')
+    ? 'azure'
+    : settings.modelProvider
     ?? (isLoopbackFoundryEndpoint(settings.responsesEndpoint) ? 'local' : 'azure');
   if (provider === 'custom') return {
     provider, endpoint: isCustomEndpoint(settings.customEndpoint ?? '') ? settings.customEndpoint! : '',

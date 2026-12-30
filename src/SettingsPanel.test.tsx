@@ -170,6 +170,25 @@ describe('SettingsPanel', () => {
     }
   });
 
+  it('does not show custom fields when a stale selection has no endpoint', async () => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const base = props();
+    try {
+      await act(async () => root.render(<SettingsPanel {...base} desktopApp providerSettings={{
+        ...base.providerSettings, modelProvider: 'custom', decisionProvider: 'custom',
+      }} />));
+      expect((container.querySelector('select[aria-label="Inference provider"]') as HTMLSelectElement).value).toBe('azure');
+      expect((container.querySelector('select[aria-label="Decision provider"]') as HTMLSelectElement).value).toBe('azure');
+      expect(container.querySelector('.custom-endpoint-selection')).toBeNull();
+      expect(container.querySelector('[role="dialog"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
+    }
+  });
+
   it('filters local models by explicit tool capability without treating unknown as supported', () => {
     const models = [true, false, null].map((supportsToolCalling, index) => ({
       alias: 'same-model', id: `variant:${index}`, displayName: 'Same model',
