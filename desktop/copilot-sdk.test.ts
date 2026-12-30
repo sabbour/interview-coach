@@ -217,11 +217,12 @@ describe('Copilot SDK helpers and transport invariants', () => {
     expect(fetch).toHaveBeenCalledTimes(6);
   });
 
-  it.each([false, true])('allows local research URLs only from approved sources (Brave enabled: %s)', async (searchEnabled) => {
+  it.each(['off', 'success', 'blocked', 'budget'])('limits local research to supplied or searched sources (%s)', async (mode) => {
+    const searchEnabled = mode !== 'off';
     const publicUrl = 'https://company.com/careers';
     const unlistedUrl = 'https://company.com/unlisted';
-    const privateText = 'PRIVATE: do not send to the web.';
-    const braveKey = 'fixture-brave-key';
+    const privateText = 'PRIVATE: my last interview covered an unreleased compensation program for executives.';
+    const query = 'Company product manager interview';
     let call = 0;
     let searchCalls = 0;
     const reply = (payload: unknown) => new Response(JSON.stringify(payload), {
@@ -229,23 +230,19 @@ describe('Copilot SDK helpers and transport invariants', () => {
     });
     const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
       const url = String(input);
-      if (url === 'https://api.search.brave.com/res/v1/web/search') {
+      if (url === 'https://html.duckduckgo.com/html/') {
         searchCalls++;
-        expect(init).toMatchObject({ method: 'POST', redirect: 'error' });
-        expect(new Headers(init?.headers).get('X-Subscription-Token')).toBe(braveKey);
-        expect(JSON.parse(String(init?.body))).toEqual({
-          q: 'site:company.com careers', count: 5, result_filter: ['web'],
-          safesearch: 'strict', spellcheck: false, text_decorations: false,
-        });
-        return reply({ type: 'search', web: { results: [
-          { url: publicUrl, title: 'Careers' },
-          { url: 'https://outside.com/careers', title: 'Outside approved site' },
-          { url: 'https://company.com/preview?access_token=preview', title: 'Unsafe URL' },
-        ] } });
+        expect(init).toMatchObject({ method: 'POST', redirect: 'error', credentials: 'omit' });
+        expect(new Headers(init?.headers).has('Authorization')).toBe(false);
+        expect(new Headers(init?.headers).has('api-key')).toBe(false);
+        expect(String(init?.body)).toBe(String(new URLSearchParams({ q: query })));
+        if (mode === 'blocked') return new Response('Challenge', { status: 202 });
+        return new Response(`<a class="result__a" href="${publicUrl}">Careers</a>
+          <a class="result__a" href="https://glassdoor.com/reviews">Blocked</a>
+          <a class="result__a" href="https://company.com/preview?access_token=preview">Unsafe</a>`,
+        { headers: { 'content-type': 'text/html' } });
       }
       expect(url).toBe('http://127.0.0.1:54321/v1/chat/completions');
-      expect(String(init?.body)).not.toContain(braveKey);
-      expect(new Headers(init?.headers).has('X-Subscription-Token')).toBe(false);
       call += 1;
       const body = JSON.parse(String(init?.body)) as { tools?: { function: { name: string } }[] };
       expect(body.tools?.map(({ function: tool }) => tool.name)).toEqual([
@@ -273,25 +270,29 @@ describe('Copilot SDK helpers and transport invariants', () => {
         sourceStatus: 'grounded',
       };
       const rounds = [
-        ...(searchEnabled ? [[
-          toolCall('bad-query', 'web_search', { topic: 'careers', query: privateText }),
-          toolCall('bad-topic', 'web_search', { topic: privateText }),
-          toolCall('search', 'web_search', { topic: 'careers' }),
-          toolCall('duplicate', 'web_search', { topic: 'careers' }),
+        ...(mode === 'budget' ? [Array.from({ length: 6 }, (_, index) =>
+          toolCall(`search-${index}`, 'web_search', { query }))] : searchEnabled ? [[
+          toolCall('bad-query', 'web_search', { query: privateText }),
+          toolCall('empty', 'web_search', { query: '  ' }),
+          toolCall('search', 'web_search', { query: `  ${query}   ` }),
+          ...(mode === 'blocked' ? [toolCall('stop', 'web_search', { query })] : []),
         ]] : []),
         [
           toolCall('fetch-unlisted', 'web_fetch', { url: unlistedUrl }),
           toolCall('fetch-external', 'web_fetch', { url: 'https://outside.com/careers' }),
+          toolCall('fetch-blocked', 'web_fetch', { url: 'https://glassdoor.com/reviews' }),
           toolCall('fetch-unsafe', 'web_fetch', { url: 'https://company.com/preview?access_token=preview' }),
           toolCall('fetch-ok', 'web_fetch', { url: publicUrl }),
         ],
         [toolCall('submit-1', 'submit_role_brief', roleBrief)],
       ];
       const tools = rounds[call - 1];
-      if (searchEnabled && call === 2) {
-        expect(String(init?.body)).toContain('invalid_arguments');
-        expect(String(init?.body)).toContain('topic_already_searched');
-        expect(String(init?.body)).not.toContain('site:company.com careers');
+      if (mode === 'budget' && call === 2) {
+        expect(String(init?.body)).toContain('search_limit_reached');
+      } else if (searchEnabled && call === 2) {
+        expect(String(init?.body)).toContain('private_data_query');
+        expect(String(init?.body)).toContain('invalid_query');
+        if (mode === 'blocked') expect(String(init?.body)).toContain('search_blocked');
       }
       return reply({
         model: 'local-model',
@@ -319,7 +320,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       deployment: 'local-model',
       apiKey: '',
       fetch,
-      ...(searchEnabled ? { braveSearch: { site: 'company.com', apiKey: braveKey } } : {}),
+      localWebSearch: searchEnabled,
     });
 
     const research = await adapters.researchWithTools!.research({
@@ -342,7 +343,7 @@ describe('Copilot SDK helpers and transport invariants', () => {
       instructions: 'Research the role.',
       publicContext: { company: 'Company', role: 'Product manager' },
       interviewType: 'Behavioral interview',
-      publicLinks: searchEnabled ? [] : [publicUrl],
+      publicLinks: mode === 'off' || mode === 'blocked' ? [publicUrl] : [],
       privateExcerpts: [{
         id: 'private-1',
         label: 'Private packet',
@@ -356,12 +357,15 @@ describe('Copilot SDK helpers and transport invariants', () => {
       },
     });
 
-    expect(searchCalls).toBe(searchEnabled ? 1 : 0);
+    expect(searchCalls).toBe(mode === 'budget' ? 5 : searchEnabled ? 1 : 0);
     expect(readBrowserPage).toHaveBeenCalledOnce();
     expect(research.sources).toEqual([
-      expect.objectContaining({ id: 'link-1', url: publicUrl, ...(searchEnabled ? { searchAttempt: 1 } : {}) }),
+      expect.objectContaining({
+        id: 'link-1', url: publicUrl,
+        ...(mode === 'success' || mode === 'budget' ? { searchAttempt: 1 } : {}),
+      }),
     ]);
-    expect(JSON.stringify(research)).not.toContain('site:company.com careers');
+    expect(JSON.stringify(research)).not.toContain(query);
     expect(readBrowserPage.mock.calls[0]![0].href).toBe(publicUrl);
   });
 

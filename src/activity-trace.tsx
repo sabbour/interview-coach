@@ -181,6 +181,16 @@ function toolPresentation(step: ActivityStep) {
       return { label, icon: 'globe' as const };
     }
     case 'web_search': {
+      if (step.status === 'failed') {
+        const searchFailures: Record<string, string> = {
+          search_blocked: 'DuckDuckGo blocked this search',
+          search_rate_limited: 'DuckDuckGo rate limit reached',
+          search_format_changed: 'Could not read the DuckDuckGo results page',
+          search_unavailable: 'DuckDuckGo search unavailable',
+        };
+        const failure = searchFailures[meta?.errorCode ?? ''];
+        if (typeof failure === 'string') return { label: failure, icon: 'globe' as const };
+      }
       const queryLabel = isSafeActivityQueryLabel(meta?.queryLabel)
         ? meta.queryLabel
         : activityQueryLabel(step.target.kind);

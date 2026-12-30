@@ -142,7 +142,7 @@ A tailored desktop interview uses the selected **Model provider** in **Settings*
 
 The model picker uses the standard Foundry cache. If Interview Coach already has chat models in its own cache, it continues to use that cache. When a compatible variant is in the cache, Foundry prefers it as the default target.
 
-For optional public web search, save a [Brave Search API key](https://api-dashboard.search.brave.com/) in **Settings → Brave Search**. Windows Credential Manager stores the key. In Setup, use **Search a public website** with a local model that supports tools. Enter a public company domain, review the searches, and approve them for that interview. Brave receives the approved domain and preset topics. Interview text, files, and answers stay out of the search request. The app opens only approved public links or allowed search results, and does not log the search queries.
+For keyless web search, select **Search with DuckDuckGo** in Foundry Local settings. Use a model that supports tools. The app uses the same public research queries, privacy checks, and search limit as Foundry web search. It reads DuckDuckGo’s HTML results, not an official API. The research browser opens source pages, not the DuckDuckGo results page. If DuckDuckGo blocks a request or changes the page format, search stops. Supply a direct source link in Setup instead.
 
 Select **Decision provider** independently of the chat provider. **Azure Foundry** keeps the SystemOne endpoint, deployment, and saved key. **Foundry Local** runs compatible SystemOne models, such as KEV, through the native Decision session. Use **Test** to run a synthetic decision.
 

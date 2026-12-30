@@ -41,6 +41,7 @@ export type SetupReply = {
 };
 export type SetupRequest = {
   requestId: string;
+  localWebSearch?: true;
   conversationId?: string;
   company?: string;
   messages: SetupMessage[];
@@ -185,10 +186,11 @@ function validSetupSources(value: unknown): value is SetupSourceSummary {
 
 export function assertSetupRequest(value: unknown): asserts value is SetupRequest {
   const requiredKeys = ['requestId', 'messages', 'endpoint', 'deployment'];
-  const allowedKeys = [...requiredKeys, 'excerpts', 'conversationId', 'company'];
+  const allowedKeys = [...requiredKeys, 'excerpts', 'conversationId', 'company', 'localWebSearch'];
   if (!record(value)
     || !requiredKeys.every((key) => Object.hasOwn(value, key))
     || !Object.keys(value).every((key) => allowedKeys.includes(key))
+    || (value.localWebSearch !== undefined && value.localWebSearch !== true)
     || !text(value.requestId, 128)
     || (value.conversationId !== undefined
       && (!text(value.conversationId, 128) || !/^[A-Za-z0-9:_-]+$/.test(value.conversationId)))

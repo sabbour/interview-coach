@@ -40,6 +40,7 @@ export function normalizeProviderSettings(
     && /-(?:cpu|gpu|npu):\d+$/i.test(localDeployment ?? '');
   return {
     ...(provider ? { modelProvider: provider } : {}),
+    ...(saved.localWebSearch === true ? { localWebSearch: true } : {}),
     ...(typeof localEndpoint === 'string' && !legacyManaged ? { localEndpoint: localEndpoint.slice(0, 500) } : {}),
     ...(typeof localDeployment === 'string' ? { localDeployment: localDeployment.slice(0, 128) } : {}),
     ...(saved.localManaged === true || legacyManaged

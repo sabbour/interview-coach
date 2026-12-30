@@ -16,7 +16,6 @@ import {
   type AnswerStructureStep,
   type SourcedClaim,
 } from '../src/agent/types';
-import { publicSearchSite } from './local-web-search';
 
 type AgentOperation = 'research' | 'prepare' | 'proposeProbe' | 'observe' | 'review';
 type RoleId = 'interviewer' | 'coach';
@@ -128,7 +127,6 @@ type AgentProfileStatus = {
 };
 export type PrepareRequest = {
   interviewId: string;
-  localSearchSite?: string;
   publicContext: { company: string; role: string };
   interviewType: string;
   brief: string;
@@ -328,6 +326,7 @@ export type ProviderSettings = {
   localEndpoint?: string;
   localDeployment?: string;
   localManaged?: true;
+  localWebSearch?: true;
   decisionProvider?: 'azure' | 'local';
   localDecisionModel?: string;
   decisionEndpoint: string;
@@ -358,7 +357,7 @@ export function migrateDecisionEnabledDefault(settings: ProviderSettings, hasSav
   return { ...settings, decisionCoverageEnabled: true, decisionEnabledDefaultV2: true };
 }
 
-export type ConnectionService = 'foundry' | 'decision' | 'speech' | 'brave';
+export type ConnectionService = 'foundry' | 'decision' | 'speech';
 export type ConnectionErrorCode =
   | 'endpoint_invalid'
   | 'key_required'
@@ -812,13 +811,14 @@ function isProviderSettings(value: unknown): value is ProviderSettings {
       'responsesEndpoint', 'responsesDeployment', 'decisionEndpoint', 'decisionDeployment',
       'decisionCoverageEnabled',
       'speechEndpoint', 'speechRegion', 'speechLocale', 'speechVoice', 'speechCoachVoice',
-    ], ['decisionEnabledDefaultV2', 'modelProvider', 'localEndpoint', 'localDeployment', 'localManaged', 'decisionProvider', 'localDecisionModel'])
+    ], ['decisionEnabledDefaultV2', 'modelProvider', 'localEndpoint', 'localDeployment', 'localManaged', 'localWebSearch', 'decisionProvider', 'localDecisionModel'])
     && validEndpointField(value.responsesEndpoint)
     && string(value.responsesDeployment, 0, 128)
     && (value.modelProvider === undefined || value.modelProvider === 'azure' || value.modelProvider === 'local')
     && (value.localEndpoint === undefined || validEndpointField(value.localEndpoint))
     && (value.localDeployment === undefined || string(value.localDeployment, 0, 128))
     && (value.localManaged === undefined || value.localManaged === true)
+    && (value.localWebSearch === undefined || value.localWebSearch === true)
     && (value.decisionProvider === undefined || value.decisionProvider === 'azure' || value.decisionProvider === 'local')
     && (value.localDecisionModel === undefined || string(value.localDecisionModel, 0, 128))
     && validEndpointField(value.decisionEndpoint)
@@ -836,7 +836,7 @@ function isProviderSettings(value: unknown): value is ProviderSettings {
 }
 
 function isConnectionService(value: unknown): value is ConnectionService {
-  return value === 'foundry' || value === 'decision' || value === 'speech' || value === 'brave';
+  return value === 'foundry' || value === 'decision' || value === 'speech';
 }
 
 function isConnectionErrorCode(value: unknown): value is ConnectionErrorCode {
@@ -1067,7 +1067,7 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
     || !exactOptional(value, [
       'interviewId', 'publicContext', 'interviewType',
       'brief', 'questionCount', 'publicLinks', 'privateExcerpts', 'providerSettings',
-    ], ['maxFollowUpsPerQuestion', 'restore', 'sample', 'setupConversationId', 'mode', 'drill', 'localSearchSite'])
+    ], ['maxFollowUpsPerQuestion', 'restore', 'sample', 'setupConversationId', 'mode', 'drill'])
     || !string(value.interviewId, 1, 128)
     || !isRecord(value.publicContext)
     || !exact(value.publicContext, ['company', 'role'])
@@ -1089,8 +1089,6 @@ function isPrepareRequest(value: unknown): value is PrepareRequest {
     && (!string(value.setupConversationId, 1, 128)
       || !/^[A-Za-z0-9:_-]+$/.test(value.setupConversationId))) return false;
   if (!isProviderSettings(value.providerSettings)) return false;
-  if (value.localSearchSite !== undefined
-    && (!string(value.localSearchSite, 1, 120) || publicSearchSite(value.localSearchSite) !== value.localSearchSite)) return false;
   if (value.maxFollowUpsPerQuestion !== undefined
     && (!Number.isInteger(value.maxFollowUpsPerQuestion)
       || Number(value.maxFollowUpsPerQuestion) < 0

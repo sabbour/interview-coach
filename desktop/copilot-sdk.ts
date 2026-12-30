@@ -104,7 +104,7 @@ import {
   type PublicPageResult,
   type PublicWebFetchToolContext,
 } from './web-fetch';
-import { BRAVE_SEARCH_ENDPOINT, LOCAL_SEARCH_TOPICS, localSearchQuery, publicSearchSite } from './local-web-search';
+import { LocalSearchError, searchDuckDuckGo } from './local-web-search';
 
 type Fetch = typeof globalThis.fetch;
 type JsonRecord = Record<string, unknown>;
@@ -1039,6 +1039,7 @@ function packetAnalysisKey(
 }
 
 type WebSearchTracker = {
+  localWebSearch?: boolean;
   endpoint: string;
   deployment: string;
   apiKey: string;
@@ -1093,7 +1094,7 @@ function safeProviderParam(value: unknown): string | undefined {
     : undefined;
 }
 
-async function readBoundedJson(response: Response, maxBytes = MAX_PROVIDER_ERROR_BYTES): Promise<unknown> {
+async function readBoundedJson(response: Response): Promise<unknown> {
   if (!response.body) return undefined;
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -1103,7 +1104,7 @@ async function readBoundedJson(response: Response, maxBytes = MAX_PROVIDER_ERROR
       const next = await reader.read();
       if (next.done) break;
       length += next.value.byteLength;
-      if (length > maxBytes) {
+      if (length > MAX_PROVIDER_ERROR_BYTES) {
         await reader.cancel();
         return undefined;
       }
@@ -1351,6 +1352,13 @@ async function executeFoundryWebSearch(
   query: string,
   signal?: AbortSignal,
 ): Promise<{ urls: string[]; summary: string; sources: JsonRecord[] }> {
+  const timeoutSignal = AbortSignal.timeout(25_000);
+  const combinedSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
+  const fetcher = tracker.fetch ?? globalThis.fetch;
+  if (tracker.localWebSearch) {
+    const results = await searchDuckDuckGo(query, fetcher, combinedSignal);
+    return mapSearchOutput([{ type: 'web_search_call', action: { sources: results } }]);
+  }
   const targetUrl = normalizeFoundryEndpoint(tracker.endpoint);
   const body: JsonRecord = {
     model: tracker.deployment,
@@ -1361,9 +1369,6 @@ async function executeFoundryWebSearch(
     include: ['web_search_call.action.sources'],
     max_output_tokens: WEB_SEARCH_MIN_TOKENS,
   };
-  const timeoutSignal = AbortSignal.timeout(25_000);
-  const combinedSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
-  const fetcher = tracker.fetch ?? globalThis.fetch;
   const response = await fetcher(targetUrl, {
     method: 'POST',
     headers: {
@@ -1385,6 +1390,10 @@ async function executeFoundryWebSearch(
   if (!isRecord(payload) || !Array.isArray(payload.output)) {
     return { urls: [], summary: '', sources: [] };
   }
+  return mapSearchOutput(payload.output);
+}
+
+function mapSearchOutput(output: unknown[]) {
   const urls: string[] = [];
   const summaryParts: string[] = [];
   const sources: JsonRecord[] = [];
@@ -1400,7 +1409,7 @@ async function executeFoundryWebSearch(
     urls.push(url);
     sources.push({ ...source, url });
   };
-  for (const item of payload.output) {
+  for (const item of output) {
     if (!isRecord(item)) continue;
     if (item.type === 'web_search_call' && isRecord(item.action) && Array.isArray(item.action.sources)) {
       for (const source of item.action.sources) {
@@ -1440,11 +1449,15 @@ export async function searchFoundryPublicWeb(options: {
 }
 
 function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }> {
-  return defineTool('web_search', {
+  return defineTool<{ query: string }>('web_search', webSearchDefinition(tracker));
+}
+
+function webSearchDefinition(tracker: WebSearchTracker) {
+  return {
     description: 'Search public web pages for the supplied query. Return relevant titles, HTTPS URLs, and excerpts; after weak, empty, or failed results, retry with a different query or scope.',
     overridesBuiltInTool: true,
     skipPermission: true,
-    defer: 'never',
+    defer: 'never' as const,
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1456,7 +1469,7 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
       },
       required: ['query'],
     },
-    handler: async (args, invocation): Promise<ToolResultObject> => {
+    handler: async (args: unknown, invocation: { toolCallId?: string; signal?: AbortSignal }): Promise<ToolResultObject> => {
       const fail = (query: string, cause: SearchFailureCause, textResultForLlm: string) => {
         tracker.typedFailures.push({ query, toolCallId: invocation.toolCallId, cause });
         return { resultType: 'failure', textResultForLlm, error: cause.code, failure: cause } as ToolResultObject;
@@ -1470,7 +1483,9 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
         return fail(
           query,
           tracker.haltedCause,
-          'Public web search stopped because Foundry configuration rejected it. Report the remaining gaps.',
+          tracker.localWebSearch
+            ? 'DuckDuckGo search stopped. Use supplied sources and report any remaining gaps.'
+            : 'Public web search stopped because Foundry configuration rejected it. Report the remaining gaps.',
         );
       }
       if (containsPrivateSearchText(query, tracker.privateTexts ?? [], tracker.publicTexts)) {
@@ -1531,6 +1546,12 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
           }),
         };
       } catch (error) {
+        if (tracker.localWebSearch) {
+          const code = error instanceof LocalSearchError ? error.code : 'search_unavailable';
+          tracker.haltedCause = { kind: 'provider', code, retryable: false };
+          return fail(query, tracker.haltedCause,
+            `DuckDuckGo search stopped (${code}). Use supplied links and report any missing evidence.`);
+        }
         const failure = searchFailureCause(error, invocation.signal);
         if (failure.kind === 'configuration') tracker.haltedCause = failure;
         addWarning(tracker, {
@@ -1549,7 +1570,7 @@ function createWebSearchTool(tracker: WebSearchTracker): Tool<{ query: string }>
         );
       }
     },
-  });
+  };
 }
 
 function isBrowserOpenTool(toolName: string) {
@@ -2509,7 +2530,7 @@ export type CopilotAdapterOptions = {
 
 export type LocalFoundryAdapterOptions = CopilotAdapterOptions & {
   onToolCallingUnavailable?: () => void;
-  braveSearch?: { site: string; apiKey: string };
+  localWebSearch?: boolean;
 };
 
 const LOCAL_CHAT_MAX_TOOL_ROUNDS = 6;
@@ -2525,76 +2546,46 @@ type LocalChatTool = {
 
 function createLocalWebSearch(
   options: LocalFoundryAdapterOptions,
+  request: ToolResearchRequest,
   allowResult: (url: string, attempt: number) => void,
 ): LocalChatTool | undefined {
-  const config = options.braveSearch;
-  const site = config && publicSearchSite(config.site);
-  if (!config?.apiKey || !site) return undefined;
-  let attempts = 0;
-  const searched = new Set<string>();
+  if (!options.localWebSearch) return undefined;
+  const tracker: WebSearchTracker = {
+    localWebSearch: true,
+    endpoint: options.endpoint,
+    deployment: options.deployment,
+    apiKey: '',
+    fetch: options.fetch,
+    callCount: 0,
+    maxCalls: RESEARCH_WEB_SEARCH_CALLS,
+    lastUrlCount: 0,
+    discoveredUrls: new Set(),
+    sources: new Map(),
+    sourceIdsByUrl: new Map(),
+    sourceProvenanceByUrl: new Map(),
+    warnings: [],
+    typedFailures: [],
+    privateTexts: request.privateExcerpts.map(({ text }) => text),
+    publicTexts: [request.publicContext.company, request.publicContext.role, request.interviewType ?? ''],
+  };
+  const definition = webSearchDefinition(tracker);
   return {
     name: 'web_search',
-    description: 'Search the approved public website for a preset topic. Call web_fetch on a returned URL before citing it.',
-    parameters: {
-      type: 'object',
-      additionalProperties: false,
-      properties: { topic: { type: 'string', enum: [...LOCAL_SEARCH_TOPICS] } },
-      required: ['topic'],
-    },
+    description: definition.description,
+    parameters: definition.parameters,
     handler: async (args) => {
-      const topic = isRecord(args) && Object.keys(args).length === 1
-        ? LOCAL_SEARCH_TOPICS.find((item) => item === args.topic) : undefined;
-      if (!topic) return JSON.stringify({ ok: false, error: 'invalid_arguments' });
-      if (attempts >= RESEARCH_WEB_SEARCH_CALLS) return JSON.stringify({ ok: false, error: 'search_limit_reached' });
-      if (searched.has(topic)) return JSON.stringify({ ok: false, error: 'topic_already_searched' });
-      searched.add(topic);
-      const attempt = ++attempts;
-      const search = async () => {
-        const response = await (options.fetch ?? globalThis.fetch)(BRAVE_SEARCH_ENDPOINT, {
-          method: 'POST',
-          redirect: 'error',
-          signal: AbortSignal.timeout(8_000),
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-            'X-Subscription-Token': config.apiKey,
-          },
-          body: JSON.stringify({
-            q: localSearchQuery(site, topic), count: 5, result_filter: ['web'],
-            safesearch: 'strict', spellcheck: false, text_decorations: false,
-          }),
-        });
-        if (!response.ok) {
-          await response.body?.cancel();
-          throw new AgentAdapterError('provider_unavailable', 'Brave Search did not return results.', false);
-        }
-        const payload = await readBoundedJson(response, 128 * 1024);
-        if (!isRecord(payload) || payload.type !== 'search') {
-          throw new AgentAdapterError('provider_unavailable', 'Brave Search returned an invalid reply.', false);
-        }
-        const hits = isRecord(payload.web) && Array.isArray(payload.web.results) ? payload.web.results : [];
-        const urls = new Map<string, string>();
-        for (const hit of hits.slice(0, MAX_SEARCH_RESULT_URLS)) {
-          if (!isRecord(hit) || typeof hit.url !== 'string') continue;
-          const url = publicWebUrlKey(hit.url);
-          if (!url || isSearchBlockedHost(url)) continue;
-          const host = new URL(url).hostname;
-          if (host !== site && !host.endsWith(`.${site}`)) continue;
-          if (!urls.has(url)) urls.set(url, typeof hit.title === 'string' ? hit.title.slice(0, 300) : '');
-        }
-        for (const url of urls.keys()) allowResult(url, attempt);
-        return JSON.stringify({
-          ok: true,
-          results: [...urls].map(([url, title]) => ({ title, url, searchAttempt: attempt, fetchRequired: true })),
-        });
-      };
-      try {
-        return await (options.activities
-          ? options.activities.run('tool', 'web-search', search, { errorCode: () => 'provider_unavailable' })
-          : search());
-      } catch {
-        return JSON.stringify({ ok: false, error: 'search_unavailable' });
+      const activity = options.activities?.start('tool', 'web-search', { toolName: 'web_search' });
+      const result = await definition.handler(args, {});
+      if (result.resultType !== 'success') {
+        activity?.fail(result.error ?? 'search_unavailable');
+        return JSON.stringify({ ok: false, error: result.error, message: result.textResultForLlm });
       }
+      for (const url of tracker.discoveredUrls) {
+        const source = tracker.sourceProvenanceByUrl.get(publicWebUrlKey(url) ?? '');
+        if (source) allowResult(url, source.searchAttempt);
+      }
+      activity?.complete({ toolName: 'web_search', sourceCount: tracker.lastUrlCount });
+      return result.textResultForLlm;
     },
   };
 }
@@ -4876,10 +4867,11 @@ export class CopilotSdkRuntime {
           .map((url) => [publicWebUrlKey(url), url] as const)
           .filter((entry): entry is [string, string] => Boolean(entry[0])));
         const searchProvenance = new Map<string, number>();
-        const search = createLocalWebSearch(options, (url, attempt) => {
-          if (allowed.has(url)) return;
-          allowed.set(url, url);
-          searchProvenance.set(url, attempt);
+        const search = createLocalWebSearch(options, request, (url, attempt) => {
+          const key = publicWebUrlKey(url);
+          if (!key || allowed.has(key)) return;
+          allowed.set(key, url);
+          searchProvenance.set(key, attempt);
         });
         const sources = new Map<string, SourceExcerpt>();
         let fetchCount = 0;
@@ -4899,7 +4891,7 @@ export class CopilotSdkRuntime {
                 request.instructions,
                 RESEARCH_CONTRACT_RULE,
                 search
-                  ? 'Use web_search with a preset topic to search the approved public site. Use web_fetch only on supplied or returned URLs.'
+                  ? `Use web_search up to ${RESEARCH_WEB_SEARCH_CALLS} times for public company, role, or interview details. Use web_fetch only on supplied or returned URLs.`
                   : 'Use web_fetch only for URLs in publicLinks. Foundry Local web search is not enabled.',
                 'Never put packet or resume text in a web request.',
                 'Cite only fetched public sources. Use candidateSources for supplied private material.',

@@ -57,7 +57,6 @@ describe('SettingsPanel', () => {
         foundry: { configured: false, endpoint: '' },
         decision: { configured: false, endpoint: '' },
         speech: { configured: false, endpoint: '' },
-        brave: { configured: false, endpoint: '' },
       },
       onSaveConnectionKey: async () => ({ ok: true }),
       onRemoveConnectionKey: async () => ({ ok: true }),
@@ -103,7 +102,6 @@ describe('SettingsPanel', () => {
       const markup = renderToStaticMarkup(<SettingsPanel {...base} desktopApp
         providerSettings={{ ...settings, modelProvider }} />);
       expect(markup).toContain('Decision-1');
-      expect(markup.includes('id="brave-search-title"')).toBe(modelProvider === 'local');
       const start = markup.indexOf('<section class="settings-section" aria-labelledby="model-provider-title"');
       expect(start).toBeGreaterThan(-1);
       return markup.slice(start, markup.indexOf('</section>', start));

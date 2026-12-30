@@ -84,7 +84,6 @@ import { ResearchBrowserPanel } from './research-browser';
 import { InterviewExportActions } from './InterviewExportActions';
 import type { ResearchBrowserStatus } from '../desktop/browser-page-reader';
 import { activeModelConnection, isFoundryReady } from './provider-readiness';
-import { BRAVE_SEARCH_ENDPOINT, LOCAL_SEARCH_TOPICS, localSearchQuery, publicSearchSite } from '../desktop/local-web-search';
 import { composerEnterAction, insertComposerNewline } from './composer-keyboard';
 import { serializeAsync } from './async-control';
 import {
@@ -517,9 +516,7 @@ function App() {
   const [preferredSettings, setPreferredSettings] = useState(loadSettings);
   const [providerSettings, setProviderSettings] = useState(loadProviderSettings);
   const [providerSettingsHydrated, setProviderSettingsHydrated] = useState(!isDesktopApp);
-  const [runningLocalModel, setRunningLocalModel] = useState<{ id: string; endpoint: string; supportsTools: boolean } | null>(null);
-  const [searchSiteDraft, setSearchSiteDraft] = useState('');
-  const [searchSiteApproved, setSearchSiteApproved] = useState(false);
+  const [runningLocalModel, setRunningLocalModel] = useState<{ id: string; endpoint: string } | null>(null);
   const [localRestoreError, setLocalRestoreError] = useState('');
   const responsesTestRevision = useRef(0);
   const [foundryKeyStatusHydrated, setFoundryKeyStatusHydrated] = useState(!isDesktopApp);
@@ -527,7 +524,6 @@ function App() {
     foundry: { endpoint: '', configured: false },
     decision: { endpoint: '', configured: false },
     speech: { endpoint: '', configured: false },
-    brave: { endpoint: BRAVE_SEARCH_ENDPOINT, configured: false },
   });
   const [localModelStatus, setLocalModelStatus] = useState<FoundryLocalModelStatusReply | null>(null);
   const [localModelTestMessage, setLocalModelTestMessage] = useState('');
@@ -975,9 +971,6 @@ function App() {
   const managedEndpoint = runningLocalModel?.id === providerSettings.localDeployment
     ? runningLocalModel?.endpoint : undefined;
   const modelConnection = activeModelConnection(providerSettings, managedEndpoint);
-  const canUseLocalSearch = modelConnection.provider === 'local' && providerSettings.localManaged
-    && Boolean(managedEndpoint && runningLocalModel?.supportsTools) && connectionKeyStatuses.brave.configured;
-  const searchSite = publicSearchSite(searchSiteDraft);
   const foundryConfigured = isFoundryReady(
     providerSettings,
     connectionKeyStatuses.foundry,
@@ -1041,10 +1034,7 @@ function App() {
     let active = true;
     setLocalRestoreError('');
     void window.interviewCoach.foundryLocal.startChatModel(restoreLocalModel).then((status) => {
-      if (active) setRunningLocalModel({
-        id: restoreLocalModel, endpoint: status.endpoint,
-        supportsTools: status.models.find((model) => model.id === restoreLocalModel)?.supportsToolCalling === true,
-      });
+      if (active) setRunningLocalModel({ id: restoreLocalModel, endpoint: status.endpoint });
     }, () => {
       if (active) setLocalRestoreError('The saved local model did not start. Select it again in Settings.');
     });
@@ -1098,12 +1088,11 @@ function App() {
       foundry: providerSettings.responsesEndpoint,
       decision: providerSettings.decisionEndpoint,
       speech: providerSettings.speechEndpoint,
-      brave: BRAVE_SEARCH_ENDPOINT,
     };
     const foundryEndpoint = endpoints.foundry;
     if (!foundryEndpoint.trim()) setFoundryKeyStatusHydrated(true);
     else setFoundryKeyStatusHydrated(false);
-    for (const service of ['foundry', 'decision', 'speech', 'brave'] as const) {
+    for (const service of ['foundry', 'decision', 'speech'] as const) {
       const endpoint = endpoints[service];
       if (!endpoint.trim()) {
         setConnectionKeyStatuses((current) => ({
@@ -1156,7 +1145,6 @@ function App() {
     mode: PracticeMode = 'interview',
     drillQuestion?: Question,
     company?: string,
-    localSearchSite?: string,
   ): Promise<PrepareReply> => {
     if (!window.interviewCoach) throw new Error('Desktop bridge is unavailable.');
     const urls = urlsFromText(brief);
@@ -1170,7 +1158,6 @@ function App() {
     const connection = activeModelConnection(connectionSnapshot, endpoint);
     return window.interviewCoach.interview.prepare({
       interviewId,
-      ...(localSearchSite ? { localSearchSite } : {}),
       publicContext: {
         company: company
           ?? (setupConversationId && setupCompanyRef.current
@@ -2827,7 +2814,6 @@ function App() {
     sample = false,
     mode: PracticeMode = practiceMode,
     company?: string,
-    localSearchSite?: string,
   ) => {
     if (setupPendingRef.current) return;
     const owner = ++setupStartSequenceRef.current;
@@ -2909,7 +2895,6 @@ function App() {
           mode,
           practiceQuestion,
           company,
-          localSearchSite,
         );
         if (!isCurrentStart()) {
           await window.interviewCoach?.interview.close({ interviewId: nextSession.id }).catch(() => {});
@@ -2957,8 +2942,6 @@ function App() {
       setupConversationIdRef.current = crypto.randomUUID();
       setupCompanyRef.current = null;
       setSetupResearch(null);
-      setSearchSiteDraft('');
-      setSearchSiteApproved(false);
       setSetupMessages([]);
       setSetupReply(null);
       setSetupChatFailed(false);
@@ -3019,6 +3002,8 @@ function App() {
         messages: wireMessages,
         endpoint: modelConnection.endpoint,
         deployment: modelConnection.deployment,
+        ...(modelConnection.provider === 'local' && providerSettings.localManaged && providerSettings.localWebSearch
+          ? { localWebSearch: true } : {}),
         ...(excerpts.length > 0 ? { excerpts } : {}),
       });
       if (generation !== setupChatGeneration.current) return;
@@ -3069,8 +3054,6 @@ function App() {
     setupConversationIdRef.current = crypto.randomUUID();
     setupCompanyRef.current = null;
     setSetupResearch(null);
-    setSearchSiteDraft('');
-    setSearchSiteApproved(false);
     const startingInterviewId = startingInterviewIdRef.current;
     startingInterviewIdRef.current = null;
     setupStartOwnerRef.current = null;
@@ -4584,7 +4567,6 @@ function App() {
 
   const changeProviderSettings = (settings: ProviderSettings) => {
     responsesTestRevision.current++;
-    setSearchSiteApproved(false);
     setProviderSettings(settings);
     setConnectionTests({
       responses: { pending: false, message: '', ok: null },
@@ -4593,10 +4575,9 @@ function App() {
     });
   };
 
-  const useLocalChatModel = (id: string, endpoint: string, supportsTools: boolean) => {
+  const useLocalChatModel = (id: string, endpoint: string) => {
     responsesTestRevision.current++;
-    setSearchSiteApproved(false);
-    setRunningLocalModel({ id, endpoint, supportsTools });
+    setRunningLocalModel({ id, endpoint });
     setLocalRestoreError('');
     setProviderSettings((current) => ({ ...current, localDeployment: id, localManaged: true }));
     setConnectionTests((current) => ({
@@ -4820,35 +4801,6 @@ function App() {
               </button>
             ))}
           </div>
-          {canUseLocalSearch && (
-            <details className="setup-local-search">
-              <summary>Search a public website</summary>
-              <label>
-                Public company domain
-                <input value={searchSiteDraft} placeholder="company.com" maxLength={120}
-                  autoComplete="off" spellCheck={false}
-                  onChange={(event) => {
-                    setSearchSiteDraft(event.target.value);
-                    setSearchSiteApproved(false);
-                  }} />
-              </label>
-              {searchSite ? (
-                <>
-                  <p>Brave receives only searches for these topics on this domain:</p>
-                  <ul>{LOCAL_SEARCH_TOPICS.map((topic) => (
-                    <li key={topic}><code>{localSearchQuery(searchSite, topic)}</code></li>
-                  ))}</ul>
-                  <label>
-                    <input type="checkbox" checked={searchSiteApproved}
-                      onChange={(event) => setSearchSiteApproved(event.target.checked)} />
-                    Allow these public searches for this interview
-                  </label>
-                </>
-              ) : (
-                <p>Enter a public domain. Do not include private sites, links, or keys.</p>
-              )}
-            </details>
-          )}
           <button
             type="button"
             className="primary-button setup-action setup-start-button"
@@ -4859,9 +4811,7 @@ function App() {
                 .map((message) => message.text)
                 .join('\n');
               const brief = userText || `${setupReply.role}\n${setupReply.interviewType}`;
-              const approvedSite = canUseLocalSearch && searchSiteApproved ? searchSite ?? undefined : undefined;
-              void startInterview(brief, setupReply.role, setupReply.interviewType, packet,
-                undefined, false, practiceMode, undefined, approvedSite);
+              void startInterview(brief, setupReply.role, setupReply.interviewType, packet);
             }}
           >{setupPending ? 'Preparing practice…' : 'Start practice'}</button>
           <span className="setup-plan-hint">Send a message below to change the plan.</span>
