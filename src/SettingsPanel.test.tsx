@@ -268,7 +268,7 @@ describe('SettingsPanel', () => {
     expect(markup).toContain('Wire API');
     expect(markup).toContain('Custom headers (JSON)');
     expect(markup).toContain('Add provider');
-    expect(markup).not.toContain('>Model name<');
+    expect(markup).toContain('Model name');
     expect(markup).toContain('value="Custom endpoint"');
   });
 
@@ -296,8 +296,9 @@ describe('SettingsPanel', () => {
     });
     await enter(0, 'Review gateway');
     await enter(1, 'https://review.example/v1');
-    await enter(2, 'secret');
-    await enter(3, '{"X-Org":"acme"}');
+    await enter(2, 'judge-model');
+    await enter(3, 'secret');
+    await enter(4, '{"X-Org":"acme"}');
     await act(async () => {
       (container.querySelector('.custom-endpoint-add') as HTMLButtonElement).click();
     });
@@ -311,6 +312,7 @@ describe('SettingsPanel', () => {
       customDecisionEndpoint: 'https://review.example/v1',
       customDecisionDisplayName: 'Review gateway',
       customDecisionWireApi: 'completions',
+      customDecisionDeployment: 'judge-model',
     }));
     expect(added).toHaveBeenCalledWith('https://review.example/v1');
     await act(async () => root.unmount());

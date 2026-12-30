@@ -665,11 +665,13 @@ export function CustomEndpointForm({
   const endpointField = decision ? 'customDecisionEndpoint' : 'customEndpoint';
   const displayField = decision ? 'customDecisionDisplayName' : 'customDisplayName';
   const wireField = decision ? 'customDecisionWireApi' : 'customWireApi';
+  const modelField = decision ? 'customDecisionDeployment' : 'customDeployment';
   const keyService: ConnectionService = decision ? 'custom-decision' : 'custom-inference';
   const headersService: ConnectionService = decision ? 'custom-decision-headers' : 'custom-inference-headers';
   const [displayName, setDisplayName] = useState(settings[displayField] ?? 'Custom endpoint');
   const [endpoint, setEndpoint] = useState(settings[endpointField] ?? '');
   const [wireApi, setWireApi] = useState<'completions' | 'responses'>(settings[wireField] ?? 'completions');
+  const [model, setModel] = useState(settings[modelField] ?? '');
   const [apiKey, setApiKey] = useState('');
   const [headers, setHeaders] = useState('');
   const [headersTouched, setHeadersTouched] = useState(false);
@@ -726,12 +728,14 @@ export function CustomEndpointForm({
         customDecisionEndpoint: url,
         customDecisionDisplayName: name,
         customDecisionWireApi: wireApi,
+        customDecisionDeployment: model.trim(),
       } : {
         ...settings,
         modelProvider: 'custom',
         customEndpoint: url,
         customDisplayName: name,
         customWireApi: wireApi,
+        customDeployment: model.trim(),
       });
       onAdded(url);
     } catch {
@@ -779,6 +783,16 @@ export function CustomEndpointForm({
               Pick the wire format this endpoint speaks. Most OpenAI-compatible gateways are Chat Completions.
               OpenAI's own GPT-5 series uses Responses. Per-model overrides can refine this.
             </span>
+          </label>
+          <label>
+            Model name
+            <input
+              value={model}
+              placeholder="Model or deployment name"
+              maxLength={128}
+              spellCheck={false}
+              onChange={(event) => setModel(event.target.value)}
+            />
           </label>
           <label>
             <span>API key <span className="custom-endpoint-optional">(optional)</span></span>
