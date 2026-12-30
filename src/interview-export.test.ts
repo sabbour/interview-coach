@@ -87,7 +87,7 @@ describe('interview Markdown export', () => {
 
     expect(result).toMatchObject({
       filename: 'senior-product-manager.md',
-      questionCount: 12,
+      questionCount: 2,
       missingCriteriaCount: 1,
     });
     expect(result.markdown).toContain('## Question 1');
@@ -115,16 +115,13 @@ describe('interview Markdown export', () => {
     expect(markdown).not.toContain('apiKey');
   });
 
-  it('adds clearly labeled reusable questions when prepared data is missing', () => {
+  it('leaves an empty plan empty', () => {
     const session = exportSession();
     session.questions = [];
     const result = createInterviewExport(session);
 
-    expect(result.questionCount).toBeGreaterThanOrEqual(8);
-    expect(result.markdown).toContain('because no safe prepared questions were available');
-    expect(result.markdown).toContain('*Source: practice bank.*');
-    expect(result.markdown).toContain('*Source: general fallback.*');
-    expect(result.markdown).not.toContain('12 questions generated');
+    expect(result.questionCount).toBe(0);
+    expect(result.markdown).not.toMatch(/^## Question \d+/m);
   });
 
   it('names each partial criterion gap without inventing guidance', () => {
@@ -157,20 +154,15 @@ describe('interview Markdown export', () => {
     expect(markdown).toContain('Do not retrieve, guess, quote, or embed private material.');
   });
 
-  it('includes substantive coverage without counting repeated question text', () => {
-    const { markdown, questionCount } = createInterviewExport(exportSession());
-
-    const headings = [...markdown.matchAll(/^## Question \d+$/gm)].map((match) => match[0]);
-    const questionTexts = [...markdown.matchAll(/^\*Source: (?:prepared|practice bank|general fallback)\.\*\n\n(.+)$/gm)]
-      .map((match) => match[1].trim().toLocaleLowerCase());
-    expect(questionCount).toBeGreaterThanOrEqual(10);
-    expect(headings).toHaveLength(questionCount);
-    expect(questionTexts.length).toBe(questionCount);
-    expect(new Set(questionTexts).size).toBe(questionCount);
-    expect((markdown.match(/^### What to look for$/gm) ?? []).length).toBe(questionCount);
+  it('preserves the displayed order even when two questions have the same wording', () => {
+    const session = exportSession();
+    session.questions.push({ ...session.questions[0], id: 'q-3' });
+    const { markdown } = createInterviewExport(session);
+    expect([...markdown.matchAll(/^## Question \d+\n\n(.+)$/gm)].map((match) => match[1]))
+      .toEqual(session.questions.map(({ text }) => text));
   });
 
-  it('excludes prepared questions and rubrics tied to supplied or private sources', () => {
+  it.each(['public-role-posting', 'private-claim'])('exports the visible question and criteria grounded in %s', (sourceId) => {
     const session = exportSession();
     session.questions[0] = {
       ...session.questions[0],
@@ -186,7 +178,7 @@ describe('interview Markdown export', () => {
         text: 'PRIVATE QUESTION FROM PACKET',
         competency: 'Private',
         difficulty: 'intermediate',
-        claimIds: ['private-claim'],
+        claimIds: [sourceId],
         generic: false,
         followUpIntent: null,
         anchors: [{
@@ -199,10 +191,10 @@ describe('interview Markdown export', () => {
     };
 
     const { markdown, questionCount } = createInterviewExport(session);
-    expect(questionCount).toBeGreaterThanOrEqual(10);
-    expect(markdown).not.toContain('PRIVATE QUESTION FROM PACKET');
-    expect(markdown).not.toContain('PRIVATE CRITERION');
-    expect(markdown).not.toContain('PRIVATE EVIDENCE');
-    expect(markdown).toContain('1 prepared question tied to supplied or private sources is excluded.');
+    expect(questionCount).toBe(2);
+    expect(markdown).toContain('## Question 1\n\nPRIVATE QUESTION FROM PACKET');
+    expect(markdown).toContain('- **PRIVATE CRITERION**\n  - Covered: PRIVATE EVIDENCE\n  - Partial: PRIVATE PARTIAL');
+    expect(markdown).not.toContain('PRIVATE PACKET EXCERPT');
+    expect(markdown).not.toContain('PRIVATE CANDIDATE ANSWER');
   });
 });

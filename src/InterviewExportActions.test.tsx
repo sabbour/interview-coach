@@ -104,7 +104,9 @@ it('uses the legacy copy command when modern clipboard APIs fail', async () => {
   expect(host.querySelector('textarea')).toBeNull();
 });
 
-it('starts a Markdown download without logging the body', async () => {
+it('downloads the same Markdown that Copy places on the clipboard', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
   const createObjectURL = vi.fn((_blob: Blob) => 'blob:interview-plan');
   const revokeObjectURL = vi.fn();
   URL.createObjectURL = createObjectURL;
@@ -117,10 +119,14 @@ it('starts a Markdown download without logging the body', async () => {
 
   const save = [...host.querySelectorAll<HTMLButtonElement>('button')]
     .find((button) => button.textContent === 'Save Markdown')!;
+  const copy = [...host.querySelectorAll<HTMLButtonElement>('button')]
+    .find((button) => button.textContent === 'Copy Markdown')!;
+  await act(async () => copy.click());
   await act(async () => save.click());
 
   expect(createObjectURL).toHaveBeenCalledTimes(1);
   expect(createObjectURL.mock.calls[0][0]).toBeInstanceOf(Blob);
+  expect(writeText).toHaveBeenCalledWith(await createObjectURL.mock.calls[0][0].text());
   expect(click).toHaveBeenCalledTimes(1);
   expect(host.querySelector('[role="status"]')?.textContent).toBe('Markdown download started.');
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 5)); });

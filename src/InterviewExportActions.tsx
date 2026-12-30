@@ -87,7 +87,7 @@ export function InterviewExportActions({ session, className = '' }: InterviewExp
     >
       <div>
         <h3 id={`interview-export-title-${session.id}`}>Use in another assistant</h3>
-        <p>Copy the role, questions, and answer criteria. Packet text and answers are excluded.</p>
+        <p>Copy or save the questions and criteria in the order shown. The export does not include packet files or your answers.</p>
       </div>
       <div className="interview-export-actions">
         <button className="secondary-button" type="button" onClick={() => void copyMarkdown()}>
